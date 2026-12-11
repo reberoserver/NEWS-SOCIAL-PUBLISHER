@@ -1,0 +1,85 @@
+name: News+ Social Publisher CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, "release/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publisher-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Audit dependencies (fail on moderate or higher)
+        run: npm audit --audit-level=moderate
+
+      - name: Type-check
+        run: npm run lint
+
+      - name: Build frontend and server
+        run: npm run build
+
+      - name: Assemble cPanel release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d dist
+          test -f dist-server/server.js
+          test -f dist-server/server/migrate.js
+          test -f dist-server/server/worker.js
+          test -f package-lock.json
+          mkdir -p release
+          cp -a dist dist-server migrations package.json package-lock.json .env.example README.md DEPLOYMENT.md release/
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import crypto from "node:crypto";
+            const hash = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+            const manifest = {
+              product: "News+ Social Publisher",
+              sourceCommit: process.env.GITHUB_SHA,
+              nodeMajor: 22,
+              packageLockSha256: hash("package-lock.json"),
+              generatedAt: new Date().toISOString(),
+              included: ["dist/", "dist-server/", "migrations/", "package.json", "package-lock.json", ".env.example", "README.md", "DEPLOYMENT.md"],
+              excluded: [".env", "node_modules/", ".git/", "data/", "*.db", "OAuth tokens", "API secrets"]
+            };
+            fs.writeFileSync("release/RELEASE_MANIFEST.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+          cd release
+          zip -qr ../news-social-publisher-cpanel.zip .
+          cd ..
+          sha256sum news-social-publisher-cpanel.zip | tee news-social-publisher-cpanel.zip.sha256
+
+      - name: Upload verified cPanel release
+        uses: actions/upload-artifact@v4
+        with:
+          name: news-social-publisher-cpanel-${{ github.sha }}
+          path: |
+            news-social-publisher-cpanel.zip
+            news-social-publisher-cpanel.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

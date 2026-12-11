@@ -285,7 +285,7 @@ test('DB uniqueness: multi-account same platform, cross-platform, nullable accou
   }
 });
 
-test('auto-scheduler plans 10 unique Kigali daily slots, enforces media eligibility, approval modes, pause/resume, and worker DB locks', async () => {
+test('auto-scheduler plans 10 hourly Kigali daily slots, enforces media eligibility, approval modes, pause/resume, and worker DB locks', async () => {
   const db = await getDb();
   const now = new Date().toISOString();
   const farExp = new Date(Date.now() + 7200 * 1000).toISOString();
@@ -394,7 +394,7 @@ test('auto-scheduler plans 10 unique Kigali daily slots, enforces media eligibil
   assert.equal(distinctArticles.size, 10);
   assert.deepEqual(
     createdLiSlots.map((s) => s.slotTime),
-    ['08:00', '09:20', '10:40', '12:00', '13:20', '14:40', '16:00', '17:20', '18:40', '20:00'],
+    ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00'],
   );
 
   // Worker tick MUST NOT publish unapproved pending_approval posts even if scheduled_at is due
@@ -704,7 +704,7 @@ test('concurrent token refresh mutex prevents double refresh on single-use rotat
       `SELECT approval_mode, daily_target FROM auto_publish_config WHERE id = 'default'`,
     );
     assert.equal(cfg?.approval_mode, 'approval_required');
-    assert.equal(Number(cfg?.daily_target), 10);
+    assert.equal(Number(cfg?.daily_target), 13);
   } finally {
     await freshDb.close();
   }

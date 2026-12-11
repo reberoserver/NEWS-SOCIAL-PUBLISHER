@@ -28,7 +28,7 @@ test('kigaliLocalToUtcIso handles midnight rollover cleanly', () => {
 });
 
 test('zonedLocalToUtcIso handles DST transitions accurately for America/New_York and Europe/London', () => {
-  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES.length, 10);
+  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES.length, 13);
   assert.equal(isValidTimeZone('Africa/Kigali'), true);
   assert.equal(isValidTimeZone('America/New_York'), true);
   assert.equal(isValidTimeZone('Invalid/Zone_XYZ'), false);

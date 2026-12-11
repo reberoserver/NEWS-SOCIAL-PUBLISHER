@@ -139,7 +139,7 @@ test('no DATABASE_URL (and whitespace-only DATABASE_URL) initializes SQLite norm
   const migrations = await db1.query<{ version: string }>(
     'SELECT version FROM schema_migrations ORDER BY version ASC',
   );
-  assert.equal(migrations.length, 7);
+  assert.equal(migrations.length, 8);
 
   // Whitespace-only DATABASE_URL is treated as absent -> SQLite still opens cleanly
   await closeDb();
@@ -178,6 +178,7 @@ test('valid PostgreSQL configuration selects PostgreSQL and never opens SQLite',
     '005_multi_platform.sql',
     '006_multi_account_uniqueness.sql',
     '007_auto_scheduler.sql',
+    '008_hourly_default_schedule.sql',
   ]);
 });
 
@@ -283,7 +284,7 @@ test('failed PostgreSQL initialization does not retain a cached broken client or
   });
   assert.equal(recovered.dialect, 'postgres');
   assert.equal(succeeding.state.closed, false);
-  assert.equal(succeeding.state.appliedVersions.length, 7);
+  assert.equal(succeeding.state.appliedVersions.length, 8);
 });
 
 test('SQLite and PostgreSQL migration sets stay synchronized and sanitizeDbErrorMessage strips all secret formats', async () => {
@@ -300,6 +301,7 @@ test('SQLite and PostgreSQL migration sets stay synchronized and sanitizeDbError
     '005_multi_platform.sql',
     '006_multi_account_uniqueness.sql',
     '007_auto_scheduler.sql',
+    '008_hourly_default_schedule.sql',
   ]);
 
   // Verify idempotent SQLite migrations

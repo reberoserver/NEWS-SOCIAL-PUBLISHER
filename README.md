@@ -2,67 +2,73 @@
 
 **Owner:** Rebero Incorporated Tech Ltd  
 **Target Domain:** `https://publisher.newsplus.ink`  
+**Production app directory:** `/home/newsycpt/news-social-publisher`  
 **Runtime:** Node.js 22.x (ESM)  
-**Supported Platforms:** LinkedIn, Facebook Pages, Instagram, YouTube, TikTok  
+**Startup file:** `dist-server/server.js`  
+**Supported Platforms:** LinkedIn, Facebook Pages, Instagram, YouTube, TikTok
 
 ---
 
 ## 1. Release Package Contents
 - `dist/` — Compiled Vite React SPA frontend
 - `dist-server/` — Bundled Express server (`server.js`), durable worker (`server/worker.js`), and migration runner (`server/migrate.js`)
-- `migrations/postgres/` & `migrations/sqlite/` — Transactional SQL schema migrations `001` through `007`
-- `package.json`, `.env.example`, `DEPLOYMENT.md`, `RELEASE_MANIFEST.json`, `README.md`
+- `migrations/postgres/` & `migrations/sqlite/` — Transactional SQL schema migrations
+- `package.json` and `package-lock.json` — Application dependencies and reproducible npm dependency lock
+- `.env.example`, `DEPLOYMENT.md`, `RELEASE_MANIFEST.json`, `README.md`
 
-*(Excluded intentionally: `.env`, `node_modules/`, `.git/`, `data/`, SQLite `.db` files, OAuth tokens, and API secrets.)*
+*(Excluded intentionally: production `.env`, `node_modules/`, `.git/`, `data/`, SQLite `.db` files, OAuth tokens, and API secrets.)*
 
 ---
 
-## 2. Exact cPanel Replacement & Restart Instructions
+## 2. cPanel Replacement & Restart Instructions
 
-1. **Back up the database and current application files first:**
-   ```bash
-   cd /home/<cpanel_user>/newsplus-social-publisher
+> **Do not deploy this release until its pull request has been reviewed and the exact release artifact has passed `npm ci`, tests, lint, build, and release-package integrity checks.** Do not run these steps against production as a test.
 
-   # Backup current built release
-   tar -czf "../newsplus-backup-$(date +%Y%m%d-%H%M%S).tar.gz" dist dist-server migrations package.json
+1. **Back up the current application files and PostgreSQL database first:**
+   ```bash
+   cd /home/newsycpt/news-social-publisher
+   tar -czf "/home/newsycpt/backups/news-social-publisher-$(date +%Y%m%d-%H%M%S).tar.gz" dist dist-server migrations package.json package-lock.json
+   pg_dump "$DATABASE_URL" --format=custom --file="/home/newsycpt/backups/news-social-publisher-db-$(date +%Y%m%d-%H%M%S).dump"
+   ```
+   Confirm both backup files exist and are non-empty before continuing.
 
-   # Backup PostgreSQL (production)
-   pg_dump "$DATABASE_URL" --format=custom --file="../newsplus-pg-$(date +%Y%m%d-%H%M%S).dump"
-   ```
-2. **Stop the Node.js application in cPanel → Setup Node.js App.**
-3. **Upload and extract the new release ZIP** into `/home/<cpanel_user>/newsplus-social-publisher`, replacing `dist/`, `dist-server/`, `migrations/`, and `package.json` while keeping your existing production `.env` and `data/uploads/` untouched.
-4. **Install production dependencies:**
+2. **Stop the Node.js application** in cPanel → Setup Node.js App.
+
+3. **Upload and extract the approved release ZIP** into `/home/newsycpt/news-social-publisher`. Replace only the release-owned files and directories (`dist/`, `dist-server/`, `migrations/`, `package.json`, `package-lock.json`, and release documentation). Keep the existing production `.env`, `data/uploads/`, and any user data untouched.
+
+4. **Install the locked production dependencies:**
    ```bash
-   cd /home/<cpanel_user>/newsplus-social-publisher
-   npm install --omit=dev
+   export PATH=/opt/alt/alt-nodejs22/root/usr/bin:$PATH
+   cd /home/newsycpt/news-social-publisher
+   npm ci --omit=dev
    ```
-5. **Run database migrations (`001` through `007`):**
+
+5. **Database migrations:** Do not rerun migrations merely because application files are being replaced. First inspect the release notes and migration ledger. Run the migration command only when the approved release explicitly contains unapplied migrations and after confirming a fresh PostgreSQL backup:
    ```bash
-   NODE_ENV=production node dist-server/server/migrate.js
+   NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/migrate.js
    ```
-   > **Fail-Closed Guarantee:** When `DATABASE_URL` is set, PostgreSQL is mandatory. If connection or migration fails, the process closes any partial pool, logs a redacted `[DATABASE-FATAL]` error, and exits non-zero without falling back to SQLite.
-6. **Start / Restart the Node.js application** in cPanel **Setup Node.js App** (startup file: `dist-server/server.js`) and confirm the 1-minute cron worker points to:
-   ```bash
-   * * * * * cd /home/<cpanel_user>/newsplus-social-publisher && NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/worker.js --once >> /home/<cpanel_user>/logs/publisher-worker.log 2>&1
-   ```
-7. **Verify application health:**
+   When `DATABASE_URL` is configured, PostgreSQL is mandatory. A connection or migration failure must stop the process without silently falling back to SQLite.
+
+6. **Start / restart the Node.js application** in cPanel → Setup Node.js App. Confirm the configured application root is `news-social-publisher`, the domain is `publisher.newsplus.ink`, Node.js is 22.x, and the startup file is `dist-server/server.js`. Do not change the existing worker cron configuration as part of a routine application release unless the approved release specifically requires it.
+
+7. **Verify application health and perform the approved smoke tests:**
    ```bash
    curl -sf https://publisher.newsplus.ink/api/health
    ```
+   Also verify admin login, News+ feed loading, and the existing connected LinkedIn account without reconnecting OAuth or exposing tokens. If any check fails, stop and roll back.
 
 ---
 
 ## 3. Rollback Procedure
 If health checks or smoke tests fail after an upgrade:
-1. **Stop** the Node.js application in cPanel **Setup Node.js App**.
-2. **Restore the previous application files:**
-   ```bash
-   cd /home/<cpanel_user>/newsplus-social-publisher
-   tar -xzf ../newsplus-backup-<timestamp>.tar.gz
-   npm install --omit=dev
-   ```
-3. **Restore the pre-upgrade database backup (only if schema/data changed):**
-   ```bash
-   pg_restore --clean --if-exists --dbname="$DATABASE_URL" ../newsplus-pg-<timestamp>.dump
-   ```
-4. **Start** the Node.js application in cPanel and re-verify `https://publisher.newsplus.ink/api/health`.
+
+1. **Stop** the Node.js application in cPanel → Setup Node.js App.
+2. **Restore the previous application files** from the exact backup created before deployment. Preserve the current production `.env` and user uploads unless the incident specifically requires their restoration.
+3. Restore the PostgreSQL backup only if the approved deployment changed the schema/data and the rollback plan requires it. Database restoration is destructive; verify the target and backup before running `pg_restore`.
+4. **Start** the Node.js application and re-verify `https://publisher.newsplus.ink/api/health`, admin login, feed loading, and the existing LinkedIn connection.
+
+**Production safety:** Never use production credentials or live OAuth tokens in local tests. Never deploy an unreviewed branch or a release whose artifact hash has not been recorded and verified.
+
+## Automatic publishing schedule
+
+The default daily schedule uses Africa/Kigali time and contains 13 hourly article slots from 08:00 through 20:00 inclusive. Each article slot can create one destination post for every selected, connected account that is eligible for that platform. The scheduler remains disabled by default and approval is required by default; an administrator must explicitly enable the scheduler, choose destination accounts, and select automatic approval to publish without manual approval. Existing administrator-customized schedules are preserved by migration 008.
