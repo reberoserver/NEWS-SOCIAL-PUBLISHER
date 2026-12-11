@@ -9,16 +9,18 @@ import type {
   ServiceConnectionDiagnostic,
   SettingHealthStatus,
   SettingSource,
+  SocialPlatform,
   SqliteInspectionResult,
 } from '../shared/types.ts';
+import { getPlatformSpec } from '../shared/platforms.ts';
 import { GEMINI_MODEL_NAME, pingGeminiConnection } from './ai.ts';
 import { getEnvironmentStatus } from './config.ts';
 import { getDb } from './db.ts';
 import {
   DEFAULT_LINKEDIN_API_VERSION,
-  fetchLinkedInMemberProfile,
   validateLinkedInApiVersion,
 } from './linkedin.ts';
+import { getPlatformAdapter } from './platforms/registry.ts';
 import {
   clearAllRuntimeOverrides,
   clearStagedSqlitePathInBootstrap,
@@ -33,8 +35,11 @@ import {
   getEffectiveAppUrl,
   getEffectiveEncryptionKeyBuffer,
   getEffectiveGeminiApiKey,
+  getEffectiveGoogleCredentials,
   getEffectiveLinkedInCredentials,
+  getEffectiveMetaCredentials,
   getEffectiveNewsPlusBaseUrl,
+  getEffectiveTikTokCredentials,
   isStrongEncryptionKeyFormat,
   markRuntimeCacheHydrated,
   maskSecretValue,
@@ -69,6 +74,9 @@ interface SettingCatalogMeta {
 
 const ENCRYPTED_DB_SECRET_KEYS = new Set<AdminSettingKey>([
   'LINKEDIN_CLIENT_SECRET',
+  'FACEBOOK_APP_SECRET',
+  'GOOGLE_CLIENT_SECRET',
+  'TIKTOK_CLIENT_SECRET',
   'GEMINI_API_KEY',
   'SESSION_SECRET',
 ]);
@@ -135,6 +143,91 @@ export const ADMIN_SETTINGS_CATALOG: SettingCatalogMeta[] = [
     requiresRestartOnChange: false,
     requiresConfirmation: false,
     defaultValue: DEFAULT_LINKEDIN_API_VERSION,
+  },
+  {
+    key: 'FACEBOOK_APP_ID',
+    label: 'Meta App ID (FACEBOOK_APP_ID)',
+    description:
+      'Meta for Developers App ID powering both Facebook Pages OAuth and Instagram Graph API publishing.',
+    group: 'meta',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+  },
+  {
+    key: 'FACEBOOK_APP_SECRET',
+    label: 'Meta App Secret (FACEBOOK_APP_SECRET)',
+    description:
+      'Meta App Secret encrypted with AES-256-GCM at rest. Used for short-to-long-lived Graph token exchange.',
+    group: 'meta',
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+  },
+  {
+    key: 'META_GRAPH_API_VERSION',
+    label: 'Meta Graph API Version (META_GRAPH_API_VERSION)',
+    description:
+      'Version prefix for graph.facebook.com endpoints (e.g. v22.0) used by Facebook Pages & Instagram Graph.',
+    group: 'meta',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: 'v22.0',
+  },
+  {
+    key: 'GOOGLE_CLIENT_ID',
+    label: 'Google OAuth Client ID (GOOGLE_CLIENT_ID)',
+    description:
+      'Google Cloud OAuth 2.0 Web Client ID with YouTube Data API v3 enabled.',
+    group: 'youtube',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+  },
+  {
+    key: 'GOOGLE_CLIENT_SECRET',
+    label: 'Google OAuth Client Secret (GOOGLE_CLIENT_SECRET)',
+    description:
+      'Google Cloud OAuth Client Secret encrypted at rest for YouTube uploads and offline refresh tokens.',
+    group: 'youtube',
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+  },
+  {
+    key: 'TIKTOK_CLIENT_KEY',
+    label: 'TikTok Client Key (TIKTOK_CLIENT_KEY)',
+    description:
+      'TikTok Developer Portal Client Key with Login Kit and Content Posting API enabled.',
+    group: 'tiktok',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+  },
+  {
+    key: 'TIKTOK_CLIENT_SECRET',
+    label: 'TikTok Client Secret (TIKTOK_CLIENT_SECRET)',
+    description:
+      'TikTok Developer Client Secret encrypted at rest for PKCE token exchange and refresh.',
+    group: 'tiktok',
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
   },
   {
     key: 'SESSION_SECRET',
@@ -552,6 +645,12 @@ export async function getAdminSettingsSummaries(): Promise<AdminSettingSummary[]
       valid = check.valid;
       status = valid ? 'ready' : 'invalid';
       validationMessage = check.note;
+    } else if (meta.key === 'META_GRAPH_API_VERSION') {
+      valid = /^v\d+\.\d+$/.test(resolved.value);
+      status = valid ? 'ready' : 'invalid';
+      validationMessage = valid
+        ? `Using graph.facebook.com/${resolved.value}`
+        : 'Must match format v22.0';
     } else if (meta.key === 'SESSION_SECRET') {
       valid = configured ? resolved.value.length >= 32 : true;
       status = !configured ? 'missing' : valid ? 'ready' : 'invalid';
@@ -692,7 +791,7 @@ export async function rotateTokenEncryptionKey(
   }
 
   const secretRows = await db.query<{ key: string; value: string }>(
-    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`,
+    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`,
   );
 
   const reEncryptedSettingRows: Array<{ key: string; value: string }> = [];
@@ -1033,12 +1132,17 @@ export async function updateAdminSetting(
     };
   }
 
-  if (key === 'LINKEDIN_CLIENT_ID') {
-    if (rawValue.length < 6) {
-      throw new Error('LINKEDIN_CLIENT_ID appears invalid (too short).');
+  if (
+    key === 'LINKEDIN_CLIENT_ID' ||
+    key === 'FACEBOOK_APP_ID' ||
+    key === 'GOOGLE_CLIENT_ID' ||
+    key === 'TIKTOK_CLIENT_KEY'
+  ) {
+    if (rawValue.length < 4) {
+      throw new Error(`${key} appears invalid (too short).`);
     }
-    const updatedAt = await upsertDbSetting('LINKEDIN_CLIENT_ID', rawValue, false, actor.email);
-    setRuntimeOverride('LINKEDIN_CLIENT_ID', {
+    const updatedAt = await upsertDbSetting(key, rawValue, false, actor.email);
+    setRuntimeOverride(key, {
       value: rawValue,
       source: 'admin',
       updatedAt,
@@ -1049,21 +1153,48 @@ export async function updateAdminSetting(
       actorEmail: actor.email,
       action: 'admin_setting.updated',
       resourceType: 'system_settings',
-      resourceId: 'LINKEDIN_CLIENT_ID',
-      details: 'Updated LINKEDIN_CLIENT_ID',
+      resourceId: key,
+      details: `Updated ${key}`,
       ipAddress,
     });
     const summaries = await getAdminSettingsSummaries();
     return {
-      setting: summaries.find((s) => s.key === 'LINKEDIN_CLIENT_ID')!,
-      message: 'LinkedIn Client ID saved.',
+      setting: summaries.find((s) => s.key === key)!,
+      message: `${meta.label} saved.`,
     };
   }
 
-  // Remaining encrypted secrets: LINKEDIN_CLIENT_SECRET, GEMINI_API_KEY
-  if (key === 'LINKEDIN_CLIENT_SECRET' || key === 'GEMINI_API_KEY') {
-    if (rawValue.length < 8) {
-      throw new Error(`${key} must be at least 8 characters.`);
+  if (key === 'META_GRAPH_API_VERSION') {
+    if (!/^v\d+\.\d+$/.test(rawValue)) {
+      throw new Error('META_GRAPH_API_VERSION must follow format v22.0 (e.g. v21.0 or v22.0).');
+    }
+    const updatedAt = await upsertDbSetting(key, rawValue, false, actor.email);
+    setRuntimeOverride(key, {
+      value: rawValue,
+      source: 'admin',
+      updatedAt,
+      updatedBy: actor.email,
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: 'admin_setting.updated',
+      resourceType: 'system_settings',
+      resourceId: key,
+      details: `Updated META_GRAPH_API_VERSION=${rawValue}`,
+      ipAddress,
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === key)!,
+      message: `Meta Graph API version set to ${rawValue}.`,
+    };
+  }
+
+  // Remaining encrypted secrets
+  if (ENCRYPTED_DB_SECRET_KEYS.has(key)) {
+    if (rawValue.length < 6) {
+      throw new Error(`${key} must be at least 6 characters.`);
     }
     const encrypted = encryptSecret(rawValue);
     const updatedAt = await upsertDbSetting(key, encrypted, true, actor.email);
@@ -1221,15 +1352,37 @@ async function saveServiceDiagnostic(diag: ServiceConnectionDiagnostic): Promise
   }
 }
 
-export async function testLinkedInConnection(
+export async function testPlatformConnection(
+  platform: SocialPlatform,
   actor: { id: string; email: string },
   ipAddress = '',
 ): Promise<ServiceConnectionDiagnostic> {
-  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
-  const verCheck = validateLinkedInApiVersion(resolveSettingValue('LINKEDIN_API_VERSION', [], DEFAULT_LINKEDIN_API_VERSION).value);
-  const configSaved = Boolean(clientId && clientSecret);
-  const configValid = configSaved && verCheck.valid;
+  const spec = getPlatformSpec(platform);
+  const adapter = getPlatformAdapter(platform);
   const now = new Date().toISOString();
+  const label = `${spec.label} API & OAuth`;
+  const configSaved = adapter.isConfigured();
+
+  let configValid = configSaved;
+  const baseDetails: Record<string, string | number | boolean | null> = {
+    apiName: spec.officialApiName,
+  };
+  let invalidNote = '';
+
+  if (platform === 'linkedin') {
+    const verCheck = validateLinkedInApiVersion(
+      resolveSettingValue('LINKEDIN_API_VERSION', [], DEFAULT_LINKEDIN_API_VERSION).value,
+    );
+    configValid = configSaved && verCheck.valid;
+    baseDetails.apiVersion = verCheck.version;
+    if (!verCheck.valid) invalidNote = verCheck.note;
+  } else if (platform === 'facebook' || platform === 'instagram') {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const verValid = /^v\d+\.\d+$/.test(graphVersion);
+    configValid = configSaved && verValid;
+    baseDetails.graphVersion = graphVersion;
+    if (!verValid) invalidNote = 'META_GRAPH_API_VERSION must match format v22.0.';
+  }
 
   const db = await getDb();
   const account = await db.get<{
@@ -1237,48 +1390,49 @@ export async function testLinkedInConnection(
     display_name: string;
     platform_account_id: string;
     encrypted_access_token: string;
+    metadata_json: string | null;
     status: string;
-    token_expires_at: string | null;
   }>(
-    `SELECT id, display_name, platform_account_id, encrypted_access_token, status, token_expires_at
-     FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`,
+    `SELECT id, display_name, platform_account_id, encrypted_access_token, metadata_json, status
+     FROM social_accounts WHERE platform = ? ORDER BY updated_at DESC LIMIT 1`,
+    [platform],
   );
 
   if (!configSaved) {
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
+      service: platform,
+      label,
       status: 'missing',
       statusLabel: statusToLabel('missing'),
       configSaved: false,
       configValid: false,
       serviceReachable: null,
       accountConnected: false,
-      message: 'Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET before connecting LinkedIn.',
+      message: `Configure ${spec.label} OAuth credentials in Admin Settings before connecting.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version },
+      details: baseDetails,
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
 
-  if (!verCheck.valid) {
+  if (!configValid) {
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
+      service: platform,
+      label,
       status: 'invalid',
       statusLabel: statusToLabel('invalid'),
       configSaved: true,
       configValid: false,
       serviceReachable: null,
       accountConnected: account?.status === 'connected',
-      message: verCheck.note,
+      message: invalidNote || `${spec.label} configuration is invalid.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version },
+      details: baseDetails,
     };
     await saveServiceDiagnostic(diag);
     return diag;
@@ -1286,20 +1440,19 @@ export async function testLinkedInConnection(
 
   if (!account || account.status === 'disconnected' || !account.encrypted_access_token) {
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
+      service: platform,
+      label,
       status: 'ready',
       statusLabel: statusToLabel('ready'),
       configSaved: true,
       configValid: true,
       serviceReachable: null,
       accountConnected: false,
-      message:
-        'LinkedIn app credentials & API version are valid. Click Connect LinkedIn to authorize your personal profile.',
+      message: `${spec.label} credentials valid. Click Connect ${spec.label} in Accounts & Setup to authorize.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version },
+      details: baseDetails,
     };
     await saveServiceDiagnostic(diag);
     return diag;
@@ -1307,65 +1460,79 @@ export async function testLinkedInConnection(
 
   let accessToken = '';
   try {
-    accessToken = decryptWithKey(account.encrypted_access_token, getEffectiveEncryptionKeyBuffer(), 'v1');
+    accessToken = decryptWithKey(
+      account.encrypted_access_token,
+      getEffectiveEncryptionKeyBuffer(),
+      'v1',
+    );
   } catch {
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
+      service: platform,
+      label,
       status: 'connection_failed',
       statusLabel: statusToLabel('connection_failed'),
       configSaved: true,
       configValid: true,
       serviceReachable: false,
       accountConnected: false,
-      message:
-        'Stored LinkedIn OAuth token could not be decrypted with the current TOKEN_ENCRYPTION_KEY. Reconnect LinkedIn.',
+      message: `Stored ${spec.label} OAuth token could not be decrypted with active TOKEN_ENCRYPTION_KEY. Reconnect ${spec.label}.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version, accountName: account.display_name },
+      details: { ...baseDetails, accountName: account.display_name },
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
 
+  let metadata: Record<string, unknown> = {};
+  try {
+    metadata = JSON.parse(account.metadata_json || '{}') as Record<string, unknown>;
+  } catch {
+    metadata = {};
+  }
+
   const start = Date.now();
   try {
-    const profile = await fetchLinkedInMemberProfile(accessToken);
+    const testResult = await adapter.testConnection({
+      accessToken,
+      platformAccountId: account.platform_account_id,
+      metadata,
+    });
     const latencyMs = Date.now() - start;
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
-      status: 'connected',
-      statusLabel: statusToLabel('connected'),
+      service: platform,
+      label,
+      status: testResult.reachable ? 'connected' : 'connection_failed',
+      statusLabel: statusToLabel(testResult.reachable ? 'connected' : 'connection_failed'),
       configSaved: true,
       configValid: true,
-      serviceReachable: true,
-      accountConnected: true,
-      message: `Verified member token for ${profile.name} (${profile.sub}) via /v2/userinfo.`,
+      serviceReachable: testResult.reachable,
+      accountConnected: testResult.reachable,
+      message: testResult.message,
       latencyMs,
       checkedAt: now,
       checkedBy: actor.email,
       details: {
-        apiVersion: verCheck.version,
-        memberName: profile.name,
-        memberSub: profile.sub,
+        ...baseDetails,
+        ...(testResult.details || {}),
+        accountName: testResult.displayName || account.display_name,
       },
     };
     await saveServiceDiagnostic(diag);
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
-      action: 'admin.test_linkedin',
+      action: testResult.reachable ? `admin.test_${platform}` : `admin.test_${platform}_failed`,
       resourceType: 'service',
-      resourceId: 'linkedin',
-      details: `Connected (${profile.name}, ${latencyMs}ms)`,
+      resourceId: platform,
+      details: `${testResult.message} (${latencyMs}ms)`,
       ipAddress,
     });
     return diag;
   } catch (err) {
     const latencyMs = Date.now() - start;
-    const errMsg = err instanceof Error ? err.message : 'LinkedIn verification failed';
+    const errMsg = err instanceof Error ? err.message : `${spec.label} verification failed`;
     if (errMsg.includes('(401)')) {
       await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
         now,
@@ -1373,32 +1540,39 @@ export async function testLinkedInConnection(
       ]);
     }
     const diag: ServiceConnectionDiagnostic = {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
+      service: platform,
+      label,
       status: 'connection_failed',
       statusLabel: statusToLabel('connection_failed'),
       configSaved: true,
       configValid: true,
       serviceReachable: false,
       accountConnected: false,
-      message: `LinkedIn API probe failed: ${errMsg}`,
+      message: `${spec.label} API probe failed: ${errMsg}`,
       latencyMs,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version, accountName: account.display_name },
+      details: { ...baseDetails, accountName: account.display_name },
     };
     await saveServiceDiagnostic(diag);
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
-      action: 'admin.test_linkedin_failed',
+      action: `admin.test_${platform}_failed`,
       resourceType: 'service',
-      resourceId: 'linkedin',
+      resourceId: platform,
       details: errMsg,
       ipAddress,
     });
     return diag;
   }
+}
+
+export async function testLinkedInConnection(
+  actor: { id: string; email: string },
+  ipAddress = '',
+): Promise<ServiceConnectionDiagnostic> {
+  return testPlatformConnection('linkedin', actor, ipAddress);
 }
 
 export async function testGeminiConnection(
@@ -1627,41 +1801,130 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
   }>('SELECT * FROM service_diagnostics');
   const diagMap = new Map(storedDiags.map((r) => [r.service, r]));
 
-  const latestLinkedInAccount = await db.get<{ status: string; display_name: string }>(
-    `SELECT status, display_name FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`,
+  const latestAccounts = await db.query<{
+    platform: string;
+    status: string;
+    display_name: string;
+  }>(
+    `SELECT platform, status, display_name FROM social_accounts ORDER BY updated_at DESC`,
   );
 
-  // Build 4-dimension live diagnostics for each service
+  const accountCountsByPlatform = new Map<string, { connectedCount: number; latestName: string; latestStatus: string }>();
+  for (const acc of latestAccounts) {
+    const entry = accountCountsByPlatform.get(acc.platform) || {
+      connectedCount: 0,
+      latestName: acc.display_name,
+      latestStatus: acc.status,
+    };
+    if (acc.status === 'connected') {
+      entry.connectedCount += 1;
+      if (entry.latestStatus !== 'connected') {
+        entry.latestName = acc.display_name;
+        entry.latestStatus = 'connected';
+      }
+    }
+    accountCountsByPlatform.set(acc.platform, entry);
+  }
+
+  const buildSocialDiag = (
+    platform: SocialPlatform,
+    label: string,
+    configSaved: boolean,
+    configValid: boolean,
+    invalidMsg: string,
+    extraDetails: Record<string, string | number | boolean | null> = {},
+  ): ServiceConnectionDiagnostic => {
+    const stored = diagMap.get(platform);
+    const accInfo = accountCountsByPlatform.get(platform);
+    const connected = (accInfo?.connectedCount ?? 0) > 0;
+    let status: SettingHealthStatus = 'missing';
+    let message = `Configure ${getPlatformSpec(platform).label} OAuth credentials to enable connection.`;
+    if (!configSaved) {
+      status = 'missing';
+    } else if (!configValid) {
+      status = 'invalid';
+      message = invalidMsg;
+    } else if (connected) {
+      if (stored?.service_reachable === 0 || stored?.service_reachable === false) {
+        status = 'connection_failed';
+        message = stored.message;
+      } else {
+        status = 'connected';
+        message = `Connected: ${accInfo?.latestName}${accInfo && accInfo.connectedCount > 1 ? ` (+${accInfo.connectedCount - 1} more)` : ''}.`;
+      }
+    } else if (accInfo?.latestStatus === 'expired') {
+      status = 'connection_failed';
+      message = `${getPlatformSpec(platform).label} token expired. Reconnect OAuth.`;
+    } else {
+      status = 'ready';
+      message = `App credentials valid. Click Connect ${getPlatformSpec(platform).label} in Accounts & Setup.`;
+    }
+    return {
+      service: platform,
+      label,
+      status,
+      statusLabel: statusToLabel(status),
+      configSaved,
+      configValid,
+      serviceReachable:
+        stored?.service_reachable === null || stored?.service_reachable === undefined
+          ? null
+          : Boolean(stored.service_reachable),
+      accountConnected: connected,
+      message,
+      latencyMs: stored?.latency_ms ?? null,
+      checkedAt: stored?.checked_at ?? null,
+      checkedBy: stored?.checked_by ?? '',
+      details: extraDetails,
+    };
+  };
+
   const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   const liVer = validateLinkedInApiVersion(
     resolveSettingValue('LINKEDIN_API_VERSION', [], DEFAULT_LINKEDIN_API_VERSION).value,
   );
-  const liSaved = Boolean(clientId && clientSecret);
-  const liValid = liSaved && liVer.valid;
-  const liConnected = latestLinkedInAccount?.status === 'connected';
-  const storedLi = diagMap.get('linkedin');
-  let liStatus: SettingHealthStatus = 'missing';
-  let liMessage = 'Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET to enable OAuth.';
-  if (!liSaved) {
-    liStatus = 'missing';
-  } else if (!liValid) {
-    liStatus = 'invalid';
-    liMessage = liVer.note;
-  } else if (liConnected) {
-    if (storedLi?.service_reachable === 0 || storedLi?.service_reachable === false) {
-      liStatus = 'connection_failed';
-      liMessage = storedLi.message;
-    } else {
-      liStatus = 'connected';
-      liMessage = `Connected as ${latestLinkedInAccount?.display_name || 'LinkedIn Member'} (API v${liVer.version}).`;
-    }
-  } else if (latestLinkedInAccount?.status === 'expired') {
-    liStatus = 'connection_failed';
-    liMessage = 'LinkedIn token expired. Reconnect LinkedIn OAuth.';
-  } else {
-    liStatus = 'ready';
-    liMessage = 'App credentials valid. Click Connect LinkedIn to authorize personal profile.';
-  }
+  const { appId: metaAppId, appSecret: metaAppSecret, graphVersion } = getEffectiveMetaCredentials();
+  const { clientId: googleId, clientSecret: googleSecret } = getEffectiveGoogleCredentials();
+  const { clientKey: ttKey, clientSecret: ttSecret } = getEffectiveTikTokCredentials();
+
+  const linkedinDiag = buildSocialDiag(
+    'linkedin',
+    'LinkedIn API & Personal OAuth',
+    Boolean(clientId && clientSecret),
+    Boolean(clientId && clientSecret && liVer.valid),
+    liVer.note,
+    { apiVersion: liVer.version },
+  );
+  const facebookDiag = buildSocialDiag(
+    'facebook',
+    'Facebook Pages (Meta Graph API)',
+    Boolean(metaAppId && metaAppSecret),
+    Boolean(metaAppId && metaAppSecret && /^v\d+\.\d+$/.test(graphVersion)),
+    'Invalid META_GRAPH_API_VERSION.',
+    { graphVersion },
+  );
+  const instagramDiag = buildSocialDiag(
+    'instagram',
+    'Instagram Graph API (Business/Creator)',
+    Boolean(metaAppId && metaAppSecret),
+    Boolean(metaAppId && metaAppSecret && /^v\d+\.\d+$/.test(graphVersion)),
+    'Invalid META_GRAPH_API_VERSION.',
+    { graphVersion },
+  );
+  const youtubeDiag = buildSocialDiag(
+    'youtube',
+    'YouTube Data API v3 (Google OAuth)',
+    Boolean(googleId && googleSecret),
+    Boolean(googleId && googleSecret),
+    'Missing Google OAuth credentials.',
+  );
+  const tiktokDiag = buildSocialDiag(
+    'tiktok',
+    'TikTok Content Posting API v2',
+    Boolean(ttKey && ttSecret),
+    Boolean(ttKey && ttSecret),
+    'Missing TikTok Developer credentials.',
+  );
 
   const geminiKey = getEffectiveGeminiApiKey();
   const storedGemini = diagMap.get('gemini');
@@ -1712,24 +1975,11 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
       : `SQLite active at ${environment.activeSqlitePath}`;
 
   const services: ServiceConnectionDiagnostic[] = [
-    {
-      service: 'linkedin',
-      label: 'LinkedIn API & Personal OAuth',
-      status: liStatus,
-      statusLabel: statusToLabel(liStatus),
-      configSaved: liSaved,
-      configValid: liValid,
-      serviceReachable:
-        storedLi?.service_reachable === null || storedLi?.service_reachable === undefined
-          ? null
-          : Boolean(storedLi.service_reachable),
-      accountConnected: liConnected,
-      message: liMessage,
-      latencyMs: storedLi?.latency_ms ?? null,
-      checkedAt: storedLi?.checked_at ?? null,
-      checkedBy: storedLi?.checked_by ?? '',
-      details: { apiVersion: liVer.version },
-    },
+    linkedinDiag,
+    facebookDiag,
+    instagramDiag,
+    youtubeDiag,
+    tiktokDiag,
     {
       service: 'gemini',
       label: 'Google Gemini AI Studio',

@@ -303,6 +303,40 @@ export function getEffectiveLinkedInApiVersionRaw(): string {
   return resolveSettingValue('LINKEDIN_API_VERSION', [], '202611').value;
 }
 
+export function getEffectiveMetaCredentials(): {
+  appId: string;
+  appSecret: string;
+  graphVersion: string;
+} {
+  const rawVer = resolveSettingValue('META_GRAPH_API_VERSION', [], 'v22.0').value || 'v22.0';
+  const normalizedVer = rawVer.startsWith('v') ? rawVer : `v${rawVer}`;
+  return {
+    appId: resolveSettingValue('FACEBOOK_APP_ID').value,
+    appSecret: resolveSettingValue('FACEBOOK_APP_SECRET').value,
+    graphVersion: normalizedVer,
+  };
+}
+
+export function getEffectiveGoogleCredentials(): {
+  clientId: string;
+  clientSecret: string;
+} {
+  return {
+    clientId: resolveSettingValue('GOOGLE_CLIENT_ID').value,
+    clientSecret: resolveSettingValue('GOOGLE_CLIENT_SECRET').value,
+  };
+}
+
+export function getEffectiveTikTokCredentials(): {
+  clientKey: string;
+  clientSecret: string;
+} {
+  return {
+    clientKey: resolveSettingValue('TIKTOK_CLIENT_KEY').value,
+    clientSecret: resolveSettingValue('TIKTOK_CLIENT_SECRET').value,
+  };
+}
+
 export function getEffectiveSessionSecret(): string {
   const res = resolveSettingValue('SESSION_SECRET');
   if (res.value && res.value.length >= 16) return res.value;

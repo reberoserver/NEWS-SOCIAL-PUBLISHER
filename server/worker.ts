@@ -59,7 +59,7 @@ export async function runWorkerTick(): Promise<{
 
     for (const stale of stalePosts) {
       const recoveryMsg =
-        'Publication lease expired after worker interruption. Verify on LinkedIn before retrying to avoid duplicate posts.';
+        'Publication lease expired after worker interruption. Verify on target platform before retrying to avoid duplicate posts.';
       const res = await db.run(
         `UPDATE posts
          SET status = 'failed',

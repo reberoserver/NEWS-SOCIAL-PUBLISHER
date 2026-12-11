@@ -1,7 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Download, ExternalLink, History, Shield } from 'lucide-react';
-import type { AuditLogItem, PublishingHistoryItem, WorkspaceUser } from '../../shared/types';
+import { ALL_SOCIAL_PLATFORMS, getPlatformSpec } from '../../shared/platforms';
+import type {
+  AuditLogItem,
+  PublishingHistoryItem,
+  SocialPlatform,
+  WorkspaceUser,
+} from '../../shared/types';
 import { formatKigaliDateTime } from '../utils/timezone';
+import { PlatformBadge } from './PlatformBadge';
 import { PostStatusText } from './StatusText';
 
 interface HistoryAuditViewProps {
@@ -20,22 +27,25 @@ export function HistoryAuditView({
   const isAdmin = user.role === 'admin';
   const [subTab, setSubTab] = useState<'history' | 'audit'>('history');
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'failed'>('all');
+  const [platformFilter, setPlatformFilter] = useState<'all' | SocialPlatform>('all');
   const [search, setSearch] = useState('');
 
   const filteredHistory = useMemo(() => {
     const q = search.trim().toLowerCase();
     return history.filter((item) => {
       if (statusFilter !== 'all' && item.status !== statusFilter) return false;
+      if (platformFilter !== 'all' && item.platform !== platformFilter) return false;
       if (!q) return true;
       return (
         item.postContent.toLowerCase().includes(q) ||
         item.platformPostId.toLowerCase().includes(q) ||
+        item.platform.toLowerCase().includes(q) ||
         item.accountName.toLowerCase().includes(q) ||
         item.articleTitle.toLowerCase().includes(q) ||
         item.errorDetails.toLowerCase().includes(q)
       );
     });
-  }, [history, statusFilter, search]);
+  }, [history, statusFilter, platformFilter, search]);
 
   const handleDownloadCsv = () => {
     const escape = (val: string) => {
@@ -48,6 +58,7 @@ export function HistoryAuditView({
       'Account',
       'Status',
       'Platform Post ID',
+      'Platform URL',
       'Approved By',
       'Article URL',
       'Error Details',
@@ -60,6 +71,7 @@ export function HistoryAuditView({
         h.accountName,
         h.status,
         h.platformPostId,
+        h.platformUrl,
         h.approvedBy,
         h.articleUrl,
         h.errorDetails,
@@ -124,28 +136,43 @@ export function HistoryAuditView({
 
       {subTab === 'history' ? (
         <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row gap-3 justify-between">
+          <div className="flex flex-col lg:flex-row gap-3 justify-between">
             <input
               type="search"
               aria-label="Search publishing history"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search content, LinkedIn post ID, approver, or error..."
+              placeholder="Search content, platform, post ID, approver, or error..."
               className="flex-1 max-w-md px-3.5 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white placeholder-slate-500"
             />
-            <div className="flex items-center gap-1 p-1 bg-[#111827] border border-white/10 rounded-lg self-start">
-              {(['all', 'published', 'failed'] as const).map((s) => (
-                <button
-                  key={s}
-                  type="button"
-                  onClick={() => setStatusFilter(s)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md capitalize cursor-pointer ${
-                    statusFilter === s ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {s}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-3">
+              <select
+                aria-label="Filter by platform"
+                value={platformFilter}
+                onChange={(e) => setPlatformFilter(e.target.value as 'all' | SocialPlatform)}
+                className="px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-slate-200"
+              >
+                <option value="all">All Platforms</option>
+                {ALL_SOCIAL_PLATFORMS.map((p) => (
+                  <option key={p} value={p}>
+                    {getPlatformSpec(p).label}
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-1 p-1 bg-[#111827] border border-white/10 rounded-lg self-start">
+                {(['all', 'published', 'failed'] as const).map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setStatusFilter(s)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md capitalize cursor-pointer ${
+                      statusFilter === s ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -154,7 +181,7 @@ export function HistoryAuditView({
               <div className="p-12 text-center">
                 <p className="text-sm font-medium text-white">No publishing records found</p>
                 <p className="text-xs text-slate-400 mt-1">
-                  Every direct or scheduled LinkedIn delivery attempt is permanently recorded here.
+                  Every direct or scheduled delivery across LinkedIn, Facebook, Instagram, YouTube, and TikTok is permanently recorded here.
                 </p>
               </div>
             ) : (
@@ -176,9 +203,9 @@ export function HistoryAuditView({
                         <td className="py-3.5 px-4 font-mono text-slate-300 whitespace-nowrap tabular-nums">
                           {formatKigaliDateTime(row.publishedAt)}
                         </td>
-                        <td className="py-3.5 px-4 whitespace-nowrap">
-                          <span className="text-white font-medium capitalize">{row.platform}</span>
-                          <span className="block text-slate-400">{row.accountName || 'Personal'}</span>
+                        <td className="py-3.5 px-4 whitespace-nowrap space-y-1">
+                          <PlatformBadge platform={row.platform} />
+                          <span className="block text-slate-400">{row.accountName || 'Account'}</span>
                         </td>
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           <PostStatusText status={row.status} />
@@ -198,7 +225,19 @@ export function HistoryAuditView({
                         </td>
                         <td className="py-3.5 px-4 max-w-xs font-mono">
                           {row.status === 'published' ? (
-                            <span className="text-emerald-300 break-all">{row.platformPostId}</span>
+                            <div className="space-y-1">
+                              <span className="text-emerald-300 break-all block">{row.platformPostId}</span>
+                              {row.platformUrl && (
+                                <a
+                                  href={row.platformUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:underline"
+                                >
+                                  View Live Post <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
                           ) : (
                             <span className="text-red-300 break-words">{row.errorDetails}</span>
                           )}

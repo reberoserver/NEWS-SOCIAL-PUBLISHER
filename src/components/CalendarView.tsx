@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, Clock, Play, RotateCcw, XCircle } from 'lucide-react';
-import type { PostRecord, WorkspaceUser } from '../../shared/types';
+import { ALL_SOCIAL_PLATFORMS, getPlatformSpec, isValidSocialPlatform } from '../../shared/platforms';
+import type { PostRecord, SocialPlatform, WorkspaceUser } from '../../shared/types';
 import { apiFetch } from '../lib/api';
 import {
   formatKigaliDateTime,
@@ -9,6 +10,7 @@ import {
   getWeekDaysFromDate,
   kigaliLocalToUtcIso,
 } from '../utils/timezone';
+import { PlatformBadge } from './PlatformBadge';
 import { PostStatusText } from './StatusText';
 
 interface CalendarViewProps {
@@ -26,6 +28,7 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
 
   const todayKigali = getKigaliDateAndTimeParts(new Date()).date;
   const [mode, setMode] = useState<CalendarMode>('month');
+  const [platformFilter, setPlatformFilter] = useState<'all' | SocialPlatform>('all');
   const [focusDate, setFocusDate] = useState(todayKigali);
 
   const [selectedPost, setSelectedPost] = useState<PostRecord | null>(null);
@@ -38,9 +41,11 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
   const calendarPosts = useMemo(
     () =>
       posts.filter(
-        (p) => p.status === 'scheduled' || p.status === 'published' || p.status === 'failed',
+        (p) =>
+          (p.status === 'scheduled' || p.status === 'published' || p.status === 'failed') &&
+          (platformFilter === 'all' || p.platform === platformFilter),
       ),
-    [posts],
+    [posts, platformFilter],
   );
 
   const schedulablePosts = useMemo(
@@ -108,6 +113,9 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
   ) => {
     setBusy(true);
     setFeedback(null);
+    const platformLabel = getPlatformSpec(
+      isValidSocialPlatform(post.platform) ? post.platform : 'linkedin',
+    ).label;
     try {
       if (action === 'publish') {
         const res = await apiFetch<{ platformPostId?: string }>(`/api/posts/${post.id}/publish`, {
@@ -115,7 +123,7 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
         });
         setFeedback({
           type: 'success',
-          message: `Published to LinkedIn (${res.platformPostId}).`,
+          message: `Published to ${platformLabel} (${res.platformPostId}).`,
         });
       } else if (action === 'cancel') {
         await apiFetch(`/api/posts/${post.id}/cancel`, { method: 'POST' });
@@ -188,21 +196,51 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
           </div>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-[#090d16] border border-white/10 rounded-lg self-start">
-          {(['month', 'week', 'day'] as const).map((viewMode) => (
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Platform Filter */}
+          <div className="flex items-center gap-1 p-1 bg-[#090d16] border border-white/10 rounded-lg">
             <button
-              key={viewMode}
               type="button"
-              onClick={() => setMode(viewMode)}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md capitalize transition-colors cursor-pointer ${
-                mode === viewMode
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-white'
+              onClick={() => setPlatformFilter('all')}
+              className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                platformFilter === 'all' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
               }`}
             >
-              {viewMode}
+              All
             </button>
-          ))}
+            {ALL_SOCIAL_PLATFORMS.map((p) => {
+              const spec = getPlatformSpec(p);
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPlatformFilter(p)}
+                  className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
+                    platformFilter === p ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {spec.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1 p-1 bg-[#090d16] border border-white/10 rounded-lg self-start">
+            {(['month', 'week', 'day'] as const).map((viewMode) => (
+              <button
+                key={viewMode}
+                type="button"
+                onClick={() => setMode(viewMode)}
+                className={`px-3.5 py-1.5 text-xs font-medium rounded-md capitalize transition-colors cursor-pointer ${
+                  mode === viewMode
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {viewMode}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -235,7 +273,7 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
               <option value="">Select post to schedule...</option>
               {schedulablePosts.map((p) => (
                 <option key={p.id} value={p.id}>
-                  [{p.status}] {(p.title || p.content).slice(0, 65)}
+                  [{getPlatformSpec(p.platform).shortLabel} · {p.status}] {(p.title || p.content).slice(0, 60)}
                 </option>
               ))}
             </select>
@@ -293,7 +331,7 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
               return (
                 <div
                   key={day}
-                  className={`min-h-[112px] p-2 ${
+                  className={`min-h-[116px] p-2 ${
                     inCurrentMonth ? 'bg-[#111827]' : 'bg-[#090d16]/70'
                   }`}
                 >
@@ -322,6 +360,9 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
                         onClick={() => openInspector(post)}
                         className="w-full text-left px-2 py-1 rounded bg-[#161f30] hover:bg-[#1e293b] border border-white/10 text-[11px] text-slate-200 truncate cursor-pointer"
                       >
+                        <span className="font-mono text-blue-300 mr-1">
+                          [{getPlatformSpec(post.platform).shortLabel}]
+                        </span>
                         <span className="font-mono text-slate-400 mr-1">
                           {getKigaliDateAndTimeParts(post.scheduledAt || post.publishedAt || post.updatedAt).time}
                         </span>
@@ -365,14 +406,15 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
                         key={post.id}
                         type="button"
                         onClick={() => openInspector(post)}
-                        className="w-full text-left p-2.5 rounded-lg bg-[#090d16] hover:bg-white/5 border border-white/10 space-y-1 cursor-pointer"
+                        className="w-full text-left p-2.5 rounded-lg bg-[#090d16] hover:bg-white/5 border border-white/10 space-y-1.5 cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-1">
-                          <PostStatusText status={post.status} />
+                          <PlatformBadge platform={post.platform} compact />
                           <span className="text-[10px] font-mono text-slate-400">
                             {getKigaliDateAndTimeParts(post.scheduledAt || post.publishedAt || post.updatedAt).time}
                           </span>
                         </div>
+                        <PostStatusText status={post.status} />
                         <p className="text-xs text-slate-200 line-clamp-2">
                           {post.title || post.content}
                         </p>
@@ -406,7 +448,8 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
               {(postsByKigaliDay.get(focusDate) ?? []).map((post) => (
                 <div key={post.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1 min-w-0">
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <PlatformBadge platform={post.platform} />
                       <PostStatusText status={post.status} />
                       <span className="text-xs font-mono text-slate-400 tabular-nums">
                         {formatKigaliDateTime(post.scheduledAt || post.publishedAt)}
@@ -445,13 +488,17 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
         <div className="bg-[#111827] border border-blue-500/40 rounded-xl p-5 space-y-4">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <PlatformBadge platform={selectedPost.platform} />
                 <PostStatusText status={selectedPost.status} />
                 <span className="text-xs font-mono text-slate-400">
                   {formatKigaliDateTime(selectedPost.scheduledAt || selectedPost.publishedAt)}
                 </span>
               </div>
-              <p className="mt-2 text-sm text-white whitespace-pre-wrap">{selectedPost.content}</p>
+              {selectedPost.title && (
+                <p className="mt-2 text-xs font-semibold text-blue-300">{selectedPost.title}</p>
+              )}
+              <p className="mt-1.5 text-sm text-white whitespace-pre-wrap">{selectedPost.content}</p>
             </div>
             <button
               type="button"

@@ -1,4 +1,11 @@
-import type { AppSettingsMap, PostStatus, UserRole } from '../shared/types.ts';
+import type {
+  AppSettingsMap,
+  PlatformPostConfig,
+  PostMediaItem,
+  PostStatus,
+  SocialPlatform,
+} from '../shared/types.ts';
+import { getPlatformSpec } from '../shared/platforms.ts';
 
 export type WorkspaceAction =
   | 'view_workspace'
@@ -15,7 +22,7 @@ export type WorkspaceAction =
   | 'manage_users'
   | 'view_audit_logs';
 
-const ROLE_PERMISSIONS: Record<UserRole, Set<WorkspaceAction>> = {
+const ROLE_PERMISSIONS: Record<'admin' | 'editor' | 'viewer', Set<WorkspaceAction>> = {
   viewer: new Set(['view_workspace']),
   editor: new Set([
     'view_workspace',
@@ -42,7 +49,10 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<WorkspaceAction>> = {
   ]),
 };
 
-export function canUserPerform(role: UserRole, action: WorkspaceAction): boolean {
+export function canUserPerform(
+  role: 'admin' | 'editor' | 'viewer',
+  action: WorkspaceAction,
+): boolean {
   return ROLE_PERMISSIONS[role]?.has(action) ?? false;
 }
 
@@ -94,6 +104,187 @@ export function buildLinkedInCommentary(
     return combined;
   }
   return `${combined.slice(0, LINKEDIN_MAX_COMMENTARY_LENGTH - 1).trimEnd()}…`;
+}
+
+export function formatPlatformContent(
+  platform: SocialPlatform,
+  input: {
+    content: string;
+    hashtags: string[];
+    articleUrl?: string;
+    title?: string;
+  },
+): { text: string; title: string; hashtags: string[] } {
+  if (platform === 'linkedin') {
+    const text = buildLinkedInCommentary(input.content, input.hashtags, input.articleUrl);
+    return {
+      text,
+      title: (input.title || '').trim(),
+      hashtags: normalizeHashtags(input.hashtags),
+    };
+  }
+
+  const spec = getPlatformSpec(platform);
+  const base = input.content.trim();
+  const normalizedTags = normalizeHashtags(input.hashtags).slice(0, spec.maxHashtags);
+  const missingTags = normalizedTags.filter(
+    (tag) => !base.toLowerCase().includes(tag.toLowerCase()),
+  );
+
+  const parts: string[] = [base];
+  const urlTrimmed = (input.articleUrl || '').trim();
+
+  if ((platform === 'facebook' || platform === 'youtube') && urlTrimmed && !base.includes(urlTrimmed)) {
+    parts.push(`Full story on News+: ${urlTrimmed}`);
+  } else if (platform === 'instagram' && urlTrimmed && !base.includes(urlTrimmed) && !base.toLowerCase().includes('newsplus.ink')) {
+    parts.push('Full coverage on News+ (newsplus.ink)');
+  }
+
+  if (missingTags.length > 0) {
+    parts.push(missingTags.join(' '));
+  }
+
+  let combined = parts.filter(Boolean).join('\n\n');
+  if (combined.length > spec.maxCaptionLength) {
+    combined = `${combined.slice(0, spec.maxCaptionLength - 1).trimEnd()}…`;
+  }
+
+  const formattedTitle = (input.title || '').trim().slice(0, spec.maxTitleLength);
+  return {
+    text: combined,
+    title: formattedTitle,
+    hashtags: normalizedTags,
+  };
+}
+
+export function inferMediaKind(url: string, mimeType?: string): 'image' | 'video' {
+  if (mimeType?.startsWith('video/')) return 'video';
+  const cleanUrl = url.split('?')[0].toLowerCase();
+  if (
+    cleanUrl.endsWith('.mp4') ||
+    cleanUrl.endsWith('.mov') ||
+    cleanUrl.endsWith('.webm') ||
+    cleanUrl.endsWith('.m4v')
+  ) {
+    return 'video';
+  }
+  return 'image';
+}
+
+export function normalizeMediaItems(
+  mediaUrls: string[],
+  mediaItems?: PostMediaItem[],
+): PostMediaItem[] {
+  const byUrl = new Map<string, PostMediaItem>();
+  for (const item of mediaItems || []) {
+    if (!item?.url) continue;
+    byUrl.set(item.url, {
+      url: item.url,
+      kind: item.kind === 'video' ? 'video' : inferMediaKind(item.url, item.mimeType),
+      mimeType: item.mimeType,
+      fileName: item.fileName,
+      sizeBytes: item.sizeBytes,
+    });
+  }
+  for (const url of mediaUrls || []) {
+    if (!url || byUrl.has(url)) continue;
+    byUrl.set(url, {
+      url,
+      kind: inferMediaKind(url),
+    });
+  }
+  return Array.from(byUrl.values());
+}
+
+export function validatePostForPlatform(input: {
+  platform: SocialPlatform;
+  title: string;
+  content: string;
+  hashtags: string[];
+  mediaItems: PostMediaItem[];
+  articleUrl?: string;
+  platformConfig?: PlatformPostConfig;
+}): { ok: true } | { ok: false; reason: string } {
+  const spec = getPlatformSpec(input.platform);
+  const images = input.mediaItems.filter((m) => m.kind === 'image');
+  const videos = input.mediaItems.filter((m) => m.kind === 'video');
+
+  if (!input.content.trim()) {
+    return { ok: false, reason: 'Post text / caption cannot be empty.' };
+  }
+
+  const formatted = formatPlatformContent(input.platform, {
+    content: input.content,
+    hashtags: input.hashtags,
+    articleUrl: input.articleUrl,
+    title: input.platformConfig?.youtubeTitle || input.title,
+  });
+
+  if (formatted.text.length > spec.maxCaptionLength) {
+    return {
+      ok: false,
+      reason: `${spec.label} caption exceeds maximum ${spec.maxCaptionLength} characters.`,
+    };
+  }
+
+  if (input.platform === 'instagram') {
+    if (images.length === 0 && videos.length === 0) {
+      return {
+        ok: false,
+        reason:
+          'Instagram Graph API requires at least one image or video (Reels). Text-only Instagram posts are not permitted.',
+      };
+    }
+    if (images.length > spec.mediaLimits.maxImages) {
+      return {
+        ok: false,
+        reason: `Instagram supports at most ${spec.mediaLimits.maxImages} images per carousel.`,
+      };
+    }
+  }
+
+  if (input.platform === 'youtube') {
+    if (videos.length === 0) {
+      return {
+        ok: false,
+        reason:
+          'YouTube Data API v3 requires a video upload (MP4, MOV, or WebM) to publish a video.',
+      };
+    }
+    const ytTitle = (input.platformConfig?.youtubeTitle || input.title || '').trim();
+    if (!ytTitle) {
+      return {
+        ok: false,
+        reason: 'YouTube requires a Video Title (max 100 characters).',
+      };
+    }
+  }
+
+  if (input.platform === 'tiktok') {
+    if (videos.length === 0 && images.length === 0) {
+      return {
+        ok: false,
+        reason:
+          'TikTok Content Posting API v2 requires a video file or photo carousel images.',
+      };
+    }
+  }
+
+  if (input.platform === 'facebook' && images.length > spec.mediaLimits.maxImages) {
+    return {
+      ok: false,
+      reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`,
+    };
+  }
+
+  if (input.platform === 'linkedin' && images.length > spec.mediaLimits.maxImages) {
+    return {
+      ok: false,
+      reason: `LinkedIn supports up to ${spec.mediaLimits.maxImages} images per post.`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export function validateApprovalForPublish(

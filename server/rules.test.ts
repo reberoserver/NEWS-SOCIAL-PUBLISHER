@@ -4,9 +4,13 @@ import { decodeHtmlEntities } from './newsplus';
 import {
   buildLinkedInCommentary,
   canUserPerform,
+  formatPlatformContent,
+  inferMediaKind,
   normalizeHashtags,
+  normalizeMediaItems,
   resolvePostStatusAfterEdit,
   validateApprovalForPublish,
+  validatePostForPlatform,
 } from './rules';
 
 test('RBAC matrix restricts viewer and editor properly while permitting admin', () => {
@@ -73,5 +77,91 @@ test('decodeHtmlEntities decodes named and numeric entities cleanly', () => {
   assert.equal(
     decodeHtmlEntities('ASUNCION, Dec 10 (Reuters)&nbsp;-&nbsp;Caf&#xE9; &amp; News'),
     'ASUNCION, Dec 10 (Reuters) - Café & News',
+  );
+});
+
+test('formatPlatformContent and validatePostForPlatform enforce platform-specific API constraints', () => {
+  // Instagram suppresses raw clickable external URLs and rejects text-only posts
+  const igFormatted = formatPlatformContent('instagram', {
+    content: 'Kigali tech ecosystem expands rapidly.',
+    hashtags: ['NewsPlus', 'Kigali'],
+    articleUrl: 'https://newsplus.ink/article/kigali-tech',
+  });
+  assert.equal(igFormatted.text.includes('https://newsplus.ink/article/kigali-tech'), false);
+  assert.equal(igFormatted.text.includes('newsplus.ink'), true);
+  assert.equal(igFormatted.text.includes('#NewsPlus #Kigali'), true);
+
+  const igTextOnly = validatePostForPlatform({
+    platform: 'instagram',
+    title: 'IG Test',
+    content: 'No image attached',
+    hashtags: ['#NewsPlus'],
+    mediaItems: [],
+  });
+  assert.equal(igTextOnly.ok, false);
+
+  const igWithImage = validatePostForPlatform({
+    platform: 'instagram',
+    title: 'IG Valid',
+    content: 'Visual update',
+    hashtags: ['#NewsPlus'],
+    mediaItems: [{ url: '/api/uploads/photo.jpg', kind: 'image' }],
+  });
+  assert.equal(igWithImage.ok, true);
+
+  // YouTube requires a video and a title
+  const ytNoVideo = validatePostForPlatform({
+    platform: 'youtube',
+    title: 'YT Dispatch',
+    content: 'Description',
+    hashtags: [],
+    mediaItems: [{ url: '/api/uploads/photo.jpg', kind: 'image' }],
+  });
+  assert.equal(ytNoVideo.ok, false);
+
+  const ytNoTitle = validatePostForPlatform({
+    platform: 'youtube',
+    title: '',
+    content: 'Description',
+    hashtags: [],
+    mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+  });
+  assert.equal(ytNoTitle.ok, false);
+
+  const ytValid = validatePostForPlatform({
+    platform: 'youtube',
+    title: 'Rwanda Innovation Dispatch',
+    content: 'Description',
+    hashtags: ['#Rwanda'],
+    mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+  });
+  assert.equal(ytValid.ok, true);
+
+  // TikTok requires video or photo carousel; Facebook allows link/text-only
+  const ttNoMedia = validatePostForPlatform({
+    platform: 'tiktok',
+    title: 'TikTok Test',
+    content: 'Short caption',
+    hashtags: [],
+    mediaItems: [],
+  });
+  assert.equal(ttNoMedia.ok, false);
+
+  const fbTextOnly = validatePostForPlatform({
+    platform: 'facebook',
+    title: 'Facebook Update',
+    content: 'Breaking update from News+.',
+    hashtags: ['#NewsPlus'],
+    mediaItems: [],
+    articleUrl: 'https://newsplus.ink/article/fb-1',
+  });
+  assert.equal(fbTextOnly.ok, true);
+
+  assert.equal(inferMediaKind('/api/uploads/demo.mp4'), 'video');
+  assert.equal(inferMediaKind('/api/uploads/demo.jpg'), 'image');
+  const normalized = normalizeMediaItems(['/api/uploads/clip.mov', '/api/uploads/pic.png']);
+  assert.deepEqual(
+    normalized.map((m) => m.kind),
+    ['video', 'image'],
   );
 });

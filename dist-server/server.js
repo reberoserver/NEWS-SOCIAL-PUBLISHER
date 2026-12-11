@@ -6,6 +6,202 @@ import path6 from "node:path";
 import cookieParser from "cookie-parser";
 import express from "express";
 
+// shared/platforms.ts
+var ALL_SOCIAL_PLATFORMS = [
+  "linkedin",
+  "facebook",
+  "instagram",
+  "youtube",
+  "tiktok"
+];
+var PLATFORM_SPECS = {
+  linkedin: {
+    id: "linkedin",
+    label: "LinkedIn",
+    shortLabel: "LI",
+    accentHex: "#0A66C2",
+    badgeTextClass: "text-[#60a5fa]",
+    maxCaptionLength: 3e3,
+    maxTitleLength: 200,
+    maxHashtags: 10,
+    recommendedHashtags: 4,
+    mediaLimits: {
+      supportsTextOnly: true,
+      supportsLinks: true,
+      supportsImages: true,
+      supportsVideo: true,
+      requiresMedia: false,
+      requiresVideo: false,
+      maxImages: 20,
+      maxImageSizeMb: 8,
+      maxVideoSizeMb: 200,
+      maxVideoDurationSec: 600,
+      acceptedImageMimes: ["image/jpeg", "image/png", "image/gif"],
+      acceptedVideoMimes: ["video/mp4"]
+    },
+    oauthCallbackPath: "/auth/callback",
+    officialApiName: "LinkedIn REST Posts & Media API (/rest/posts)",
+    requiredScopes: ["openid", "profile", "email", "w_member_social"],
+    appReviewNotes: "Self-serve via Share on LinkedIn + Sign In with LinkedIn OpenID Connect. Company page posting (w_organization_social) requires Community Management API review.",
+    publishingRestrictions: [
+      "Commentary max 3,000 characters; 1\u201320 images or 1 native video per post.",
+      "Personal OAuth tokens expire after 60 days; refresh or reconnect cleanly."
+    ],
+    developerPortalUrl: "https://www.linkedin.com/developers/apps"
+  },
+  facebook: {
+    id: "facebook",
+    label: "Facebook Pages",
+    shortLabel: "FB",
+    accentHex: "#1877F2",
+    badgeTextClass: "text-[#38bdf8]",
+    maxCaptionLength: 63206,
+    maxTitleLength: 255,
+    maxHashtags: 15,
+    recommendedHashtags: 3,
+    mediaLimits: {
+      supportsTextOnly: true,
+      supportsLinks: true,
+      supportsImages: true,
+      supportsVideo: true,
+      requiresMedia: false,
+      requiresVideo: false,
+      maxImages: 10,
+      maxImageSizeMb: 10,
+      maxVideoSizeMb: 250,
+      maxVideoDurationSec: 14400,
+      acceptedImageMimes: ["image/jpeg", "image/png", "image/gif"],
+      acceptedVideoMimes: ["video/mp4", "video/quicktime", "video/webm"]
+    },
+    oauthCallbackPath: "/auth/callback/facebook",
+    officialApiName: "Meta Graph API (/{page-id}/feed, /photos, /videos)",
+    requiredScopes: ["pages_show_list", "pages_read_engagement", "pages_manage_posts"],
+    appReviewNotes: "Requires Meta App Review & Business Verification for pages_manage_posts and pages_read_engagement before non-admin/public Page publishing in Live mode.",
+    publishingRestrictions: [
+      "Publishes to managed Facebook Pages using Page Access Tokens from /me/accounts (personal user profile feed API is deprecated).",
+      "Link + photo/video cannot be combined as separate OG attachment cards in a single /photos call; URLs in message stay clickable."
+    ],
+    developerPortalUrl: "https://developers.facebook.com/apps/"
+  },
+  instagram: {
+    id: "instagram",
+    label: "Instagram",
+    shortLabel: "IG",
+    accentHex: "#E4405F",
+    badgeTextClass: "text-[#f472b6]",
+    maxCaptionLength: 2200,
+    maxTitleLength: 100,
+    maxHashtags: 30,
+    recommendedHashtags: 8,
+    mediaLimits: {
+      supportsTextOnly: false,
+      supportsLinks: false,
+      supportsImages: true,
+      supportsVideo: true,
+      requiresMedia: true,
+      requiresVideo: false,
+      maxImages: 10,
+      maxImageSizeMb: 8,
+      maxVideoSizeMb: 200,
+      maxVideoDurationSec: 900,
+      acceptedImageMimes: ["image/jpeg", "image/png"],
+      acceptedVideoMimes: ["video/mp4", "video/quicktime"]
+    },
+    oauthCallbackPath: "/auth/callback/instagram",
+    officialApiName: "Instagram Graph API (/{ig-user-id}/media & /media_publish)",
+    requiredScopes: [
+      "instagram_basic",
+      "instagram_content_publish",
+      "pages_show_list",
+      "pages_read_engagement"
+    ],
+    appReviewNotes: "Requires an Instagram Professional (Business or Creator) account linked to a Facebook Page, plus Meta App Review for instagram_content_publish.",
+    publishingRestrictions: [
+      "Text-only posts are NOT permitted by Instagram Graph API; requires at least 1 JPEG/PNG image, carousel (2\u201310), or Reels video.",
+      "Captions do not render clickable external hyperlinks (2,200 chars max, up to 30 hashtags). Rate limit: 50\u2013100 API-published posts per 24h."
+    ],
+    developerPortalUrl: "https://developers.facebook.com/docs/instagram-platform"
+  },
+  youtube: {
+    id: "youtube",
+    label: "YouTube",
+    shortLabel: "YT",
+    accentHex: "#FF0000",
+    badgeTextClass: "text-[#f87171]",
+    maxCaptionLength: 5e3,
+    maxTitleLength: 100,
+    maxHashtags: 15,
+    recommendedHashtags: 5,
+    mediaLimits: {
+      supportsTextOnly: false,
+      supportsLinks: true,
+      supportsImages: false,
+      supportsVideo: true,
+      requiresMedia: true,
+      requiresVideo: true,
+      maxImages: 0,
+      maxImageSizeMb: 2,
+      maxVideoSizeMb: 250,
+      maxVideoDurationSec: 43200,
+      acceptedImageMimes: [],
+      acceptedVideoMimes: ["video/mp4", "video/quicktime", "video/webm"]
+    },
+    oauthCallbackPath: "/auth/callback/youtube",
+    officialApiName: "YouTube Data API v3 Resumable Upload (videos.insert)",
+    requiredScopes: [
+      "https://www.googleapis.com/auth/youtube.upload",
+      "https://www.googleapis.com/auth/youtube.readonly",
+      "https://www.googleapis.com/auth/userinfo.profile"
+    ],
+    appReviewNotes: "Requires Google Cloud OAuth verification (sensitive/restricted scope review) and YouTube API Services Compliance Audit; unverified apps lock uploads to PRIVATE visibility.",
+    publishingRestrictions: [
+      "Requires a video file attachment (MP4, MOV, or WebM) plus a Video Title (max 100 chars).",
+      "Daily quota cost: videos.insert consumes ~1,600 of default 10,000 quota units/day (~6 uploads/day without quota increase)."
+    ],
+    developerPortalUrl: "https://console.cloud.google.com/apis/library/youtube.googleapis.com"
+  },
+  tiktok: {
+    id: "tiktok",
+    label: "TikTok",
+    shortLabel: "TT",
+    accentHex: "#25F4EE",
+    badgeTextClass: "text-[#2dd4bf]",
+    maxCaptionLength: 2200,
+    maxTitleLength: 90,
+    maxHashtags: 15,
+    recommendedHashtags: 5,
+    mediaLimits: {
+      supportsTextOnly: false,
+      supportsLinks: false,
+      supportsImages: true,
+      supportsVideo: true,
+      requiresMedia: true,
+      requiresVideo: false,
+      maxImages: 35,
+      maxImageSizeMb: 10,
+      maxVideoSizeMb: 250,
+      maxVideoDurationSec: 600,
+      acceptedImageMimes: ["image/jpeg", "image/png", "image/webp"],
+      acceptedVideoMimes: ["video/mp4", "video/quicktime", "video/webm"]
+    },
+    oauthCallbackPath: "/auth/callback/tiktok",
+    officialApiName: "TikTok Content Posting API v2 (/v2/post/publish/video/init)",
+    requiredScopes: ["user.info.basic", "video.upload", "video.publish"],
+    appReviewNotes: "Requires TikTok Login Kit + Content Posting API App Review & Audit. Unaudited apps are strictly restricted to SELF_ONLY (Private) posts.",
+    publishingRestrictions: [
+      "Requires a video file (direct chunked FILE_UPLOAD) or photo carousel with publicly accessible HTTPS image URLs.",
+      "Must query creator_info before posting; commercial disclosure & duet/comment/stitch settings apply per Creator guidelines."
+    ],
+    developerPortalUrl: "https://developers.tiktok.com/apps/"
+  }
+};
+function isValidSocialPlatform(value) {
+  return value === "linkedin" || value === "facebook" || value === "instagram" || value === "youtube" || value === "tiktok";
+}
+function getPlatformSpec(platform) {
+  return PLATFORM_SPECS[platform];
+}
+
 // server/ai.ts
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
@@ -243,6 +439,27 @@ function getEffectiveLinkedInCredentials() {
 function getEffectiveLinkedInApiVersionRaw() {
   return resolveSettingValue("LINKEDIN_API_VERSION", [], "202611").value;
 }
+function getEffectiveMetaCredentials() {
+  const rawVer = resolveSettingValue("META_GRAPH_API_VERSION", [], "v22.0").value || "v22.0";
+  const normalizedVer = rawVer.startsWith("v") ? rawVer : `v${rawVer}`;
+  return {
+    appId: resolveSettingValue("FACEBOOK_APP_ID").value,
+    appSecret: resolveSettingValue("FACEBOOK_APP_SECRET").value,
+    graphVersion: normalizedVer
+  };
+}
+function getEffectiveGoogleCredentials() {
+  return {
+    clientId: resolveSettingValue("GOOGLE_CLIENT_ID").value,
+    clientSecret: resolveSettingValue("GOOGLE_CLIENT_SECRET").value
+  };
+}
+function getEffectiveTikTokCredentials() {
+  return {
+    clientKey: resolveSettingValue("TIKTOK_CLIENT_KEY").value,
+    clientSecret: resolveSettingValue("TIKTOK_CLIENT_SECRET").value
+  };
+}
 function getEffectiveSessionSecret() {
   const res = resolveSettingValue("SESSION_SECRET");
   if (res.value && res.value.length >= 16) return res.value;
@@ -341,12 +558,26 @@ function getAiClient(overrideApiKey) {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 1e4,
+      timeout: 15e3,
       headers: {
         "User-Agent": "aistudio-build"
       }
     }
   });
+}
+function getPlatformPromptGuidelines(platform) {
+  switch (platform) {
+    case "linkedin":
+      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp hook, short paragraphs, 3\u20135 professional hashtags, include full canonical URL if provided.";
+    case "facebook":
+      return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20133 hashtags, include the article URL cleanly.";
+    case "instagram":
+      return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250\u2013900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6\u201310 relevant hashtags.';
+    case "youtube":
+      return "YouTube Video/Shorts: catchy factual Video Title (<= 90 chars), informative video description (300\u20131,200 chars) with key points, News+ URL reference, and 4\u20136 hashtags.";
+    case "tiktok":
+      return "TikTok Short Video/Photo Carousel: high-retention spoken/visual hook in first sentence, short punchy caption under 350 chars, 4\u20136 discovery hashtags, video title under 80 chars.";
+  }
 }
 async function pingGeminiConnection(overrideApiKey) {
   const ai = getAiClient(overrideApiKey);
@@ -381,78 +612,145 @@ async function pingGeminiConnection(overrideApiKey) {
     latencyMs
   };
 }
-async function generateLinkedInDraftFromArticle(input) {
+async function generatePlatformDraftFromArticle(input) {
   const ai = getAiClient();
+  const spec = getPlatformSpec(input.platform);
   const prompt = [
-    `Write an authoritative, engaging LinkedIn post for Julius Musoni / News+ based on this news article.`,
+    `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
+    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
     `Tone: ${input.tone || "editorial executive insight"}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || "No summary provided."}`,
     `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
-    `Canonical News+ Link (MUST include in the post text): ${input.articleUrl}`,
-    `Requirements:`,
-    `- Strong opening hook (1-2 lines, no emojis overload, zero clickbait).`,
-    `- Concise analytical takeaway in 2 short paragraphs.`,
-    `- Clear call-to-action with the News+ article URL included verbatim.`,
-    `- Provide 3-5 relevant LinkedIn hashtags separately in the hashtags array.`
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`
   ].join("\n");
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
-      systemInstruction: "You are a senior digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write crisp, factual, high-signal LinkedIn posts without hype or hallucinated claims.",
+      systemInstruction: "You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.",
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
+          title: {
+            type: Type.STRING,
+            description: "Short headline or video title suitable for this platform."
+          },
           content: {
             type: Type.STRING,
-            description: "The LinkedIn post body text including the News+ URL."
+            description: "Platform-formatted post body / caption."
           },
           hashtags: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: "3 to 5 relevant hashtags without spaces."
+            description: "Relevant hashtags without spaces."
           }
         },
-        required: ["content", "hashtags"]
+        required: ["title", "content", "hashtags"]
       }
     }
   });
   const parsed = JSON.parse((response.text ?? "{}").trim());
   if (!parsed.content) {
-    throw new Error("Gemini returned an empty post draft.");
+    throw new Error(`Gemini returned an empty ${spec.label} draft.`);
   }
   return {
+    title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
     content: parsed.content.trim(),
     hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
   };
 }
-async function generateTopicLinkedInPost(input) {
+async function generateMultiPlatformArticleDrafts(input) {
   const ai = getAiClient();
+  const uniquePlatforms = Array.from(new Set(input.platforms));
+  const platformRules = uniquePlatforms.map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`).join("\n");
   const prompt = [
-    `Create a LinkedIn post on the following topic:`,
+    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(", ")}.`,
+    `Tone: ${input.tone || "editorial insight"}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || "No summary provided."}`,
+    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Per-Platform Formatting Rules:`,
+    platformRules
+  ].join("\n");
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: "You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          drafts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                platform: { type: Type.STRING },
+                title: { type: Type.STRING },
+                content: { type: Type.STRING },
+                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } }
+              },
+              required: ["platform", "title", "content", "hashtags"]
+            }
+          }
+        },
+        required: ["drafts"]
+      }
+    }
+  });
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  const out = {};
+  for (const item of parsed.drafts || []) {
+    const p = item.platform;
+    if (uniquePlatforms.includes(p) && item.content) {
+      const spec = getPlatformSpec(p);
+      out[p] = {
+        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
+        content: item.content.trim(),
+        hashtags: Array.isArray(item.hashtags) ? item.hashtags : []
+      };
+    }
+  }
+  for (const p of uniquePlatforms) {
+    if (!out[p]) {
+      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
+    }
+  }
+  return out;
+}
+async function generatePlatformTopicPost(input) {
+  const ai = getAiClient();
+  const spec = getPlatformSpec(input.platform);
+  const prompt = [
+    `Create a ${spec.label} post on the following topic:`,
+    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
     `Topic / Brief: ${input.topic}`,
     `Tone: ${input.tone || "Executive & analytical"}`,
     `Target Audience: ${input.audience || "Media leaders, founders, and East African professionals"}`,
-    input.includeUrl ? `Include this link naturally: ${input.includeUrl}` : ""
+    input.includeUrl ? `Reference Link: ${input.includeUrl}` : ""
   ].filter(Boolean).join("\n");
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
-      systemInstruction: "You are a senior LinkedIn editorial writer for Rebero Incorporated Tech Ltd. Produce clear, scannable, human-sounding posts under 1,800 characters.",
+      systemInstruction: `You are a senior ${spec.label} editorial strategist for Rebero Incorporated Tech Ltd. Produce authentic, high-signal copy under ${spec.maxCaptionLength} characters.`,
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
         properties: {
+          title: { type: Type.STRING },
           content: { type: Type.STRING },
           hashtags: {
             type: Type.ARRAY,
             items: { type: Type.STRING }
           }
         },
-        required: ["content", "hashtags"]
+        required: ["title", "content", "hashtags"]
       }
     }
   });
@@ -461,26 +759,31 @@ async function generateTopicLinkedInPost(input) {
     throw new Error("Gemini returned an empty post.");
   }
   return {
+    title: (parsed.title || input.topic.slice(0, spec.maxTitleLength)).trim(),
     content: parsed.content.trim(),
     hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
   };
 }
 async function transformPostContent(input) {
   const ai = getAiClient();
+  const platform = input.platform || "linkedin";
+  const spec = getPlatformSpec(platform);
   const instructionMap = {
-    rewrite: `Rewrite this LinkedIn post with fresh phrasing and sharper structure while preserving all facts and URLs. Tone: ${input.tone || "editorial"}.`,
-    shorten: "Condense this LinkedIn post to under 650 characters while keeping the core insight and any URLs intact.",
-    improve: "Improve clarity, opening hook strength, paragraph rhythm, and executive polish without inventing facts.",
-    hashtags: "Keep the post text unchanged and generate 4 to 6 high-signal, relevant LinkedIn hashtags."
+    rewrite: `Rewrite this ${spec.label} post with fresh phrasing tailored to ${spec.label} while preserving all facts and URLs. Tone: ${input.tone || "editorial"}.`,
+    shorten: `Condense this ${spec.label} post cleanly (well within ${Math.min(650, spec.maxCaptionLength)} chars) while keeping the core insight and any URLs intact.`,
+    improve: `Improve clarity, opening hook strength, and ${spec.label} readability without inventing facts.`,
+    hashtags: `Keep the post text unchanged and generate ${spec.recommendedHashtags} high-signal, relevant ${spec.label} hashtags.`
   };
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: `${instructionMap[input.mode]}
 
+Platform Rules: ${getPlatformPromptGuidelines(platform)}
+
 Original Post:
 ${input.content}`,
     config: {
-      systemInstruction: "You are a precise LinkedIn copy editor. Preserve all URLs and factual claims. Return valid JSON only.",
+      systemInstruction: `You are a precise ${spec.label} copy editor. Preserve all URLs and factual claims. Return valid JSON only.`,
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -766,12 +1069,27 @@ async function runMigrations(db) {
     );
     if (existing) continue;
     const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
+    const needsForeignKeyOff = db.dialect === "sqlite" && sql.includes("-- @disable_foreign_keys");
     try {
+      if (needsForeignKeyOff) {
+        await db.exec("PRAGMA foreign_keys = OFF;");
+      }
       await db.transaction(async (tx) => {
         await tx.exec(sql);
         await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
+      if (needsForeignKeyOff) {
+        const fkViolations = await db.query("PRAGMA foreign_key_check;");
+        await db.exec("PRAGMA foreign_keys = ON;");
+        if (fkViolations.length > 0) {
+          throw new Error(`Foreign key integrity check failed after ${file}`);
+        }
+      }
     } catch (err) {
+      if (needsForeignKeyOff) {
+        await db.exec("PRAGMA foreign_keys = ON;").catch(() => {
+        });
+      }
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -984,30 +1302,63 @@ var SESSION_COOKIE_NAME = "np_publisher_session";
 function getLinkedInRedirectUri() {
   return `${getAppUrl()}/auth/callback`;
 }
+function getPlatformRedirectUri(platform) {
+  const spec = getPlatformSpec(platform);
+  return `${getAppUrl()}${spec.oauthCallbackPath}`;
+}
 function sha256Hex(value) {
   return crypto3.createHash("sha256").update(value, "utf8").digest("hex");
 }
-async function createOAuthState(userId) {
+function generatePkcePair() {
+  const codeVerifier = crypto3.randomBytes(32).toString("base64url");
+  const codeChallenge = crypto3.createHash("sha256").update(codeVerifier, "utf8").digest("base64url");
+  return { codeVerifier, codeChallenge };
+}
+async function createOAuthState(userId, options = {}) {
   const db = await getDb();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
   const state = crypto3.randomBytes(32).toString("hex");
   const nonce = crypto3.randomBytes(32).toString("hex");
   const expiresAt = new Date(Date.now() + STATE_TTL_MS).toISOString();
+  const platform = options.platform ?? "linkedin";
+  const codeVerifierEnc = options.codeVerifier ? encryptSecret(options.codeVerifier) : "";
+  const redirectUri = options.redirectUri ?? getPlatformRedirectUri(platform);
   await db.run(
-    `INSERT INTO oauth_states (state_hash, nonce_hash, user_id, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?)`,
-    [sha256Hex(state), sha256Hex(nonce), userId, expiresAt, nowIso]
+    `INSERT INTO oauth_states (
+       state_hash, nonce_hash, user_id, platform, code_verifier_enc, redirect_uri, expires_at, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      sha256Hex(state),
+      sha256Hex(nonce),
+      userId,
+      platform,
+      codeVerifierEnc,
+      redirectUri,
+      expiresAt,
+      nowIso
+    ]
   );
   return { state, nonce };
 }
 async function consumeOAuthState(incomingState, cookieNonce) {
+  const res = await consumePlatformOAuthState(incomingState, cookieNonce);
+  if (!res.valid) return { valid: false };
+  return { valid: true, userId: res.userId };
+}
+async function consumePlatformOAuthState(incomingState, cookieNonce, expectedPlatform) {
   if (!incomingState || !cookieNonce) return { valid: false };
   const db = await getDb();
   const stateHash = sha256Hex(incomingState);
   const nonceHash = sha256Hex(cookieNonce);
-  const entry = await db.get("SELECT user_id, nonce_hash, expires_at FROM oauth_states WHERE state_hash = ?", [stateHash]);
+  const entry = await db.get(
+    "SELECT user_id, nonce_hash, platform, code_verifier_enc, redirect_uri, expires_at FROM oauth_states WHERE state_hash = ?",
+    [stateHash]
+  );
   if (!entry) return { valid: false };
+  if (expectedPlatform && entry.platform !== expectedPlatform) {
+    return { valid: false };
+  }
   const expiresMs = new Date(entry.expires_at).getTime();
   if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
     return { valid: false };
@@ -1022,17 +1373,49 @@ async function consumeOAuthState(incomingState, cookieNonce) {
     [stateHash, nonceHash, nowIso]
   );
   if (delRes.changes !== 1) return { valid: false };
-  return { valid: true, userId: entry.user_id };
+  let codeVerifier = "";
+  if (entry.code_verifier_enc) {
+    try {
+      codeVerifier = decryptSecret(entry.code_verifier_enc);
+    } catch {
+      return { valid: false };
+    }
+  }
+  return {
+    valid: true,
+    userId: entry.user_id,
+    platform: entry.platform || "linkedin",
+    codeVerifier,
+    redirectUri: entry.redirect_uri || ""
+  };
 }
-function renderOAuthCallbackHtml(success, errorMessage) {
-  const payload = success ? { type: "OAUTH_AUTH_SUCCESS" } : { type: "OAUTH_AUTH_ERROR", error: errorMessage || "LinkedIn authentication failed" };
+function buildSignedMediaUrl(filename, ttlSec = 900) {
+  const exp = Math.floor(Date.now() / 1e3) + Math.max(ttlSec, 60);
+  const sig = crypto3.createHmac("sha256", getSessionSecret()).update(`${filename}:${exp}`, "utf8").digest("hex");
+  return `${getAppUrl()}/api/media/public/${encodeURIComponent(filename)}?exp=${exp}&sig=${sig}`;
+}
+function verifySignedMediaToken(filename, expRaw, sigRaw) {
+  if (!filename || !expRaw || !sigRaw) return false;
+  const exp = Number(expRaw);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1e3)) {
+    return false;
+  }
+  const expectedSig = crypto3.createHmac("sha256", getSessionSecret()).update(`${filename}:${exp}`, "utf8").digest("hex");
+  return timingSafeEqualStrings(sigRaw, expectedSig);
+}
+function renderOAuthCallbackHtml(success, errorMessage, platformLabel = "Social Account", platform) {
+  const payload = success ? { type: "OAUTH_AUTH_SUCCESS", ...platform ? { platform } : {} } : {
+    type: "OAUTH_AUTH_ERROR",
+    error: errorMessage || `${platformLabel} authentication failed`,
+    ...platform ? { platform } : {}
+  };
   const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
-  const statusText = success ? "LinkedIn account connected. This window will close automatically." : `LinkedIn connection failed: ${errorMessage || "Please close this window and try again."}`;
+  const statusText = success ? `${platformLabel} connected. This window will close automatically.` : `${platformLabel} connection failed: ${errorMessage || "Please close this window and try again."}`;
   return `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <title>LinkedIn OAuth Callback \u2014 News+ Social Publisher</title>
+    <title>${platformLabel.replace(/</g, "&lt;")} OAuth Callback \u2014 News+ Social Publisher</title>
     <style>
       body { background:#090d16; color:#f1f5f9; font-family:system-ui,sans-serif; padding:32px; text-align:center; }
     </style>
@@ -1252,25 +1635,6 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
   }
   return initBody.value.image;
 }
-async function fetchExternalImageBuffer(imageUrl) {
-  try {
-    const parsed = validateExternalHttpUrl(imageUrl);
-    const resp = await fetch(parsed.toString(), {
-      signal: AbortSignal.timeout(1e4),
-      headers: { Accept: "image/jpeg,image/png,image/gif" }
-    });
-    if (!resp.ok) return null;
-    const rawCt = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
-    if (!["image/jpeg", "image/jpg", "image/png", "image/gif"].includes(rawCt)) {
-      return null;
-    }
-    const arr = await resp.arrayBuffer();
-    if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
-    return { buffer: Buffer.from(arr), mimeType: rawCt === "image/jpg" ? "image/jpeg" : rawCt };
-  } catch {
-    return null;
-  }
-}
 var LinkedInApiError = class extends Error {
   constructor(message, statusCode, retryAfterSec) {
     super(message);
@@ -1426,6 +1790,20 @@ function getEnvironmentStatus() {
       `LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512\u2013202611); verify in LinkedIn Developer docs.`
     );
   }
+  const { appId: fbAppId, appSecret: fbAppSecret, graphVersion: metaGraphApiVersion } = getEffectiveMetaCredentials();
+  const fbAppIdResolved = resolveSettingValue("FACEBOOK_APP_ID");
+  const fbAppSecretResolved = resolveSettingValue("FACEBOOK_APP_SECRET");
+  const metaVersionResolved = resolveSettingValue("META_GRAPH_API_VERSION", [], "v22.0");
+  const facebookConfigured = Boolean(fbAppId && fbAppSecret);
+  const instagramConfigured = facebookConfigured;
+  const { clientId: googleClientId, clientSecret: googleClientSecret } = getEffectiveGoogleCredentials();
+  const googleIdResolved = resolveSettingValue("GOOGLE_CLIENT_ID");
+  const googleSecretResolved = resolveSettingValue("GOOGLE_CLIENT_SECRET");
+  const youtubeConfigured = Boolean(googleClientId && googleClientSecret);
+  const { clientKey: tiktokClientKey, clientSecret: tiktokClientSecret } = getEffectiveTikTokCredentials();
+  const tiktokKeyResolved = resolveSettingValue("TIKTOK_CLIENT_KEY");
+  const tiktokSecretResolved = resolveSettingValue("TIKTOK_CLIENT_SECRET");
+  const tiktokConfigured = Boolean(tiktokClientKey && tiktokClientSecret);
   const dbUrl = process.env["DATABASE_URL"]?.trim();
   const sqliteMeta = getConfiguredSqlitePath();
   const configuredSqlitePath = path3.resolve(process.cwd(), sqliteMeta.value);
@@ -1469,7 +1847,7 @@ function getEnvironmentStatus() {
   const checks = [
     {
       key: "APP_URL",
-      requiredFor: "OAuth callbacks & origin verification",
+      requiredFor: "OAuth callbacks, signed media URLs & origin checks",
       configured: appUrlConfigured,
       valid: appUrlValid,
       source: appUrlResolved.source,
@@ -1493,11 +1871,67 @@ function getEnvironmentStatus() {
     },
     {
       key: "LINKEDIN_API_VERSION",
-      requiredFor: "Versioned /rest/posts header",
+      requiredFor: "Versioned /rest/posts & /rest/videos header",
       configured: true,
       valid: liVersionValid,
       source: liVerResolved.source,
       note: liVersionCheck.note
+    },
+    {
+      key: "FACEBOOK_APP_ID",
+      requiredFor: "Facebook Pages & Instagram Graph OAuth App ID",
+      configured: Boolean(fbAppId),
+      valid: Boolean(fbAppId),
+      source: fbAppIdResolved.source,
+      note: fbAppId ? `Configured (${fbAppIdResolved.source})` : "Pending Meta Developer App ID"
+    },
+    {
+      key: "FACEBOOK_APP_SECRET",
+      requiredFor: "Meta Graph OAuth token exchange",
+      configured: Boolean(fbAppSecret),
+      valid: Boolean(fbAppSecret),
+      source: fbAppSecretResolved.source,
+      note: fbAppSecret ? `Configured & encrypted (${fbAppSecretResolved.source})` : "Pending Meta Developer App Secret"
+    },
+    {
+      key: "META_GRAPH_API_VERSION",
+      requiredFor: "Meta Graph API version (Facebook & Instagram)",
+      configured: true,
+      valid: /^v\d+\.\d+$/.test(metaGraphApiVersion),
+      source: metaVersionResolved.source,
+      note: `Graph ${metaGraphApiVersion} (${metaVersionResolved.source})`
+    },
+    {
+      key: "GOOGLE_CLIENT_ID",
+      requiredFor: "YouTube Data API v3 OAuth client",
+      configured: Boolean(googleClientId),
+      valid: Boolean(googleClientId),
+      source: googleIdResolved.source,
+      note: googleClientId ? `Configured (${googleIdResolved.source})` : "Pending Google Cloud OAuth Client ID"
+    },
+    {
+      key: "GOOGLE_CLIENT_SECRET",
+      requiredFor: "YouTube Data API v3 OAuth token exchange",
+      configured: Boolean(googleClientSecret),
+      valid: Boolean(googleClientSecret),
+      source: googleSecretResolved.source,
+      note: googleClientSecret ? `Configured & encrypted (${googleSecretResolved.source})` : "Pending Google Cloud OAuth Secret"
+    },
+    {
+      key: "TIKTOK_CLIENT_KEY",
+      requiredFor: "TikTok Login Kit & Content Posting API v2",
+      configured: Boolean(tiktokClientKey),
+      valid: Boolean(tiktokClientKey),
+      source: tiktokKeyResolved.source,
+      note: tiktokClientKey ? `Configured (${tiktokKeyResolved.source})` : "Pending TikTok Developer Client Key"
+    },
+    {
+      key: "TIKTOK_CLIENT_SECRET",
+      requiredFor: "TikTok OAuth 2.0 PKCE token exchange",
+      configured: Boolean(tiktokClientSecret),
+      valid: Boolean(tiktokClientSecret),
+      source: tiktokSecretResolved.source,
+      note: tiktokClientSecret ? `Configured & encrypted (${tiktokSecretResolved.source})` : "Pending TikTok Developer Client Secret"
     },
     {
       key: databaseDialect === "postgres" ? "DATABASE_URL" : "SQLITE_PATH",
@@ -1510,7 +1944,7 @@ function getEnvironmentStatus() {
     },
     {
       key: "SESSION_SECRET",
-      requiredFor: "Cookie & token HMAC signing",
+      requiredFor: "Cookie & signed media URL HMAC signing",
       configured: Boolean(sessionSecret),
       valid: !isProd || sessionSecretValid,
       source: sessionResolved.source,
@@ -1526,7 +1960,7 @@ function getEnvironmentStatus() {
     },
     {
       key: "GEMINI_API_KEY",
-      requiredFor: "AI Content Studio & article drafting",
+      requiredFor: "AI Content Studio & multi-platform drafting",
       configured: geminiConfigured,
       valid: true,
       source: geminiResolved.source,
@@ -1558,9 +1992,14 @@ function getEnvironmentStatus() {
     configuredSqlitePath,
     sqliteRestartRequired,
     linkedinConfigured,
+    facebookConfigured,
+    instagramConfigured,
+    youtubeConfigured,
+    tiktokConfigured,
     geminiConfigured,
     appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,
+    metaGraphApiVersion,
     newsplusApiBase: newsplusBase,
     warnings,
     checks
@@ -1647,6 +2086,141 @@ function buildLinkedInCommentary(content, hashtags, articleUrl) {
     return combined;
   }
   return `${combined.slice(0, LINKEDIN_MAX_COMMENTARY_LENGTH - 1).trimEnd()}\u2026`;
+}
+function formatPlatformContent(platform, input) {
+  if (platform === "linkedin") {
+    const text = buildLinkedInCommentary(input.content, input.hashtags, input.articleUrl);
+    return {
+      text,
+      title: (input.title || "").trim(),
+      hashtags: normalizeHashtags(input.hashtags)
+    };
+  }
+  const spec = getPlatformSpec(platform);
+  const base = input.content.trim();
+  const normalizedTags = normalizeHashtags(input.hashtags).slice(0, spec.maxHashtags);
+  const missingTags = normalizedTags.filter(
+    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
+  );
+  const parts = [base];
+  const urlTrimmed = (input.articleUrl || "").trim();
+  if ((platform === "facebook" || platform === "youtube") && urlTrimmed && !base.includes(urlTrimmed)) {
+    parts.push(`Full story on News+: ${urlTrimmed}`);
+  } else if (platform === "instagram" && urlTrimmed && !base.includes(urlTrimmed) && !base.toLowerCase().includes("newsplus.ink")) {
+    parts.push("Full coverage on News+ (newsplus.ink)");
+  }
+  if (missingTags.length > 0) {
+    parts.push(missingTags.join(" "));
+  }
+  let combined = parts.filter(Boolean).join("\n\n");
+  if (combined.length > spec.maxCaptionLength) {
+    combined = `${combined.slice(0, spec.maxCaptionLength - 1).trimEnd()}\u2026`;
+  }
+  const formattedTitle = (input.title || "").trim().slice(0, spec.maxTitleLength);
+  return {
+    text: combined,
+    title: formattedTitle,
+    hashtags: normalizedTags
+  };
+}
+function inferMediaKind(url, mimeType) {
+  if (mimeType?.startsWith("video/")) return "video";
+  const cleanUrl = url.split("?")[0].toLowerCase();
+  if (cleanUrl.endsWith(".mp4") || cleanUrl.endsWith(".mov") || cleanUrl.endsWith(".webm") || cleanUrl.endsWith(".m4v")) {
+    return "video";
+  }
+  return "image";
+}
+function normalizeMediaItems(mediaUrls, mediaItems) {
+  const byUrl = /* @__PURE__ */ new Map();
+  for (const item of mediaItems || []) {
+    if (!item?.url) continue;
+    byUrl.set(item.url, {
+      url: item.url,
+      kind: item.kind === "video" ? "video" : inferMediaKind(item.url, item.mimeType),
+      mimeType: item.mimeType,
+      fileName: item.fileName,
+      sizeBytes: item.sizeBytes
+    });
+  }
+  for (const url of mediaUrls || []) {
+    if (!url || byUrl.has(url)) continue;
+    byUrl.set(url, {
+      url,
+      kind: inferMediaKind(url)
+    });
+  }
+  return Array.from(byUrl.values());
+}
+function validatePostForPlatform(input) {
+  const spec = getPlatformSpec(input.platform);
+  const images = input.mediaItems.filter((m) => m.kind === "image");
+  const videos = input.mediaItems.filter((m) => m.kind === "video");
+  if (!input.content.trim()) {
+    return { ok: false, reason: "Post text / caption cannot be empty." };
+  }
+  const formatted = formatPlatformContent(input.platform, {
+    content: input.content,
+    hashtags: input.hashtags,
+    articleUrl: input.articleUrl,
+    title: input.platformConfig?.youtubeTitle || input.title
+  });
+  if (formatted.text.length > spec.maxCaptionLength) {
+    return {
+      ok: false,
+      reason: `${spec.label} caption exceeds maximum ${spec.maxCaptionLength} characters.`
+    };
+  }
+  if (input.platform === "instagram") {
+    if (images.length === 0 && videos.length === 0) {
+      return {
+        ok: false,
+        reason: "Instagram Graph API requires at least one image or video (Reels). Text-only Instagram posts are not permitted."
+      };
+    }
+    if (images.length > spec.mediaLimits.maxImages) {
+      return {
+        ok: false,
+        reason: `Instagram supports at most ${spec.mediaLimits.maxImages} images per carousel.`
+      };
+    }
+  }
+  if (input.platform === "youtube") {
+    if (videos.length === 0) {
+      return {
+        ok: false,
+        reason: "YouTube Data API v3 requires a video upload (MP4, MOV, or WebM) to publish a video."
+      };
+    }
+    const ytTitle = (input.platformConfig?.youtubeTitle || input.title || "").trim();
+    if (!ytTitle) {
+      return {
+        ok: false,
+        reason: "YouTube requires a Video Title (max 100 characters)."
+      };
+    }
+  }
+  if (input.platform === "tiktok") {
+    if (videos.length === 0 && images.length === 0) {
+      return {
+        ok: false,
+        reason: "TikTok Content Posting API v2 requires a video file or photo carousel images."
+      };
+    }
+  }
+  if (input.platform === "facebook" && images.length > spec.mediaLimits.maxImages) {
+    return {
+      ok: false,
+      reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`
+    };
+  }
+  if (input.platform === "linkedin" && images.length > spec.mediaLimits.maxImages) {
+    return {
+      ok: false,
+      reason: `LinkedIn supports up to ${spec.mediaLimits.maxImages} images per post.`
+    };
+  }
+  return { ok: true };
 }
 function validateApprovalForPublish(post, settings) {
   if (post.status === "published") {
@@ -1760,23 +2334,75 @@ async function syncNewsPlusArticles(limit = 25) {
   }
   return { fetched: rawArticles.length, inserted, updated };
 }
+function buildFallbackPlatformCopy(article, platform) {
+  const spec = getPlatformSpec(platform);
+  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
+
+` : "";
+  const baseTags = normalizeHashtags([
+    "NewsPlus",
+    article.category || "WorldNews",
+    article.region || "Africa"
+  ]);
+  if (platform === "instagram") {
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: `${article.title}
+
+${cleanSummary}Read the full report on News+ (newsplus.ink).`,
+      hashtags: normalizeHashtags([...baseTags, "BreakingNews", "Journalism"])
+    };
+  }
+  if (platform === "tiktok") {
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: `${article.title}
+
+${cleanSummary}Follow for more updates from News+.`,
+      hashtags: normalizeHashtags([...baseTags, "NewsTok", "Update"])
+    };
+  }
+  if (platform === "youtube") {
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: `${article.title}
+
+${cleanSummary}Full story on News+: ${article.article_url}`,
+      hashtags: normalizeHashtags([...baseTags, "NewsPlus", "VideoReport"])
+    };
+  }
+  return {
+    title: article.title.slice(0, spec.maxTitleLength),
+    content: `${article.title}
+
+${cleanSummary}Read the full report on News+: ${article.article_url}`,
+    hashtags: baseTags
+  };
+}
 async function createDraftFromNewsArticle(params) {
+  const platform = params.platform ?? "linkedin";
   const db = await getDb();
   const article = await db.get("SELECT * FROM news_articles WHERE id = ?", [params.articleId]);
   if (!article) {
     throw new Error("News+ article not found");
   }
   const existingPost = await db.get(
-    `SELECT id, status FROM posts WHERE article_id = ? AND status <> 'cancelled' LIMIT 1`,
-    [article.id]
+    `SELECT id, status FROM posts WHERE article_id = ? AND platform = ? AND status <> 'cancelled' LIMIT 1`,
+    [article.id, platform]
   );
   if (existingPost) {
     return { postId: existingPost.id, duplicate: true };
   }
+  let title = article.title;
   let content = "";
   let hashtags = [];
-  if (params.useAi) {
-    const aiDraft = await generateLinkedInDraftFromArticle({
+  if (params.precomputedCopy) {
+    title = params.precomputedCopy.title || article.title;
+    content = params.precomputedCopy.content;
+    hashtags = normalizeHashtags(params.precomputedCopy.hashtags);
+  } else if (params.useAi) {
+    const aiDraft = await generatePlatformDraftFromArticle({
+      platform,
       title: article.title,
       summary: article.summary,
       articleUrl: article.article_url,
@@ -1785,22 +2411,16 @@ async function createDraftFromNewsArticle(params) {
       publisherName: article.publisher_name,
       tone: params.tone || "editorial"
     });
+    title = aiDraft.title || article.title;
     content = aiDraft.content;
     hashtags = normalizeHashtags(aiDraft.hashtags);
   } else {
-    const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
-
-` : "";
-    content = `${article.title}
-
-${cleanSummary}Read the full report on News+: ${article.article_url}`;
-    hashtags = normalizeHashtags([
-      "NewsPlus",
-      article.category || "WorldNews",
-      article.region || "Africa"
-    ]);
+    const fallback = buildFallbackPlatformCopy(article, platform);
+    title = fallback.title;
+    content = fallback.content;
+    hashtags = fallback.hashtags;
   }
-  if (!content.includes(article.article_url)) {
+  if ((platform === "linkedin" || platform === "facebook" || platform === "youtube") && !content.includes(article.article_url)) {
     content = `${content.trim()}
 
 Read full coverage on News+: ${article.article_url}`;
@@ -1808,31 +2428,45 @@ Read full coverage on News+: ${article.article_url}`;
   let targetAccountId = params.accountId ?? null;
   if (!targetAccountId) {
     const defaultAcc = await db.get(
-      `SELECT id FROM social_accounts WHERE platform = 'linkedin' AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`
+      `SELECT id FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+      [platform]
     );
     targetAccountId = defaultAcc?.id ?? null;
   }
+  const initialMediaUrls = [];
+  const initialMediaItems = [];
+  if (platform === "instagram" && article.image_url) {
+    initialMediaUrls.push(article.image_url);
+    initialMediaItems.push({ url: article.image_url, kind: "image" });
+  }
+  const platformConfig = platform === "youtube" ? { youtubeTitle: title.slice(0, 100), youtubePrivacyStatus: "public" } : platform === "tiktok" ? { tiktokPrivacyLevel: "SELF_ONLY" } : platform === "facebook" ? { facebookPostType: "auto" } : {};
   const postId = crypto4.randomUUID();
-  const idempotencyKey = `article-${article.external_id}-${crypto4.randomBytes(6).toString("hex")}`;
+  const idempotencyKey = `article-${article.external_id}-${platform}-${crypto4.randomBytes(6).toString("hex")}`;
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
     `INSERT INTO posts (
-       id, title, content, hashtags_json, media_urls_json, article_id,
+       id, title, content, hashtags_json, media_urls_json, media_items_json,
+       platform_config_json, distribution_group_id, article_id,
        article_url, article_title, article_summary, article_image_url,
        account_id, platform, status, ai_generated, approval_required,
        idempotency_key, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 'linkedin', 'draft', ?, 1, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?, ?, ?)`,
     [
       postId,
-      article.title,
+      title,
       content,
       JSON.stringify(hashtags),
+      JSON.stringify(initialMediaUrls),
+      JSON.stringify(initialMediaItems),
+      JSON.stringify(platformConfig),
+      params.distributionGroupId ?? "",
       article.id,
       article.article_url,
       article.title,
       article.summary,
       article.image_url,
       targetAccountId,
+      platform,
       params.useAi ? 1 : 0,
       idempotencyKey,
       params.actorEmail,
@@ -1847,9 +2481,1520 @@ Read full coverage on News+: ${article.article_url}`;
     action: params.useAi ? "article.ai_draft_created" : "article.draft_created",
     resourceType: "post",
     resourceId: postId,
-    details: `Article: ${article.title}`
+    details: `Article (${platform}): ${article.title}`
   });
   return { postId, duplicate: false };
+}
+async function distributeNewsArticleToPlatforms(params) {
+  const uniquePlatforms = Array.from(new Set(params.platforms));
+  if (uniquePlatforms.length === 0) {
+    throw new Error("Select at least one target platform to distribute this News+ article.");
+  }
+  const db = await getDb();
+  const article = await db.get("SELECT * FROM news_articles WHERE id = ?", [params.articleId]);
+  if (!article) {
+    throw new Error("News+ article not found");
+  }
+  const existingRows = await db.query(
+    `SELECT id, platform FROM posts WHERE article_id = ? AND status <> 'cancelled'`,
+    [article.id]
+  );
+  const existingByPlatform = new Map(existingRows.map((r) => [r.platform, r.id]));
+  const platformsNeedingDraft = uniquePlatforms.filter((p) => !existingByPlatform.has(p));
+  let aiCopies = {};
+  if (params.useAi && platformsNeedingDraft.length > 0) {
+    aiCopies = await generateMultiPlatformArticleDrafts({
+      platforms: platformsNeedingDraft,
+      title: article.title,
+      summary: article.summary,
+      articleUrl: article.article_url,
+      category: article.category,
+      region: article.region,
+      publisherName: article.publisher_name,
+      tone: params.tone || "editorial"
+    });
+  }
+  const distributionGroupId = crypto4.randomUUID();
+  const results = [];
+  for (const platform of uniquePlatforms) {
+    const res = await createDraftFromNewsArticle({
+      articleId: article.id,
+      actorId: params.actorId,
+      actorEmail: params.actorEmail,
+      useAi: params.useAi,
+      tone: params.tone,
+      accountId: params.accountIdsByPlatform?.[platform] ?? null,
+      platform,
+      distributionGroupId,
+      precomputedCopy: aiCopies[platform]
+    });
+    results.push({ platform, postId: res.postId, duplicate: res.duplicate });
+  }
+  return { distributionGroupId, results };
+}
+
+// server/platforms/types.ts
+var PlatformApiError = class extends Error {
+  constructor(platform, message, statusCode, options = {}) {
+    super(message);
+    this.platform = platform;
+    this.statusCode = statusCode;
+    this.isTokenExpired = options.isTokenExpired ?? statusCode === 401;
+    this.isPermanent = options.isPermanent ?? (statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422 || statusCode === 426);
+    this.isUncertain = options.isUncertain ?? statusCode >= 500;
+    this.retryAfterSec = options.retryAfterSec;
+  }
+};
+
+// server/platforms/facebook.ts
+var FACEBOOK_OAUTH_SCOPES = [
+  "pages_show_list",
+  "pages_read_engagement",
+  "pages_manage_posts"
+];
+function classifyMetaError(status, body, fallback) {
+  const code = body.error?.code;
+  const msg = body.error?.message ? `${body.error.message} (${status})` : fallback;
+  const isTokenExpired = status === 401 || code === 190;
+  return new PlatformApiError("facebook", msg, status, {
+    isTokenExpired,
+    isPermanent: status >= 400 && status < 500 && status !== 429,
+    isUncertain: status >= 500
+  });
+}
+async function exchangeMetaCodeForLongLivedUserToken(code, redirectUri) {
+  const { appId, appSecret, graphVersion } = getEffectiveMetaCredentials();
+  if (!appId || !appSecret) {
+    throw new Error("FACEBOOK_APP_ID and FACEBOOK_APP_SECRET are not configured.");
+  }
+  const shortUrl = new URL(`https://graph.facebook.com/${graphVersion}/oauth/access_token`);
+  shortUrl.searchParams.set("client_id", appId);
+  shortUrl.searchParams.set("client_secret", appSecret);
+  shortUrl.searchParams.set("redirect_uri", redirectUri);
+  shortUrl.searchParams.set("code", code);
+  const shortResp = await fetch(shortUrl.toString(), { signal: AbortSignal.timeout(15e3) });
+  const shortData = await shortResp.json();
+  if (!shortResp.ok || !shortData.access_token) {
+    throw classifyMetaError(
+      shortResp.status,
+      shortData,
+      `Facebook token exchange failed (${shortResp.status})`
+    );
+  }
+  const longUrl = new URL(`https://graph.facebook.com/${graphVersion}/oauth/access_token`);
+  longUrl.searchParams.set("grant_type", "fb_exchange_token");
+  longUrl.searchParams.set("client_id", appId);
+  longUrl.searchParams.set("client_secret", appSecret);
+  longUrl.searchParams.set("fb_exchange_token", shortData.access_token);
+  const longResp = await fetch(longUrl.toString(), { signal: AbortSignal.timeout(15e3) });
+  if (!longResp.ok) {
+    return shortData.access_token;
+  }
+  const longData = await longResp.json();
+  return longData.access_token || shortData.access_token;
+}
+var facebookAdapter = {
+  platform: "facebook",
+  isConfigured() {
+    const { appId, appSecret } = getEffectiveMetaCredentials();
+    return Boolean(appId && appSecret);
+  },
+  buildAuthorizeUrl({ state }) {
+    const { appId, graphVersion } = getEffectiveMetaCredentials();
+    if (!appId) {
+      throw new Error("FACEBOOK_APP_ID is not configured on the server.");
+    }
+    const params = new URLSearchParams({
+      client_id: appId,
+      redirect_uri: getPlatformRedirectUri("facebook"),
+      state,
+      scope: FACEBOOK_OAUTH_SCOPES.join(","),
+      response_type: "code"
+    });
+    return `https://www.facebook.com/${graphVersion}/dialog/oauth?${params.toString()}`;
+  },
+  async exchangeAuthorizationCode({ code, redirectUri }) {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const resolvedRedirect = redirectUri || getPlatformRedirectUri("facebook");
+    const userAccessToken = await exchangeMetaCodeForLongLivedUserToken(code, resolvedRedirect);
+    const pagesUrl = new URL(`https://graph.facebook.com/${graphVersion}/me/accounts`);
+    pagesUrl.searchParams.set(
+      "fields",
+      "id,name,category,link,picture{url},access_token"
+    );
+    pagesUrl.searchParams.set("access_token", userAccessToken);
+    const pagesResp = await fetch(pagesUrl.toString(), { signal: AbortSignal.timeout(15e3) });
+    const pagesBody = await pagesResp.json();
+    if (!pagesResp.ok) {
+      throw classifyMetaError(
+        pagesResp.status,
+        pagesBody,
+        `Failed to fetch managed Facebook Pages (${pagesResp.status})`
+      );
+    }
+    const pages = (pagesBody.data || []).filter((p) => p.id && p.access_token);
+    if (pages.length === 0) {
+      throw new Error(
+        "No managed Facebook Pages found on this Meta account. Ensure you administer a Facebook Page and granted pages_show_list + pages_manage_posts."
+      );
+    }
+    return pages.map(
+      (page) => ({
+        platform: "facebook",
+        accountType: "page",
+        platformAccountId: page.id,
+        profileUrl: page.link || `https://www.facebook.com/${page.id}`,
+        displayName: page.name || `Facebook Page ${page.id}`,
+        email: "",
+        avatarUrl: page.picture?.data?.url || "",
+        accessToken: page.access_token,
+        refreshToken: "",
+        // Long-lived Page access tokens retrieved with a long-lived user token do not expire unless revoked
+        expiresInSec: null,
+        scopes: FACEBOOK_OAUTH_SCOPES.join(" "),
+        metadata: {
+          pageId: page.id,
+          category: page.category || "",
+          graphVersion
+        }
+      })
+    );
+  },
+  async testConnection({ accessToken, platformAccountId, metadata }) {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const ver = String(metadata["graphVersion"] || graphVersion);
+    const url = new URL(`https://graph.facebook.com/${ver}/${encodeURIComponent(platformAccountId)}`);
+    url.searchParams.set("fields", "id,name,link");
+    url.searchParams.set("access_token", accessToken);
+    const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(12e3) });
+    const body = await resp.json();
+    if (!resp.ok || !body.id) {
+      throw classifyMetaError(
+        resp.status,
+        body,
+        `Facebook Page probe failed (${resp.status})`
+      );
+    }
+    return {
+      reachable: true,
+      displayName: body.name || platformAccountId,
+      accountIdentifier: body.id,
+      message: `Verified Meta Page token for ${body.name || body.id} (Graph ${ver}).`,
+      details: {
+        pageId: body.id,
+        pageName: body.name || "",
+        graphVersion: ver
+      }
+    };
+  },
+  async publish(input) {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const pageId = String(input.account.metadata["pageId"] || input.account.platformAccountId);
+    const videos = input.media.filter((m) => m.kind === "video" && m.buffer);
+    const images = input.media.filter((m) => m.kind === "image");
+    if (videos.length > 0 && videos[0]?.buffer) {
+      const form = new FormData();
+      form.append("access_token", input.accessToken);
+      form.append("description", input.formattedText);
+      if (input.title) form.append("title", input.title.slice(0, 255));
+      form.append(
+        "source",
+        new Blob([new Uint8Array(videos[0].buffer)], {
+          type: videos[0].mimeType || "video/mp4"
+        }),
+        videos[0].fileName || "video.mp4"
+      );
+      const resp2 = await fetch(
+        `https://graph-video.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/videos`,
+        {
+          method: "POST",
+          body: form,
+          signal: AbortSignal.timeout(12e4)
+        }
+      );
+      const body2 = await resp2.json();
+      if (!resp2.ok || !body2.id) {
+        throw classifyMetaError(resp2.status, body2, `Facebook video upload failed (${resp2.status})`);
+      }
+      return {
+        platformPostId: body2.id,
+        platformUrl: `https://www.facebook.com/${pageId}/videos/${body2.id}`
+      };
+    }
+    if (images.length === 1) {
+      const img = images[0];
+      let resp2;
+      if (img.buffer) {
+        const form = new FormData();
+        form.append("access_token", input.accessToken);
+        form.append("caption", input.formattedText);
+        form.append("published", "true");
+        form.append(
+          "source",
+          new Blob([new Uint8Array(img.buffer)], { type: img.mimeType || "image/jpeg" }),
+          img.fileName || "image.jpg"
+        );
+        resp2 = await fetch(
+          `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/photos`,
+          { method: "POST", body: form, signal: AbortSignal.timeout(45e3) }
+        );
+      } else {
+        const form = new URLSearchParams({
+          access_token: input.accessToken,
+          caption: input.formattedText,
+          url: img.publicFetchUrl || img.url,
+          published: "true"
+        });
+        resp2 = await fetch(
+          `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/photos`,
+          { method: "POST", body: form, signal: AbortSignal.timeout(45e3) }
+        );
+      }
+      const body2 = await resp2.json();
+      if (!resp2.ok || !body2.post_id && !body2.id) {
+        throw classifyMetaError(resp2.status, body2, `Facebook photo publish failed (${resp2.status})`);
+      }
+      const postId = body2.post_id || body2.id;
+      return {
+        platformPostId: postId,
+        platformUrl: `https://www.facebook.com/${postId.replace("_", "/posts/")}`
+      };
+    }
+    if (images.length > 1) {
+      const attachedMedia = [];
+      for (const img of images.slice(0, 10)) {
+        let upResp;
+        if (img.buffer) {
+          const form = new FormData();
+          form.append("access_token", input.accessToken);
+          form.append("published", "false");
+          form.append(
+            "source",
+            new Blob([new Uint8Array(img.buffer)], { type: img.mimeType || "image/jpeg" }),
+            img.fileName || "image.jpg"
+          );
+          upResp = await fetch(
+            `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/photos`,
+            { method: "POST", body: form, signal: AbortSignal.timeout(45e3) }
+          );
+        } else {
+          upResp = await fetch(
+            `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/photos`,
+            {
+              method: "POST",
+              body: new URLSearchParams({
+                access_token: input.accessToken,
+                published: "false",
+                url: img.publicFetchUrl || img.url
+              }),
+              signal: AbortSignal.timeout(45e3)
+            }
+          );
+        }
+        const upBody = await upResp.json();
+        if (!upResp.ok || !upBody.id) {
+          throw classifyMetaError(
+            upResp.status,
+            upBody,
+            `Facebook multi-photo upload failed (${upResp.status})`
+          );
+        }
+        attachedMedia.push({ media_fbid: upBody.id });
+      }
+      const feedParams = new URLSearchParams({
+        access_token: input.accessToken,
+        message: input.formattedText
+      });
+      attachedMedia.forEach((m, idx) => {
+        feedParams.set(`attached_media[${idx}]`, JSON.stringify(m));
+      });
+      const feedResp = await fetch(
+        `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/feed`,
+        { method: "POST", body: feedParams, signal: AbortSignal.timeout(3e4) }
+      );
+      const feedBody = await feedResp.json();
+      if (!feedResp.ok || !feedBody.id) {
+        throw classifyMetaError(feedResp.status, feedBody, `Facebook feed publish failed (${feedResp.status})`);
+      }
+      return {
+        platformPostId: feedBody.id,
+        platformUrl: `https://www.facebook.com/${feedBody.id.replace("_", "/posts/")}`
+      };
+    }
+    const params = new URLSearchParams({
+      access_token: input.accessToken,
+      message: input.formattedText
+    });
+    if (input.articleUrl && input.platformConfig.facebookPostType !== "text") {
+      params.set("link", input.articleUrl);
+    }
+    const resp = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(pageId)}/feed`,
+      { method: "POST", body: params, signal: AbortSignal.timeout(3e4) }
+    );
+    const body = await resp.json();
+    if (!resp.ok || !body.id) {
+      throw classifyMetaError(resp.status, body, `Facebook feed publish failed (${resp.status})`);
+    }
+    return {
+      platformPostId: body.id,
+      platformUrl: `https://www.facebook.com/${body.id.replace("_", "/posts/")}`
+    };
+  }
+};
+
+// server/platforms/instagram.ts
+var INSTAGRAM_OAUTH_SCOPES = [
+  "instagram_basic",
+  "instagram_content_publish",
+  "pages_show_list",
+  "pages_read_engagement"
+];
+function classifyInstagramError(status, body, fallback) {
+  const code = body.error?.code;
+  const msg = body.error?.message ? `${body.error.message} (${status})` : fallback;
+  return new PlatformApiError("instagram", msg, status, {
+    isTokenExpired: status === 401 || code === 190,
+    isPermanent: status >= 400 && status < 500 && status !== 429,
+    isUncertain: status >= 500
+  });
+}
+async function pollInstagramContainerStatus(graphVersion, containerId, accessToken) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const statusUrl = new URL(`https://graph.facebook.com/${graphVersion}/${encodeURIComponent(containerId)}`);
+    statusUrl.searchParams.set("fields", "status_code,status");
+    statusUrl.searchParams.set("access_token", accessToken);
+    const resp = await fetch(statusUrl.toString(), { signal: AbortSignal.timeout(12e3) });
+    if (!resp.ok) break;
+    const data = await resp.json();
+    if (data.status_code === "FINISHED" || data.status_code === "PUBLISHED") {
+      return;
+    }
+    if (data.status_code === "ERROR" || data.status_code === "EXPIRED") {
+      throw new PlatformApiError(
+        "instagram",
+        `Instagram media container processing failed (${data.status || data.status_code})`,
+        400,
+        { isPermanent: true, isUncertain: false }
+      );
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+var instagramAdapter = {
+  platform: "instagram",
+  isConfigured() {
+    const { appId, appSecret } = getEffectiveMetaCredentials();
+    return Boolean(appId && appSecret);
+  },
+  buildAuthorizeUrl({ state }) {
+    const { appId, graphVersion } = getEffectiveMetaCredentials();
+    if (!appId) {
+      throw new Error("FACEBOOK_APP_ID is not configured on the server.");
+    }
+    const params = new URLSearchParams({
+      client_id: appId,
+      redirect_uri: getPlatformRedirectUri("instagram"),
+      state,
+      scope: INSTAGRAM_OAUTH_SCOPES.join(","),
+      response_type: "code"
+    });
+    return `https://www.facebook.com/${graphVersion}/dialog/oauth?${params.toString()}`;
+  },
+  async exchangeAuthorizationCode({ code, redirectUri }) {
+    const { appId, appSecret, graphVersion } = getEffectiveMetaCredentials();
+    if (!appId || !appSecret) {
+      throw new Error("FACEBOOK_APP_ID and FACEBOOK_APP_SECRET are required for Instagram Graph API.");
+    }
+    const tokenUrl = new URL(`https://graph.facebook.com/${graphVersion}/oauth/access_token`);
+    tokenUrl.searchParams.set("client_id", appId);
+    tokenUrl.searchParams.set("client_secret", appSecret);
+    tokenUrl.searchParams.set("redirect_uri", redirectUri || getPlatformRedirectUri("instagram"));
+    tokenUrl.searchParams.set("code", code);
+    const tokenResp = await fetch(tokenUrl.toString(), { signal: AbortSignal.timeout(15e3) });
+    const tokenData = await tokenResp.json();
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw classifyInstagramError(
+        tokenResp.status,
+        tokenData,
+        `Instagram OAuth exchange failed (${tokenResp.status})`
+      );
+    }
+    const longUrl = new URL(`https://graph.facebook.com/${graphVersion}/oauth/access_token`);
+    longUrl.searchParams.set("grant_type", "fb_exchange_token");
+    longUrl.searchParams.set("client_id", appId);
+    longUrl.searchParams.set("client_secret", appSecret);
+    longUrl.searchParams.set("fb_exchange_token", tokenData.access_token);
+    const longResp = await fetch(longUrl.toString(), { signal: AbortSignal.timeout(15e3) }).catch(() => null);
+    const longUserToken = longResp && longResp.ok ? (await longResp.json()).access_token || tokenData.access_token : tokenData.access_token;
+    const accountsUrl = new URL(`https://graph.facebook.com/${graphVersion}/me/accounts`);
+    accountsUrl.searchParams.set(
+      "fields",
+      "id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}"
+    );
+    accountsUrl.searchParams.set("access_token", longUserToken);
+    const pagesResp = await fetch(accountsUrl.toString(), { signal: AbortSignal.timeout(15e3) });
+    const pagesData = await pagesResp.json();
+    if (!pagesResp.ok) {
+      throw classifyInstagramError(
+        pagesResp.status,
+        pagesData,
+        `Failed to query Instagram Business accounts (${pagesResp.status})`
+      );
+    }
+    const found = [];
+    for (const page of pagesData.data || []) {
+      const ig = page.instagram_business_account;
+      if (!ig?.id || !page.access_token) continue;
+      found.push({
+        platform: "instagram",
+        accountType: "business",
+        platformAccountId: ig.id,
+        profileUrl: ig.username ? `https://www.instagram.com/${ig.username}/` : "https://www.instagram.com/",
+        displayName: ig.name || (ig.username ? `@${ig.username}` : `Instagram ${ig.id}`),
+        email: "",
+        avatarUrl: ig.profile_picture_url || "",
+        accessToken: page.access_token,
+        refreshToken: "",
+        expiresInSec: null,
+        scopes: INSTAGRAM_OAUTH_SCOPES.join(" "),
+        metadata: {
+          igUserId: ig.id,
+          username: ig.username || "",
+          linkedPageId: page.id,
+          linkedPageName: page.name || "",
+          graphVersion
+        }
+      });
+    }
+    if (found.length === 0) {
+      throw new Error(
+        "No Instagram Business/Creator account linked to a managed Facebook Page was found. Convert your Instagram account to Professional and link it to your Facebook Page."
+      );
+    }
+    return found;
+  },
+  async testConnection({ accessToken, platformAccountId, metadata }) {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const ver = String(metadata["graphVersion"] || graphVersion);
+    const url = new URL(`https://graph.facebook.com/${ver}/${encodeURIComponent(platformAccountId)}`);
+    url.searchParams.set("fields", "id,username,name");
+    url.searchParams.set("access_token", accessToken);
+    const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(12e3) });
+    const body = await resp.json();
+    if (!resp.ok || !body.id) {
+      throw classifyInstagramError(resp.status, body, `Instagram Graph probe failed (${resp.status})`);
+    }
+    return {
+      reachable: true,
+      displayName: body.name || body.username || body.id,
+      accountIdentifier: body.username || body.id,
+      message: `Verified Instagram Professional account @${body.username || body.id} (Graph ${ver}).`,
+      details: {
+        igUserId: body.id,
+        username: body.username || "",
+        graphVersion: ver
+      }
+    };
+  },
+  async publish(input) {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const igUserId = String(input.account.metadata["igUserId"] || input.account.platformAccountId);
+    const videos = input.media.filter((m) => m.kind === "video");
+    const images = input.media.filter((m) => m.kind === "image");
+    if (videos.length === 0 && images.length === 0) {
+      throw new PlatformApiError(
+        "instagram",
+        "Instagram Graph API requires at least one image or Reels video.",
+        400,
+        { isPermanent: true, isUncertain: false }
+      );
+    }
+    let creationId = "";
+    if (videos.length > 0 && videos[0]) {
+      const video = videos[0];
+      const initParams = new URLSearchParams({
+        access_token: input.accessToken,
+        media_type: "REELS",
+        caption: input.formattedText,
+        share_to_feed: String(input.platformConfig.instagramShareToFeed ?? true)
+      });
+      if (video.buffer) {
+        initParams.set("upload_type", "resumable");
+      } else {
+        initParams.set("video_url", video.publicFetchUrl || video.url);
+      }
+      const initResp = await fetch(
+        `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+        { method: "POST", body: initParams, signal: AbortSignal.timeout(3e4) }
+      );
+      const initBody = await initResp.json();
+      if (!initResp.ok || !initBody.id) {
+        throw classifyInstagramError(
+          initResp.status,
+          initBody,
+          `Instagram Reels container creation failed (${initResp.status})`
+        );
+      }
+      creationId = initBody.id;
+      if (video.buffer) {
+        const uploadTarget = initBody.uri || `https://rupload.facebook.com/ig-api-upload/${graphVersion}/${creationId}`;
+        const upResp = await fetch(uploadTarget, {
+          method: "POST",
+          headers: {
+            Authorization: `OAuth ${input.accessToken}`,
+            offset: "0",
+            file_size: String(video.buffer.byteLength),
+            "Content-Type": "application/octet-stream"
+          },
+          body: new Uint8Array(video.buffer),
+          signal: AbortSignal.timeout(12e4)
+        });
+        if (!upResp.ok) {
+          throw new PlatformApiError(
+            "instagram",
+            `Instagram resumable video upload failed (${upResp.status})`,
+            upResp.status
+          );
+        }
+      }
+      await pollInstagramContainerStatus(graphVersion, creationId, input.accessToken);
+    } else if (images.length === 1) {
+      const imgUrl = images[0].publicFetchUrl || images[0].url;
+      const containerResp = await fetch(
+        `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+        {
+          method: "POST",
+          body: new URLSearchParams({
+            access_token: input.accessToken,
+            image_url: imgUrl,
+            caption: input.formattedText
+          }),
+          signal: AbortSignal.timeout(3e4)
+        }
+      );
+      const containerBody = await containerResp.json();
+      if (!containerResp.ok || !containerBody.id) {
+        throw classifyInstagramError(
+          containerResp.status,
+          containerBody,
+          `Instagram image container creation failed (${containerResp.status})`
+        );
+      }
+      creationId = containerBody.id;
+      await pollInstagramContainerStatus(graphVersion, creationId, input.accessToken);
+    } else {
+      const childIds = [];
+      for (const img of images.slice(0, 10)) {
+        const childResp = await fetch(
+          `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+          {
+            method: "POST",
+            body: new URLSearchParams({
+              access_token: input.accessToken,
+              image_url: img.publicFetchUrl || img.url,
+              is_carousel_item: "true"
+            }),
+            signal: AbortSignal.timeout(3e4)
+          }
+        );
+        const childBody = await childResp.json();
+        if (!childResp.ok || !childBody.id) {
+          throw classifyInstagramError(
+            childResp.status,
+            childBody,
+            `Instagram carousel item creation failed (${childResp.status})`
+          );
+        }
+        childIds.push(childBody.id);
+      }
+      const carouselResp = await fetch(
+        `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
+        {
+          method: "POST",
+          body: new URLSearchParams({
+            access_token: input.accessToken,
+            media_type: "CAROUSEL",
+            children: childIds.join(","),
+            caption: input.formattedText
+          }),
+          signal: AbortSignal.timeout(3e4)
+        }
+      );
+      const carouselBody = await carouselResp.json();
+      if (!carouselResp.ok || !carouselBody.id) {
+        throw classifyInstagramError(
+          carouselResp.status,
+          carouselBody,
+          `Instagram carousel container creation failed (${carouselResp.status})`
+        );
+      }
+      creationId = carouselBody.id;
+      await pollInstagramContainerStatus(graphVersion, creationId, input.accessToken);
+    }
+    const publishResp = await fetch(
+      `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media_publish`,
+      {
+        method: "POST",
+        body: new URLSearchParams({
+          access_token: input.accessToken,
+          creation_id: creationId
+        }),
+        signal: AbortSignal.timeout(3e4)
+      }
+    );
+    const publishBody = await publishResp.json();
+    if (!publishResp.ok || !publishBody.id) {
+      throw classifyInstagramError(
+        publishResp.status,
+        publishBody,
+        `Instagram media_publish failed (${publishResp.status})`
+      );
+    }
+    const username = String(input.account.metadata["username"] || "");
+    let platformUrl = username ? `https://www.instagram.com/${username}/` : "https://www.instagram.com/";
+    try {
+      const linkUrl = new URL(`https://graph.facebook.com/${graphVersion}/${encodeURIComponent(publishBody.id)}`);
+      linkUrl.searchParams.set("fields", "permalink");
+      linkUrl.searchParams.set("access_token", input.accessToken);
+      const linkResp = await fetch(linkUrl.toString(), { signal: AbortSignal.timeout(8e3) });
+      if (linkResp.ok) {
+        const linkData = await linkResp.json();
+        if (linkData.permalink) platformUrl = linkData.permalink;
+      }
+    } catch {
+    }
+    return {
+      platformPostId: publishBody.id,
+      platformUrl
+    };
+  }
+};
+
+// server/platforms/linkedin.ts
+var LINKEDIN_VIDEOS_INIT_URL = "https://api.linkedin.com/rest/videos?action=initializeUpload";
+var LINKEDIN_POSTS_URL2 = "https://api.linkedin.com/rest/posts";
+async function uploadVideoToLinkedIn(accessToken, ownerUrn, videoBuffer, mimeType) {
+  const version = getLinkedInApiVersion();
+  const initResp = await fetch(LINKEDIN_VIDEOS_INIT_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "LinkedIn-Version": version,
+      "X-Restli-Protocol-Version": "2.0.0",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      initializeUploadRequest: {
+        owner: ownerUrn,
+        fileSizeBytes: videoBuffer.byteLength,
+        uploadCaptions: false,
+        uploadThumbnail: false
+      }
+    })
+  });
+  const initBody = await initResp.json();
+  if (!initResp.ok || !initBody.value?.video || !Array.isArray(initBody.value.uploadInstructions) || initBody.value.uploadInstructions.length === 0) {
+    throw new PlatformApiError(
+      "linkedin",
+      initBody.message || `LinkedIn video initializeUpload failed (${initResp.status})`,
+      initResp.status
+    );
+  }
+  const uploadedPartIds = [];
+  for (const part of initBody.value.uploadInstructions) {
+    const chunk = videoBuffer.subarray(part.firstByte, part.lastByte + 1);
+    const putResp = await fetch(part.uploadUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": mimeType || "video/mp4"
+      },
+      body: new Uint8Array(chunk)
+    });
+    if (!putResp.ok) {
+      throw new PlatformApiError(
+        "linkedin",
+        `LinkedIn video chunk upload failed (${putResp.status})`,
+        putResp.status
+      );
+    }
+    const etag = putResp.headers.get("etag");
+    if (etag) uploadedPartIds.push(etag);
+  }
+  const finResp = await fetch("https://api.linkedin.com/rest/videos?action=finalizeUpload", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "LinkedIn-Version": version,
+      "X-Restli-Protocol-Version": "2.0.0",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      finalizeUploadRequest: {
+        video: initBody.value.video,
+        uploadToken: "",
+        uploadedPartIds
+      }
+    })
+  });
+  if (!finResp.ok) {
+    throw new PlatformApiError(
+      "linkedin",
+      `LinkedIn video finalizeUpload failed (${finResp.status})`,
+      finResp.status
+    );
+  }
+  return initBody.value.video;
+}
+var linkedinAdapter = {
+  platform: "linkedin",
+  isConfigured() {
+    return isLinkedInConfigured();
+  },
+  buildAuthorizeUrl({ state }) {
+    return buildLinkedInAuthorizeUrl(state);
+  },
+  async exchangeAuthorizationCode({ code }) {
+    const token = await exchangeLinkedInCode(code);
+    const profile = await fetchLinkedInMemberProfile(token.access_token);
+    return [
+      {
+        platform: "linkedin",
+        accountType: "personal",
+        platformAccountId: profile.sub,
+        profileUrl: `${getEffectiveAppUrl() ? "https://www.linkedin.com/in/musonijulius/" : ""}`,
+        displayName: profile.name,
+        email: profile.email,
+        avatarUrl: profile.picture,
+        accessToken: token.access_token,
+        refreshToken: token.refresh_token || "",
+        expiresInSec: token.expires_in,
+        scopes: token.scope || LINKEDIN_OAUTH_SCOPES.join(" "),
+        metadata: { sub: profile.sub }
+      }
+    ];
+  },
+  async refreshAccessToken(refreshToken) {
+    const refreshed = await refreshLinkedInToken(refreshToken);
+    return {
+      accessToken: refreshed.access_token,
+      refreshToken: refreshed.refresh_token,
+      expiresInSec: refreshed.expires_in
+    };
+  },
+  async testConnection({ accessToken }) {
+    const profile = await fetchLinkedInMemberProfile(accessToken);
+    return {
+      reachable: true,
+      displayName: profile.name,
+      accountIdentifier: profile.sub,
+      message: `Verified member token for ${profile.name} (${profile.sub}) via /v2/userinfo.`,
+      details: {
+        apiVersion: getLinkedInApiVersion(),
+        memberName: profile.name,
+        memberSub: profile.sub
+      }
+    };
+  },
+  async publish(input) {
+    const videos = input.media.filter((m) => m.kind === "video" && m.buffer);
+    const images = input.media.filter((m) => m.kind === "image" && m.buffer).map((m) => ({
+      buffer: m.buffer,
+      mimeType: m.mimeType || "image/jpeg",
+      altText: m.altText || input.title || "LinkedIn image attachment"
+    }));
+    try {
+      if (videos.length > 0 && videos[0]?.buffer) {
+        const version = getLinkedInApiVersion();
+        const ownerUrn = input.account.platformAccountId.startsWith("urn:li:") ? input.account.platformAccountId : `urn:li:person:${input.account.platformAccountId}`;
+        const videoUrn = await uploadVideoToLinkedIn(
+          input.accessToken,
+          ownerUrn,
+          videos[0].buffer,
+          videos[0].mimeType || "video/mp4"
+        );
+        const resp = await fetch(LINKEDIN_POSTS_URL2, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${input.accessToken}`,
+            "LinkedIn-Version": version,
+            "X-Restli-Protocol-Version": "2.0.0",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            author: ownerUrn,
+            commentary: input.formattedText,
+            visibility: "PUBLIC",
+            distribution: {
+              feedDistribution: "MAIN_FEED",
+              targetEntities: [],
+              thirdPartyDistributionChannels: []
+            },
+            content: {
+              media: {
+                title: (input.title || "News+ Video").slice(0, 200),
+                id: videoUrn
+              }
+            },
+            lifecycleState: "PUBLISHED",
+            isReshareDisabledByAuthor: false
+          }),
+          signal: AbortSignal.timeout(3e4)
+        });
+        if (!resp.ok) {
+          throw new LinkedInApiError(`LinkedIn video post failed (${resp.status})`, resp.status);
+        }
+        const postId = resp.headers.get("x-restli-id") || resp.headers.get("x-linkedin-id") || `published-${Date.now()}`;
+        return { platformPostId: postId };
+      }
+      const result = await publishToLinkedInPostsApi({
+        accessToken: input.accessToken,
+        personId: input.account.platformAccountId,
+        commentary: input.formattedText,
+        images: images.length > 0 ? images : void 0,
+        article: images.length === 0 && input.articleUrl ? {
+          source: input.articleUrl,
+          title: input.articleTitle || input.title || "News+ Story",
+          description: input.articleSummary || "",
+          thumbnailImage: input.articleThumbnail
+        } : void 0
+      });
+      return {
+        platformPostId: result.platformPostId
+      };
+    } catch (err) {
+      if (err instanceof PlatformApiError) throw err;
+      if (err instanceof LinkedInApiError) {
+        throw new PlatformApiError("linkedin", err.message, err.statusCode, {
+          isTokenExpired: err.isTokenExpired,
+          isPermanent: err.isPermanent,
+          isUncertain: err.isUncertain,
+          retryAfterSec: err.retryAfterSec
+        });
+      }
+      throw err;
+    }
+  }
+};
+
+// server/platforms/tiktok.ts
+var TIKTOK_OAUTH_SCOPES = ["user.info.basic", "video.upload", "video.publish"];
+var TIKTOK_AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/";
+var TIKTOK_TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
+var TIKTOK_USERINFO_URL = "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url,username";
+var TIKTOK_CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/";
+var TIKTOK_VIDEO_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/";
+var TIKTOK_INBOX_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/";
+var TIKTOK_PHOTO_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/content/init/";
+var TIKTOK_STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/";
+function classifyTikTokError(status, errObj, fallback) {
+  const code = errObj?.code || "";
+  const msg = errObj?.message ? `${errObj.message} (${code || status})` : fallback;
+  const isTokenExpired = status === 401 || code === "access_token_invalid" || code === "invalid_token";
+  return new PlatformApiError("tiktok", msg, status, {
+    isTokenExpired,
+    isPermanent: status >= 400 && status < 500 && status !== 429,
+    isUncertain: status >= 500
+  });
+}
+async function pollTikTokPublishStatus(accessToken, publishId) {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const resp = await fetch(TIKTOK_STATUS_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      },
+      body: JSON.stringify({ publish_id: publishId }),
+      signal: AbortSignal.timeout(12e3)
+    });
+    if (!resp.ok) break;
+    const body = await resp.json();
+    const st = body.data?.status;
+    if (st === "PUBLISH_COMPLETE" || st === "SEND_TO_USER_INBOX") {
+      const publicId = body.data?.publicaly_available_post_id?.[0];
+      return { status: st, publicPostId: publicId ? String(publicId) : void 0 };
+    }
+    if (st === "FAILED") {
+      throw new PlatformApiError(
+        "tiktok",
+        `TikTok publish failed: ${body.data?.fail_reason || "unknown reason"}`,
+        400,
+        { isPermanent: true, isUncertain: false }
+      );
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return { status: "PROCESSING_SUBMITTED" };
+}
+var tiktokAdapter = {
+  platform: "tiktok",
+  isConfigured() {
+    const { clientKey, clientSecret } = getEffectiveTikTokCredentials();
+    return Boolean(clientKey && clientSecret);
+  },
+  buildAuthorizeUrl({ state, codeChallenge }) {
+    const { clientKey } = getEffectiveTikTokCredentials();
+    if (!clientKey) {
+      throw new Error("TIKTOK_CLIENT_KEY is not configured on the server.");
+    }
+    if (!codeChallenge) {
+      throw new Error("PKCE code_challenge is required for TikTok Login Kit v2.");
+    }
+    const params = new URLSearchParams({
+      client_key: clientKey,
+      response_type: "code",
+      scope: TIKTOK_OAUTH_SCOPES.join(","),
+      redirect_uri: getPlatformRedirectUri("tiktok"),
+      state,
+      code_challenge: codeChallenge,
+      code_challenge_method: "S256"
+    });
+    return `${TIKTOK_AUTHORIZE_URL}?${params.toString()}`;
+  },
+  async exchangeAuthorizationCode({ code, codeVerifier, redirectUri }) {
+    const { clientKey, clientSecret } = getEffectiveTikTokCredentials();
+    if (!clientKey || !clientSecret) {
+      throw new Error("TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are not configured.");
+    }
+    const bodyParams = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      code,
+      grant_type: "authorization_code",
+      redirect_uri: redirectUri || getPlatformRedirectUri("tiktok")
+    });
+    if (codeVerifier) {
+      bodyParams.set("code_verifier", codeVerifier);
+    }
+    const tokenResp = await fetch(TIKTOK_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+      },
+      body: bodyParams,
+      signal: AbortSignal.timeout(15e3)
+    });
+    const tokenData = await tokenResp.json();
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw new PlatformApiError(
+        "tiktok",
+        tokenData.error_description || tokenData.error || `TikTok token exchange failed (${tokenResp.status})`,
+        tokenResp.status
+      );
+    }
+    const userResp = await fetch(TIKTOK_USERINFO_URL, {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(15e3)
+    });
+    const userBody = await userResp.json();
+    const user = userBody.data?.user;
+    const openId = user?.open_id || tokenData.open_id || "";
+    if (!openId) {
+      throw new PlatformApiError(
+        "tiktok",
+        userBody.error?.message || "TikTok user info missing open_id",
+        userResp.status || 400
+      );
+    }
+    const item = {
+      platform: "tiktok",
+      accountType: "creator",
+      platformAccountId: openId,
+      profileUrl: user?.username ? `https://www.tiktok.com/@${user.username}` : "https://www.tiktok.com/",
+      displayName: user?.display_name || (user?.username ? `@${user.username}` : `TikTok ${openId}`),
+      email: "",
+      avatarUrl: user?.avatar_url || "",
+      accessToken: tokenData.access_token,
+      refreshToken: tokenData.refresh_token || "",
+      expiresInSec: Number(tokenData.expires_in ?? 86400),
+      scopes: tokenData.scope || TIKTOK_OAUTH_SCOPES.join(","),
+      metadata: {
+        openId,
+        username: user?.username || ""
+      }
+    };
+    return [item];
+  },
+  async refreshAccessToken(refreshToken) {
+    const { clientKey, clientSecret } = getEffectiveTikTokCredentials();
+    if (!clientKey || !clientSecret) {
+      throw new Error("TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are not configured.");
+    }
+    const resp = await fetch(TIKTOK_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+      },
+      body: new URLSearchParams({
+        client_key: clientKey,
+        client_secret: clientSecret,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken
+      }),
+      signal: AbortSignal.timeout(15e3)
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.access_token) {
+      throw new PlatformApiError(
+        "tiktok",
+        data.error_description || data.error || `TikTok token refresh failed (${resp.status})`,
+        resp.status
+      );
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || refreshToken,
+      expiresInSec: Number(data.expires_in ?? 86400)
+    };
+  },
+  async testConnection({ accessToken, platformAccountId }) {
+    const resp = await fetch(TIKTOK_USERINFO_URL, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(12e3)
+    });
+    const body = await resp.json();
+    if (!resp.ok || body.error?.code && body.error.code !== "ok") {
+      throw classifyTikTokError(resp.status, body.error, `TikTok user probe failed (${resp.status})`);
+    }
+    const u = body.data?.user;
+    return {
+      reachable: true,
+      displayName: u?.display_name || platformAccountId,
+      accountIdentifier: u?.username || u?.open_id || platformAccountId,
+      message: `Verified TikTok creator token for ${u?.display_name || platformAccountId}.`,
+      details: {
+        openId: u?.open_id || platformAccountId,
+        username: u?.username || ""
+      }
+    };
+  },
+  async publish(input) {
+    const video = input.media.find((m) => m.kind === "video" && m.buffer);
+    const images = input.media.filter((m) => m.kind === "image");
+    if (!video && images.length === 0) {
+      throw new PlatformApiError(
+        "tiktok",
+        "TikTok Content Posting API v2 requires a video upload or photo carousel.",
+        400,
+        { isPermanent: true, isUncertain: false }
+      );
+    }
+    const creatorResp = await fetch(TIKTOK_CREATOR_INFO_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(12e3)
+    });
+    const creatorBody = await creatorResp.json().catch(() => ({}));
+    if (!creatorResp.ok || creatorBody.error?.code && creatorBody.error.code !== "ok") {
+      throw classifyTikTokError(
+        creatorResp.status,
+        creatorBody.error,
+        `TikTok creator_info query failed (${creatorResp.status})`
+      );
+    }
+    const allowedPrivacy = creatorBody.data?.privacy_level_options || ["SELF_ONLY"];
+    const requestedPrivacy = input.platformConfig.tiktokPrivacyLevel || "SELF_ONLY";
+    const effectivePrivacy = allowedPrivacy.includes(requestedPrivacy) ? requestedPrivacy : allowedPrivacy[0] || "SELF_ONLY";
+    if (video && video.buffer) {
+      const videoSize = video.buffer.byteLength;
+      const chunkSize = Math.min(videoSize, 10 * 1024 * 1024);
+      const totalChunkCount = Math.max(1, Math.ceil(videoSize / chunkSize));
+      const isInboxDraft = input.platformConfig.tiktokPostMode === "MEDIA_UPLOAD";
+      const initEndpoint = isInboxDraft ? TIKTOK_INBOX_INIT_URL : TIKTOK_VIDEO_INIT_URL;
+      const initPayload = isInboxDraft ? {
+        source_info: {
+          source: "FILE_UPLOAD",
+          video_size: videoSize,
+          chunk_size: chunkSize,
+          total_chunk_count: totalChunkCount
+        }
+      } : {
+        post_info: {
+          title: input.formattedText.slice(0, 2200),
+          privacy_level: effectivePrivacy,
+          disable_duet: Boolean(input.platformConfig.tiktokDisableDuet),
+          disable_comment: Boolean(input.platformConfig.tiktokDisableComment),
+          disable_stitch: Boolean(input.platformConfig.tiktokDisableStitch)
+        },
+        source_info: {
+          source: "FILE_UPLOAD",
+          video_size: videoSize,
+          chunk_size: chunkSize,
+          total_chunk_count: totalChunkCount
+        }
+      };
+      const initResp = await fetch(initEndpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8"
+        },
+        body: JSON.stringify(initPayload),
+        signal: AbortSignal.timeout(2e4)
+      });
+      const initBody = await initResp.json();
+      if (!initResp.ok || !initBody.data?.publish_id || !initBody.data?.upload_url || initBody.error?.code && initBody.error.code !== "ok") {
+        throw classifyTikTokError(
+          initResp.status,
+          initBody.error,
+          `TikTok video init failed (${initResp.status})`
+        );
+      }
+      for (let i = 0; i < totalChunkCount; i++) {
+        const start = i * chunkSize;
+        const end = Math.min(start + chunkSize, videoSize) - 1;
+        const slice = video.buffer.subarray(start, end + 1);
+        const putResp = await fetch(initBody.data.upload_url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": video.mimeType || "video/mp4",
+            "Content-Length": String(slice.byteLength),
+            "Content-Range": `bytes ${start}-${end}/${videoSize}`
+          },
+          body: new Uint8Array(slice),
+          signal: AbortSignal.timeout(12e4)
+        });
+        if (!putResp.ok) {
+          throw new PlatformApiError(
+            "tiktok",
+            `TikTok video chunk upload failed (${putResp.status})`,
+            putResp.status
+          );
+        }
+      }
+      const finalStatus = await pollTikTokPublishStatus(input.accessToken, initBody.data.publish_id);
+      const username2 = String(input.account.metadata["username"] || "");
+      return {
+        platformPostId: finalStatus.publicPostId || initBody.data.publish_id,
+        platformUrl: username2 ? `https://www.tiktok.com/@${username2}` : "https://www.tiktok.com/",
+        metadata: {
+          publishId: initBody.data.publish_id,
+          privacyLevel: effectivePrivacy,
+          status: finalStatus.status
+        }
+      };
+    }
+    const photoUrls = images.map((img) => img.publicFetchUrl || img.url).slice(0, 35);
+    const photoInitResp = await fetch(TIKTOK_PHOTO_INIT_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      },
+      body: JSON.stringify({
+        post_info: {
+          title: (input.title || input.articleTitle || "News+ Update").slice(0, 90),
+          description: input.formattedText.slice(0, 2200),
+          privacy_level: effectivePrivacy,
+          disable_comment: Boolean(input.platformConfig.tiktokDisableComment),
+          auto_add_music: true
+        },
+        source_info: {
+          source: "PULL_FROM_URL",
+          photo_cover_index: 0,
+          photo_images: photoUrls
+        },
+        post_mode: input.platformConfig.tiktokPostMode || "DIRECT_POST",
+        media_type: "PHOTO"
+      }),
+      signal: AbortSignal.timeout(3e4)
+    });
+    const photoBody = await photoInitResp.json();
+    if (!photoInitResp.ok || !photoBody.data?.publish_id || photoBody.error?.code && photoBody.error.code !== "ok") {
+      throw classifyTikTokError(
+        photoInitResp.status,
+        photoBody.error,
+        `TikTok photo post init failed (${photoInitResp.status})`
+      );
+    }
+    const photoStatus = await pollTikTokPublishStatus(input.accessToken, photoBody.data.publish_id);
+    const username = String(input.account.metadata["username"] || "");
+    return {
+      platformPostId: photoStatus.publicPostId || photoBody.data.publish_id,
+      platformUrl: username ? `https://www.tiktok.com/@${username}` : "https://www.tiktok.com/",
+      metadata: {
+        publishId: photoBody.data.publish_id,
+        privacyLevel: effectivePrivacy,
+        status: photoStatus.status
+      }
+    };
+  }
+};
+
+// server/platforms/youtube.ts
+var YOUTUBE_OAUTH_SCOPES = [
+  "https://www.googleapis.com/auth/youtube.upload",
+  "https://www.googleapis.com/auth/youtube.readonly",
+  "https://www.googleapis.com/auth/userinfo.profile"
+];
+var GOOGLE_AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/v2/auth";
+var GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+var YOUTUBE_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true";
+var YOUTUBE_UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status";
+var youtubeAdapter = {
+  platform: "youtube",
+  isConfigured() {
+    const { clientId, clientSecret } = getEffectiveGoogleCredentials();
+    return Boolean(clientId && clientSecret);
+  },
+  buildAuthorizeUrl({ state }) {
+    const { clientId } = getEffectiveGoogleCredentials();
+    if (!clientId) {
+      throw new Error("GOOGLE_CLIENT_ID is not configured on the server.");
+    }
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: getPlatformRedirectUri("youtube"),
+      response_type: "code",
+      scope: YOUTUBE_OAUTH_SCOPES.join(" "),
+      access_type: "offline",
+      prompt: "consent",
+      include_granted_scopes: "true",
+      state
+    });
+    return `${GOOGLE_AUTHORIZE_URL}?${params.toString()}`;
+  },
+  async exchangeAuthorizationCode({ code, redirectUri }) {
+    const { clientId, clientSecret } = getEffectiveGoogleCredentials();
+    if (!clientId || !clientSecret) {
+      throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not configured.");
+    }
+    const tokenResp = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+      },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: redirectUri || getPlatformRedirectUri("youtube"),
+        grant_type: "authorization_code"
+      }),
+      signal: AbortSignal.timeout(15e3)
+    });
+    const tokenData = await tokenResp.json();
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw new PlatformApiError(
+        "youtube",
+        tokenData.error_description || tokenData.error || `Google OAuth token exchange failed (${tokenResp.status})`,
+        tokenResp.status
+      );
+    }
+    const chResp = await fetch(YOUTUBE_CHANNELS_URL, {
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(15e3)
+    });
+    const chData = await chResp.json();
+    if (!chResp.ok) {
+      throw new PlatformApiError(
+        "youtube",
+        chData.error?.message || `Failed to query YouTube channels (${chResp.status})`,
+        chResp.status
+      );
+    }
+    const channel = chData.items?.[0];
+    if (!channel) {
+      throw new Error(
+        "No YouTube channel found on this Google account. Create a YouTube channel before connecting."
+      );
+    }
+    const customHandle = channel.snippet?.customUrl || "";
+    const item = {
+      platform: "youtube",
+      accountType: "channel",
+      platformAccountId: channel.id,
+      profileUrl: customHandle ? `https://www.youtube.com/${customHandle}` : `https://www.youtube.com/channel/${channel.id}`,
+      displayName: channel.snippet?.title || `YouTube Channel ${channel.id}`,
+      email: "",
+      avatarUrl: channel.snippet?.thumbnails?.medium?.url || channel.snippet?.thumbnails?.default?.url || "",
+      accessToken: tokenData.access_token,
+      refreshToken: tokenData.refresh_token || "",
+      expiresInSec: Number(tokenData.expires_in ?? 3600),
+      scopes: tokenData.scope || YOUTUBE_OAUTH_SCOPES.join(" "),
+      metadata: {
+        channelId: channel.id,
+        customUrl: customHandle
+      }
+    };
+    return [item];
+  },
+  async refreshAccessToken(refreshToken) {
+    const { clientId, clientSecret } = getEffectiveGoogleCredentials();
+    if (!clientId || !clientSecret) {
+      throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are not configured.");
+    }
+    const resp = await fetch(GOOGLE_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+      },
+      body: new URLSearchParams({
+        client_id: clientId,
+        client_secret: clientSecret,
+        refresh_token: refreshToken,
+        grant_type: "refresh_token"
+      }),
+      signal: AbortSignal.timeout(15e3)
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.access_token) {
+      throw new PlatformApiError(
+        "youtube",
+        data.error_description || data.error || `Google refresh token failed (${resp.status})`,
+        resp.status
+      );
+    }
+    return {
+      accessToken: data.access_token,
+      refreshToken,
+      expiresInSec: Number(data.expires_in ?? 3600)
+    };
+  },
+  async testConnection({ accessToken, platformAccountId }) {
+    const resp = await fetch(YOUTUBE_CHANNELS_URL, {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json"
+      },
+      signal: AbortSignal.timeout(12e3)
+    });
+    const body = await resp.json();
+    if (!resp.ok) {
+      throw new PlatformApiError(
+        "youtube",
+        body.error?.message || `YouTube channels probe failed (${resp.status})`,
+        resp.status
+      );
+    }
+    const ch = body.items?.[0];
+    return {
+      reachable: true,
+      displayName: ch?.snippet?.title || platformAccountId,
+      accountIdentifier: ch?.id || platformAccountId,
+      message: `Verified YouTube channel ${ch?.snippet?.title || platformAccountId} via YouTube Data API v3.`,
+      details: {
+        channelId: ch?.id || platformAccountId,
+        customUrl: ch?.snippet?.customUrl || ""
+      }
+    };
+  },
+  async publish(input) {
+    const video = input.media.find((m) => m.kind === "video" && m.buffer);
+    if (!video || !video.buffer) {
+      throw new PlatformApiError(
+        "youtube",
+        "YouTube Data API v3 requires a video binary upload (MP4, MOV, or WebM).",
+        400,
+        { isPermanent: true, isUncertain: false }
+      );
+    }
+    const videoTitle = (input.platformConfig.youtubeTitle || input.title || input.articleTitle || "").trim().slice(0, 100);
+    if (!videoTitle) {
+      throw new PlatformApiError("youtube", "YouTube video title is required.", 400, {
+        isPermanent: true,
+        isUncertain: false
+      });
+    }
+    const privacyStatus = input.platformConfig.youtubePrivacyStatus || "private";
+    const mimeType = video.mimeType || "video/mp4";
+    const initResp = await fetch(YOUTUBE_UPLOAD_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${input.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Length": String(video.buffer.byteLength),
+        "X-Upload-Content-Type": mimeType
+      },
+      body: JSON.stringify({
+        snippet: {
+          title: videoTitle,
+          description: input.formattedText.slice(0, 5e3),
+          tags: input.hashtags.map((t) => t.replace(/^#/, "")).slice(0, 15),
+          categoryId: input.platformConfig.youtubeCategoryId || "25"
+          // News & Politics
+        },
+        status: {
+          privacyStatus,
+          selfDeclaredMadeForKids: Boolean(input.platformConfig.youtubeMadeForKids)
+        }
+      }),
+      signal: AbortSignal.timeout(3e4)
+    });
+    if (!initResp.ok) {
+      const errBody = await initResp.json().catch(() => ({}));
+      throw new PlatformApiError(
+        "youtube",
+        errBody.error?.message || `YouTube upload session init failed (${initResp.status})`,
+        initResp.status
+      );
+    }
+    const uploadLocation = initResp.headers.get("location");
+    if (!uploadLocation) {
+      throw new PlatformApiError(
+        "youtube",
+        "YouTube resumable upload session did not return a Location header.",
+        500
+      );
+    }
+    const putResp = await fetch(uploadLocation, {
+      method: "PUT",
+      headers: {
+        "Content-Type": mimeType,
+        "Content-Length": String(video.buffer.byteLength)
+      },
+      body: new Uint8Array(video.buffer),
+      signal: AbortSignal.timeout(18e4)
+    });
+    const putBody = await putResp.json().catch(() => ({}));
+    if (!putResp.ok || !putBody.id) {
+      throw new PlatformApiError(
+        "youtube",
+        putBody.error?.message || `YouTube video binary upload failed (${putResp.status})`,
+        putResp.status
+      );
+    }
+    return {
+      platformPostId: putBody.id,
+      platformUrl: `https://www.youtube.com/watch?v=${putBody.id}`,
+      metadata: { privacyStatus }
+    };
+  }
+};
+
+// server/platforms/registry.ts
+var ADAPTERS = {
+  linkedin: linkedinAdapter,
+  facebook: facebookAdapter,
+  instagram: instagramAdapter,
+  youtube: youtubeAdapter,
+  tiktok: tiktokAdapter
+};
+function getPlatformAdapter(platform) {
+  const adapter = ADAPTERS[platform];
+  if (!adapter) {
+    throw new Error(`Unsupported publishing platform: ${String(platform)}`);
+  }
+  return adapter;
 }
 
 // server/publisher.ts
@@ -1882,6 +4027,26 @@ async function loadAppSettings() {
     target_linkedin_profile_url: map["target_linkedin_profile_url"] || "https://www.linkedin.com/in/musonijulius/"
   };
 }
+function extensionToMimeType(ext) {
+  switch (ext.toLowerCase()) {
+    case ".png":
+      return "image/png";
+    case ".gif":
+      return "image/gif";
+    case ".webp":
+      return "image/webp";
+    case ".mp4":
+      return "video/mp4";
+    case ".mov":
+      return "video/quicktime";
+    case ".webm":
+      return "video/webm";
+    case ".m4v":
+      return "video/mp4";
+    default:
+      return "image/jpeg";
+  }
+}
 function loadLocalUploadBuffer(mediaUrl) {
   const prefix = "/api/uploads/";
   if (!mediaUrl.startsWith(prefix)) return null;
@@ -1893,9 +4058,25 @@ function loadLocalUploadBuffer(mediaUrl) {
     return null;
   }
   const buffer = fs3.readFileSync(resolved);
-  const ext = path4.extname(filename).toLowerCase();
-  const mimeType = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : "image/jpeg";
-  return { buffer, mimeType };
+  const mimeType = extensionToMimeType(path4.extname(filename));
+  const kind = inferMediaKind(filename, mimeType);
+  return { buffer, mimeType, fileName: filename, kind };
+}
+async function fetchExternalMediaBuffer(url, maxBytes = 100 * 1024 * 1024) {
+  try {
+    validateExternalHttpUrl(url);
+    const resp = await fetch(url, { signal: AbortSignal.timeout(3e4) });
+    if (!resp.ok) return null;
+    const contentLength = Number(resp.headers.get("content-length") || "0");
+    if (contentLength > maxBytes) return null;
+    const arrayBuf = await resp.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > maxBytes) return null;
+    const contentType = resp.headers.get("content-type") || "application/octet-stream";
+    const mimeType = contentType.split(";")[0].trim();
+    return { buffer: Buffer.from(arrayBuf), mimeType };
+  } catch {
+    return null;
+  }
 }
 async function executePublishPost(postId, actor, options = {}) {
   const db = await getDb();
@@ -1909,6 +4090,9 @@ async function executePublishPost(postId, actor, options = {}) {
   if (!post) {
     return { ok: false, postId, error: "Post not found." };
   }
+  const platform = isValidSocialPlatform(post.platform) ? post.platform : "linkedin";
+  const spec = getPlatformSpec(platform);
+  const adapter = getPlatformAdapter(platform);
   const approvalCheck = validateApprovalForPublish(
     {
       aiGenerated: Boolean(post.ai_generated),
@@ -1923,20 +4107,28 @@ async function executePublishPost(postId, actor, options = {}) {
     return { ok: false, postId, error: approvalCheck.reason };
   }
   const account = post.account_id ? await db.get("SELECT * FROM social_accounts WHERE id = ?", [post.account_id]) : await db.get(
-    `SELECT * FROM social_accounts WHERE platform = 'linkedin' AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`
+    `SELECT * FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+    [platform]
   );
   if (!account || account.status === "disconnected") {
     return {
       ok: false,
       postId,
-      error: "No connected LinkedIn account. Connect your LinkedIn profile in Accounts before publishing."
+      error: `No connected ${spec.label} account. Connect ${spec.label} in Accounts & Setup before publishing.`
+    };
+  }
+  if (account.platform !== platform) {
+    return {
+      ok: false,
+      postId,
+      error: `Selected account belongs to ${account.platform}, but this post targets ${spec.label}.`
     };
   }
   if (account.status === "expired") {
     return {
       ok: false,
       postId,
-      error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
+      error: `${spec.label} access token has expired. Reconnect your ${spec.label} account to resume publishing.`
     };
   }
   const lockToken = crypto5.randomUUID();
@@ -1999,7 +4191,7 @@ async function executePublishPost(postId, actor, options = {}) {
     } catch {
       await markPublishFailure(
         db,
-        post,
+        { ...post, platform },
         account,
         actor,
         lockToken,
@@ -2008,19 +4200,19 @@ async function executePublishPost(postId, actor, options = {}) {
       return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
     }
     if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
-      if (account.encrypted_refresh_token) {
+      if (account.encrypted_refresh_token && adapter.refreshAccessToken) {
         try {
           const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-          const refreshed = await refreshLinkedInToken(refreshPlain);
-          accessToken = refreshed.access_token;
-          const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
+          const refreshed = await adapter.refreshAccessToken(refreshPlain);
+          accessToken = refreshed.accessToken;
+          const newExpires = refreshed.expiresInSec ? new Date(Date.now() + refreshed.expiresInSec * 1e3).toISOString() : null;
           await db.run(
             `UPDATE social_accounts
              SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
              WHERE id = ?`,
             [
-              encryptSecret(refreshed.access_token),
-              refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
+              encryptSecret(refreshed.accessToken),
+              refreshed.refreshToken ? encryptSecret(refreshed.refreshToken) : account.encrypted_refresh_token,
               newExpires,
               (/* @__PURE__ */ new Date()).toISOString(),
               account.id
@@ -2031,8 +4223,8 @@ async function executePublishPost(postId, actor, options = {}) {
             (/* @__PURE__ */ new Date()).toISOString(),
             account.id
           ]);
-          const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
-          await markPublishFailure(db, post, account, actor, lockToken, msg);
+          const msg = `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`;
+          await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
           return { ok: false, postId, error: msg };
         }
       } else {
@@ -2040,70 +4232,150 @@ async function executePublishPost(postId, actor, options = {}) {
           (/* @__PURE__ */ new Date()).toISOString(),
           account.id
         ]);
-        const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
-        await markPublishFailure(db, post, account, actor, lockToken, msg);
+        const msg = `${spec.label} access token expired. Please reconnect your ${spec.label} account.`;
+        await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
         return { ok: false, postId, error: msg };
       }
     }
-    const hashtags = JSON.parse(post.hashtags_json || "[]");
-    const mediaUrls = JSON.parse(post.media_urls_json || "[]");
-    const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
-    const images = [];
-    for (const url of mediaUrls.slice(0, 20)) {
-      const local = loadLocalUploadBuffer(url);
+    let hashtags = [];
+    let mediaUrls = [];
+    let rawMediaItems = [];
+    let platformConfig = {};
+    let accountMetadata = {};
+    try {
+      hashtags = JSON.parse(post.hashtags_json || "[]");
+    } catch {
+      hashtags = [];
+    }
+    try {
+      mediaUrls = JSON.parse(post.media_urls_json || "[]");
+    } catch {
+      mediaUrls = [];
+    }
+    try {
+      rawMediaItems = JSON.parse(post.media_items_json || "[]");
+    } catch {
+      rawMediaItems = [];
+    }
+    try {
+      platformConfig = JSON.parse(post.platform_config_json || "{}");
+    } catch {
+      platformConfig = {};
+    }
+    try {
+      accountMetadata = JSON.parse(account.metadata_json || "{}");
+    } catch {
+      accountMetadata = {};
+    }
+    const mediaItems = normalizeMediaItems(mediaUrls, rawMediaItems);
+    const platformCheck = validatePostForPlatform({
+      platform,
+      title: post.title,
+      content: post.content,
+      hashtags,
+      mediaItems,
+      articleUrl: post.article_url,
+      platformConfig
+    });
+    if (!platformCheck.ok) {
+      await markPublishFailure(
+        db,
+        { ...post, platform },
+        account,
+        actor,
+        lockToken,
+        platformCheck.reason
+      );
+      return { ok: false, postId, error: platformCheck.reason };
+    }
+    const formatted = formatPlatformContent(platform, {
+      content: post.content,
+      hashtags,
+      articleUrl: post.article_url,
+      title: platformConfig.youtubeTitle || post.title
+    });
+    const mediaPayloads = [];
+    for (const item of mediaItems.slice(0, 35)) {
+      const local = loadLocalUploadBuffer(item.url);
       if (local) {
-        images.push({ ...local, altText: post.title || "LinkedIn image attachment" });
+        mediaPayloads.push({
+          url: item.url,
+          kind: item.kind || local.kind,
+          mimeType: item.mimeType || local.mimeType,
+          buffer: local.buffer,
+          fileName: item.fileName || local.fileName,
+          publicFetchUrl: buildSignedMediaUrl(local.fileName, 1800),
+          altText: post.title || `${spec.label} attachment`
+        });
         continue;
       }
-      if (url.startsWith("http://") || url.startsWith("https://")) {
-        const fetched = await fetchExternalImageBuffer(url);
-        if (fetched) {
-          images.push({ ...fetched, altText: post.title || "LinkedIn image attachment" });
-        }
+      if (item.url.startsWith("http://") || item.url.startsWith("https://")) {
+        const fetched = await fetchExternalMediaBuffer(
+          item.url,
+          Math.max(spec.mediaLimits.maxVideoSizeMb, spec.mediaLimits.maxImageSizeMb) * 1024 * 1024
+        );
+        const resolvedMime = item.mimeType || fetched?.mimeType || (item.kind === "video" ? "video/mp4" : "image/jpeg");
+        const resolvedKind = inferMediaKind(item.url, resolvedMime);
+        mediaPayloads.push({
+          url: item.url,
+          kind: item.kind || resolvedKind,
+          mimeType: resolvedMime,
+          buffer: fetched?.buffer,
+          fileName: item.fileName,
+          publicFetchUrl: item.url,
+          altText: post.title || `${spec.label} attachment`
+        });
       }
     }
-    let articlePayload;
-    if (images.length === 0 && post.article_url) {
-      let thumb;
-      if (post.article_image_url) {
-        const fetchedThumb = await fetchExternalImageBuffer(post.article_image_url);
-        if (fetchedThumb) thumb = fetchedThumb;
+    let articleThumbnail;
+    if (mediaPayloads.length === 0 && post.article_url && post.article_image_url) {
+      const fetchedThumb = await fetchExternalMediaBuffer(post.article_image_url, 8 * 1024 * 1024);
+      if (fetchedThumb && fetchedThumb.mimeType.startsWith("image/")) {
+        articleThumbnail = fetchedThumb;
       }
-      articlePayload = {
-        source: post.article_url,
-        title: post.article_title || post.title || "News+ Story",
-        description: post.article_summary || "",
-        thumbnailImage: thumb
-      };
     }
     const lockActive = await renewLease();
     if (!lockActive) {
       return {
         ok: false,
         postId,
-        error: "Publishing lease expired or was reclaimed before LinkedIn request was sent."
+        error: `Publishing lease expired or was reclaimed before ${spec.label} request was sent.`
       };
     }
-    const result = await publishToLinkedInPostsApi({
+    const result = await adapter.publish({
       accessToken,
-      personId: account.platform_account_id,
-      commentary,
-      images: images.length > 0 ? images : void 0,
-      article: articlePayload
+      account: {
+        id: account.id,
+        platformAccountId: account.platform_account_id,
+        displayName: account.display_name,
+        metadata: accountMetadata
+      },
+      title: formatted.title || post.title || post.article_title || "News+ Update",
+      formattedText: formatted.text,
+      hashtags: formatted.hashtags,
+      articleUrl: post.article_url || "",
+      articleTitle: post.article_title || post.title || "News+ Story",
+      articleSummary: post.article_summary || "",
+      articleThumbnail,
+      media: mediaPayloads,
+      platformConfig
     });
     const finalizeOutcome = await finalizePublishedPost(db, {
       postId: post.id,
+      platform,
       accountId: account.id,
       accountDisplayName: account.display_name,
-      commentary,
+      commentary: formatted.text,
       articleUrl: post.article_url || "",
       articleTitle: post.article_title || "",
       approvedBy: post.approved_by || actor.email,
       platformPostId: result.platformPostId,
+      platformUrl: result.platformUrl || "",
+      metadata: result.metadata,
       lockToken
     }).catch(async (txErr) => {
       const txMsg = txErr instanceof Error ? txErr.message : "Database transaction rolled back";
-      const rollbackMsg = `External LinkedIn post succeeded (${result.platformPostId}), but atomic database finalization rolled back (${txMsg}). Automatic retry is disabled; reconcile status before any manual action.`;
+      const rollbackMsg = `External ${spec.label} post succeeded (${result.platformPostId}), but atomic database finalization rolled back (${txMsg}). Automatic retry is disabled; reconcile status before any manual action.`;
       await recordAuditLog({
         actorId: actor.id,
         actorEmail: actor.email,
@@ -2122,7 +4394,7 @@ async function executePublishPost(postId, actor, options = {}) {
           action: "post.publish_lock_lost",
           resourceType: "post",
           resourceId: post.id,
-          details: `${finalizeOutcome.error} (LinkedIn returned ${result.platformPostId})`
+          details: `${finalizeOutcome.error} (${spec.label} returned ${result.platformPostId})`
         });
       }
       return { ok: false, postId: post.id, error: finalizeOutcome.error };
@@ -2133,15 +4405,21 @@ async function executePublishPost(postId, actor, options = {}) {
       action: "post.published",
       resourceType: "post",
       resourceId: post.id,
-      details: `Published to LinkedIn (${account.display_name}) -> ${result.platformPostId}`
+      details: `Published to ${spec.label} (${account.display_name}) -> ${result.platformPostId}`
     });
-    return { ok: true, postId: post.id, platformPostId: result.platformPostId };
+    return {
+      ok: true,
+      postId: post.id,
+      platformPostId: result.platformPostId,
+      platformUrl: result.platformUrl
+    };
   } catch (err) {
-    const rawMessage = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
-    const isUncertainOutcome = !(err instanceof LinkedInApiError) || err.isUncertain;
-    const message = isUncertainOutcome ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.` : rawMessage;
-    await markPublishFailure(db, post, account, actor, lockToken, message, {
-      markAccountExpired: err instanceof LinkedInApiError && err.isTokenExpired
+    const rawMessage = err instanceof Error ? err.message : `Unknown ${spec.label} publishing error`;
+    const isPlatformErr = err instanceof PlatformApiError;
+    const isUncertainOutcome = !isPlatformErr || err.isUncertain;
+    const message = isUncertainOutcome ? `Uncertain ${spec.label} API outcome (${rawMessage}). Automatic retry is disabled; verify on ${spec.label} before retrying manually.` : rawMessage;
+    await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, message, {
+      markAccountExpired: isPlatformErr && err.isTokenExpired
     });
     return { ok: false, postId: post.id, error: message };
   } finally {
@@ -2150,38 +4428,52 @@ async function executePublishPost(postId, actor, options = {}) {
 }
 async function finalizePublishedPost(db, input) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
+  const platform = input.platform || "linkedin";
+  const platformUrl = input.platformUrl || "";
+  const metadataJson = JSON.stringify(input.metadata || {});
   return db.transaction(async (tx) => {
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
-      [input.accountId, now, input.platformPostId, now, input.postId, input.lockToken]
+      [
+        input.accountId,
+        now,
+        input.platformPostId,
+        platformUrl,
+        now,
+        input.postId,
+        input.lockToken
+      ]
     );
     if (finalizeRes.changes !== 1) {
       return {
         ok: false,
         reason: "lock_lost",
-        error: "Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying."
+        error: "Publishing lock was lost before finalization; verify on the target platform whether the post was published before retrying."
       };
     }
     await tx.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
-         article_url, article_title, status, platform_post_id, error_details,
-         approved_by, published_at, created_at
-       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
+         article_url, article_title, status, platform_post_id, platform_url, error_details,
+         approved_by, metadata_json, published_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, '', ?, ?, ?, ?)`,
       [
         crypto5.randomUUID(),
         input.postId,
         input.accountId,
+        platform,
         input.accountDisplayName,
         input.commentary,
         input.articleUrl,
         input.articleTitle,
         input.platformPostId,
+        platformUrl,
         input.approvedBy,
+        metadataJson,
         now,
         now
       ]
@@ -2212,13 +4504,14 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
     await tx.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
-         article_url, article_title, status, platform_post_id, error_details,
-         approved_by, published_at, created_at
-       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
+         article_url, article_title, status, platform_post_id, platform_url, error_details,
+         approved_by, metadata_json, published_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', '', '', ?, ?, '{}', ?, ?)`,
       [
         crypto5.randomUUID(),
         post.id,
         account.id,
+        post.platform || "linkedin",
         account.display_name,
         post.content,
         post.article_url || "",
@@ -2258,6 +4551,9 @@ import fs4 from "node:fs";
 import path5 from "node:path";
 var ENCRYPTED_DB_SECRET_KEYS = /* @__PURE__ */ new Set([
   "LINKEDIN_CLIENT_SECRET",
+  "FACEBOOK_APP_SECRET",
+  "GOOGLE_CLIENT_SECRET",
+  "TIKTOK_CLIENT_SECRET",
   "GEMINI_API_KEY",
   "SESSION_SECRET"
 ]);
@@ -2319,6 +4615,84 @@ var ADMIN_SETTINGS_CATALOG = [
     requiresRestartOnChange: false,
     requiresConfirmation: false,
     defaultValue: DEFAULT_LINKEDIN_API_VERSION
+  },
+  {
+    key: "FACEBOOK_APP_ID",
+    label: "Meta App ID (FACEBOOK_APP_ID)",
+    description: "Meta for Developers App ID powering both Facebook Pages OAuth and Instagram Graph API publishing.",
+    group: "meta",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "FACEBOOK_APP_SECRET",
+    label: "Meta App Secret (FACEBOOK_APP_SECRET)",
+    description: "Meta App Secret encrypted with AES-256-GCM at rest. Used for short-to-long-lived Graph token exchange.",
+    group: "meta",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "META_GRAPH_API_VERSION",
+    label: "Meta Graph API Version (META_GRAPH_API_VERSION)",
+    description: "Version prefix for graph.facebook.com endpoints (e.g. v22.0) used by Facebook Pages & Instagram Graph.",
+    group: "meta",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: "v22.0"
+  },
+  {
+    key: "GOOGLE_CLIENT_ID",
+    label: "Google OAuth Client ID (GOOGLE_CLIENT_ID)",
+    description: "Google Cloud OAuth 2.0 Web Client ID with YouTube Data API v3 enabled.",
+    group: "youtube",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "GOOGLE_CLIENT_SECRET",
+    label: "Google OAuth Client Secret (GOOGLE_CLIENT_SECRET)",
+    description: "Google Cloud OAuth Client Secret encrypted at rest for YouTube uploads and offline refresh tokens.",
+    group: "youtube",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "TIKTOK_CLIENT_KEY",
+    label: "TikTok Client Key (TIKTOK_CLIENT_KEY)",
+    description: "TikTok Developer Portal Client Key with Login Kit and Content Posting API enabled.",
+    group: "tiktok",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "TIKTOK_CLIENT_SECRET",
+    label: "TikTok Client Secret (TIKTOK_CLIENT_SECRET)",
+    description: "TikTok Developer Client Secret encrypted at rest for PKCE token exchange and refresh.",
+    group: "tiktok",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
   },
   {
     key: "SESSION_SECRET",
@@ -2677,6 +5051,10 @@ async function getAdminSettingsSummaries() {
       valid = check.valid;
       status = valid ? "ready" : "invalid";
       validationMessage = check.note;
+    } else if (meta.key === "META_GRAPH_API_VERSION") {
+      valid = /^v\d+\.\d+$/.test(resolved.value);
+      status = valid ? "ready" : "invalid";
+      validationMessage = valid ? `Using graph.facebook.com/${resolved.value}` : "Must match format v22.0";
     } else if (meta.key === "SESSION_SECRET") {
       valid = configured ? resolved.value.length >= 32 : true;
       status = !configured ? "missing" : valid ? "ready" : "invalid";
@@ -2782,7 +5160,7 @@ async function rotateTokenEncryptionKey(candidateKeyRaw, generate, actor, ipAddr
     reEncryptedAccountRows.push({ id: acc.id, access: nextAccess, refresh: nextRefresh });
   }
   const secretRows = await db.query(
-    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`
+    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`
   );
   const reEncryptedSettingRows = [];
   for (const row of secretRows) {
@@ -3079,12 +5457,12 @@ async function updateAdminSetting(key, input, actor, ipAddress = "") {
       message: `News+ API endpoint saved (${normalized}).`
     };
   }
-  if (key === "LINKEDIN_CLIENT_ID") {
-    if (rawValue.length < 6) {
-      throw new Error("LINKEDIN_CLIENT_ID appears invalid (too short).");
+  if (key === "LINKEDIN_CLIENT_ID" || key === "FACEBOOK_APP_ID" || key === "GOOGLE_CLIENT_ID" || key === "TIKTOK_CLIENT_KEY") {
+    if (rawValue.length < 4) {
+      throw new Error(`${key} appears invalid (too short).`);
     }
-    const updatedAt = await upsertDbSetting("LINKEDIN_CLIENT_ID", rawValue, false, actor.email);
-    setRuntimeOverride("LINKEDIN_CLIENT_ID", {
+    const updatedAt = await upsertDbSetting(key, rawValue, false, actor.email);
+    setRuntimeOverride(key, {
       value: rawValue,
       source: "admin",
       updatedAt,
@@ -3095,19 +5473,45 @@ async function updateAdminSetting(key, input, actor, ipAddress = "") {
       actorEmail: actor.email,
       action: "admin_setting.updated",
       resourceType: "system_settings",
-      resourceId: "LINKEDIN_CLIENT_ID",
-      details: "Updated LINKEDIN_CLIENT_ID",
+      resourceId: key,
+      details: `Updated ${key}`,
       ipAddress
     });
     const summaries = await getAdminSettingsSummaries();
     return {
-      setting: summaries.find((s) => s.key === "LINKEDIN_CLIENT_ID"),
-      message: "LinkedIn Client ID saved."
+      setting: summaries.find((s) => s.key === key),
+      message: `${meta.label} saved.`
     };
   }
-  if (key === "LINKEDIN_CLIENT_SECRET" || key === "GEMINI_API_KEY") {
-    if (rawValue.length < 8) {
-      throw new Error(`${key} must be at least 8 characters.`);
+  if (key === "META_GRAPH_API_VERSION") {
+    if (!/^v\d+\.\d+$/.test(rawValue)) {
+      throw new Error("META_GRAPH_API_VERSION must follow format v22.0 (e.g. v21.0 or v22.0).");
+    }
+    const updatedAt = await upsertDbSetting(key, rawValue, false, actor.email);
+    setRuntimeOverride(key, {
+      value: rawValue,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: key,
+      details: `Updated META_GRAPH_API_VERSION=${rawValue}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === key),
+      message: `Meta Graph API version set to ${rawValue}.`
+    };
+  }
+  if (ENCRYPTED_DB_SECRET_KEYS.has(key)) {
+    if (rawValue.length < 6) {
+      throw new Error(`${key} must be at least 6 characters.`);
     }
     const encrypted = encryptSecret(rawValue);
     const updatedAt = await upsertDbSetting(key, encrypted, true, actor.email);
@@ -3247,133 +5651,167 @@ async function saveServiceDiagnostic(diag) {
     );
   }
 }
-async function testLinkedInConnection(actor, ipAddress = "") {
-  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
-  const verCheck = validateLinkedInApiVersion(resolveSettingValue("LINKEDIN_API_VERSION", [], DEFAULT_LINKEDIN_API_VERSION).value);
-  const configSaved = Boolean(clientId && clientSecret);
-  const configValid = configSaved && verCheck.valid;
+async function testPlatformConnection(platform, actor, ipAddress = "") {
+  const spec = getPlatformSpec(platform);
+  const adapter = getPlatformAdapter(platform);
   const now = (/* @__PURE__ */ new Date()).toISOString();
+  const label = `${spec.label} API & OAuth`;
+  const configSaved = adapter.isConfigured();
+  let configValid = configSaved;
+  const baseDetails = {
+    apiName: spec.officialApiName
+  };
+  let invalidNote = "";
+  if (platform === "linkedin") {
+    const verCheck = validateLinkedInApiVersion(
+      resolveSettingValue("LINKEDIN_API_VERSION", [], DEFAULT_LINKEDIN_API_VERSION).value
+    );
+    configValid = configSaved && verCheck.valid;
+    baseDetails.apiVersion = verCheck.version;
+    if (!verCheck.valid) invalidNote = verCheck.note;
+  } else if (platform === "facebook" || platform === "instagram") {
+    const { graphVersion } = getEffectiveMetaCredentials();
+    const verValid = /^v\d+\.\d+$/.test(graphVersion);
+    configValid = configSaved && verValid;
+    baseDetails.graphVersion = graphVersion;
+    if (!verValid) invalidNote = "META_GRAPH_API_VERSION must match format v22.0.";
+  }
   const db = await getDb();
   const account = await db.get(
-    `SELECT id, display_name, platform_account_id, encrypted_access_token, status, token_expires_at
-     FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`
+    `SELECT id, display_name, platform_account_id, encrypted_access_token, metadata_json, status
+     FROM social_accounts WHERE platform = ? ORDER BY updated_at DESC LIMIT 1`,
+    [platform]
   );
   if (!configSaved) {
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
+      service: platform,
+      label,
       status: "missing",
       statusLabel: statusToLabel("missing"),
       configSaved: false,
       configValid: false,
       serviceReachable: null,
       accountConnected: false,
-      message: "Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET before connecting LinkedIn.",
+      message: `Configure ${spec.label} OAuth credentials in Admin Settings before connecting.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version }
+      details: baseDetails
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
-  if (!verCheck.valid) {
+  if (!configValid) {
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
+      service: platform,
+      label,
       status: "invalid",
       statusLabel: statusToLabel("invalid"),
       configSaved: true,
       configValid: false,
       serviceReachable: null,
       accountConnected: account?.status === "connected",
-      message: verCheck.note,
+      message: invalidNote || `${spec.label} configuration is invalid.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version }
+      details: baseDetails
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
   if (!account || account.status === "disconnected" || !account.encrypted_access_token) {
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
+      service: platform,
+      label,
       status: "ready",
       statusLabel: statusToLabel("ready"),
       configSaved: true,
       configValid: true,
       serviceReachable: null,
       accountConnected: false,
-      message: "LinkedIn app credentials & API version are valid. Click Connect LinkedIn to authorize your personal profile.",
+      message: `${spec.label} credentials valid. Click Connect ${spec.label} in Accounts & Setup to authorize.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version }
+      details: baseDetails
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
   let accessToken = "";
   try {
-    accessToken = decryptWithKey(account.encrypted_access_token, getEffectiveEncryptionKeyBuffer(), "v1");
+    accessToken = decryptWithKey(
+      account.encrypted_access_token,
+      getEffectiveEncryptionKeyBuffer(),
+      "v1"
+    );
   } catch {
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
+      service: platform,
+      label,
       status: "connection_failed",
       statusLabel: statusToLabel("connection_failed"),
       configSaved: true,
       configValid: true,
       serviceReachable: false,
       accountConnected: false,
-      message: "Stored LinkedIn OAuth token could not be decrypted with the current TOKEN_ENCRYPTION_KEY. Reconnect LinkedIn.",
+      message: `Stored ${spec.label} OAuth token could not be decrypted with active TOKEN_ENCRYPTION_KEY. Reconnect ${spec.label}.`,
       latencyMs: null,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version, accountName: account.display_name }
+      details: { ...baseDetails, accountName: account.display_name }
     };
     await saveServiceDiagnostic(diag);
     return diag;
   }
+  let metadata = {};
+  try {
+    metadata = JSON.parse(account.metadata_json || "{}");
+  } catch {
+    metadata = {};
+  }
   const start = Date.now();
   try {
-    const profile = await fetchLinkedInMemberProfile(accessToken);
+    const testResult = await adapter.testConnection({
+      accessToken,
+      platformAccountId: account.platform_account_id,
+      metadata
+    });
     const latencyMs = Date.now() - start;
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
-      status: "connected",
-      statusLabel: statusToLabel("connected"),
+      service: platform,
+      label,
+      status: testResult.reachable ? "connected" : "connection_failed",
+      statusLabel: statusToLabel(testResult.reachable ? "connected" : "connection_failed"),
       configSaved: true,
       configValid: true,
-      serviceReachable: true,
-      accountConnected: true,
-      message: `Verified member token for ${profile.name} (${profile.sub}) via /v2/userinfo.`,
+      serviceReachable: testResult.reachable,
+      accountConnected: testResult.reachable,
+      message: testResult.message,
       latencyMs,
       checkedAt: now,
       checkedBy: actor.email,
       details: {
-        apiVersion: verCheck.version,
-        memberName: profile.name,
-        memberSub: profile.sub
+        ...baseDetails,
+        ...testResult.details || {},
+        accountName: testResult.displayName || account.display_name
       }
     };
     await saveServiceDiagnostic(diag);
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
-      action: "admin.test_linkedin",
+      action: testResult.reachable ? `admin.test_${platform}` : `admin.test_${platform}_failed`,
       resourceType: "service",
-      resourceId: "linkedin",
-      details: `Connected (${profile.name}, ${latencyMs}ms)`,
+      resourceId: platform,
+      details: `${testResult.message} (${latencyMs}ms)`,
       ipAddress
     });
     return diag;
   } catch (err) {
     const latencyMs = Date.now() - start;
-    const errMsg = err instanceof Error ? err.message : "LinkedIn verification failed";
+    const errMsg = err instanceof Error ? err.message : `${spec.label} verification failed`;
     if (errMsg.includes("(401)")) {
       await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
         now,
@@ -3381,32 +5819,35 @@ async function testLinkedInConnection(actor, ipAddress = "") {
       ]);
     }
     const diag = {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
+      service: platform,
+      label,
       status: "connection_failed",
       statusLabel: statusToLabel("connection_failed"),
       configSaved: true,
       configValid: true,
       serviceReachable: false,
       accountConnected: false,
-      message: `LinkedIn API probe failed: ${errMsg}`,
+      message: `${spec.label} API probe failed: ${errMsg}`,
       latencyMs,
       checkedAt: now,
       checkedBy: actor.email,
-      details: { apiVersion: verCheck.version, accountName: account.display_name }
+      details: { ...baseDetails, accountName: account.display_name }
     };
     await saveServiceDiagnostic(diag);
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
-      action: "admin.test_linkedin_failed",
+      action: `admin.test_${platform}_failed`,
       resourceType: "service",
-      resourceId: "linkedin",
+      resourceId: platform,
       details: errMsg,
       ipAddress
     });
     return diag;
   }
+}
+async function testLinkedInConnection(actor, ipAddress = "") {
+  return testPlatformConnection("linkedin", actor, ipAddress);
 }
 async function testGeminiConnection(actor, overrideApiKey, ipAddress = "") {
   const effectiveKey = overrideApiKey !== void 0 ? overrideApiKey.trim() : getEffectiveGeminiApiKey();
@@ -3606,39 +6047,112 @@ async function getAdminSettingsPayload() {
   const sqliteInspection = inspectSqliteTargetPath(getConfiguredSqlitePath().value);
   const storedDiags = await db.query("SELECT * FROM service_diagnostics");
   const diagMap = new Map(storedDiags.map((r) => [r.service, r]));
-  const latestLinkedInAccount = await db.get(
-    `SELECT status, display_name FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`
+  const latestAccounts = await db.query(
+    `SELECT platform, status, display_name FROM social_accounts ORDER BY updated_at DESC`
   );
+  const accountCountsByPlatform = /* @__PURE__ */ new Map();
+  for (const acc of latestAccounts) {
+    const entry = accountCountsByPlatform.get(acc.platform) || {
+      connectedCount: 0,
+      latestName: acc.display_name,
+      latestStatus: acc.status
+    };
+    if (acc.status === "connected") {
+      entry.connectedCount += 1;
+      if (entry.latestStatus !== "connected") {
+        entry.latestName = acc.display_name;
+        entry.latestStatus = "connected";
+      }
+    }
+    accountCountsByPlatform.set(acc.platform, entry);
+  }
+  const buildSocialDiag = (platform, label, configSaved, configValid, invalidMsg, extraDetails = {}) => {
+    const stored = diagMap.get(platform);
+    const accInfo = accountCountsByPlatform.get(platform);
+    const connected = (accInfo?.connectedCount ?? 0) > 0;
+    let status = "missing";
+    let message = `Configure ${getPlatformSpec(platform).label} OAuth credentials to enable connection.`;
+    if (!configSaved) {
+      status = "missing";
+    } else if (!configValid) {
+      status = "invalid";
+      message = invalidMsg;
+    } else if (connected) {
+      if (stored?.service_reachable === 0 || stored?.service_reachable === false) {
+        status = "connection_failed";
+        message = stored.message;
+      } else {
+        status = "connected";
+        message = `Connected: ${accInfo?.latestName}${accInfo && accInfo.connectedCount > 1 ? ` (+${accInfo.connectedCount - 1} more)` : ""}.`;
+      }
+    } else if (accInfo?.latestStatus === "expired") {
+      status = "connection_failed";
+      message = `${getPlatformSpec(platform).label} token expired. Reconnect OAuth.`;
+    } else {
+      status = "ready";
+      message = `App credentials valid. Click Connect ${getPlatformSpec(platform).label} in Accounts & Setup.`;
+    }
+    return {
+      service: platform,
+      label,
+      status,
+      statusLabel: statusToLabel(status),
+      configSaved,
+      configValid,
+      serviceReachable: stored?.service_reachable === null || stored?.service_reachable === void 0 ? null : Boolean(stored.service_reachable),
+      accountConnected: connected,
+      message,
+      latencyMs: stored?.latency_ms ?? null,
+      checkedAt: stored?.checked_at ?? null,
+      checkedBy: stored?.checked_by ?? "",
+      details: extraDetails
+    };
+  };
   const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   const liVer = validateLinkedInApiVersion(
     resolveSettingValue("LINKEDIN_API_VERSION", [], DEFAULT_LINKEDIN_API_VERSION).value
   );
-  const liSaved = Boolean(clientId && clientSecret);
-  const liValid = liSaved && liVer.valid;
-  const liConnected = latestLinkedInAccount?.status === "connected";
-  const storedLi = diagMap.get("linkedin");
-  let liStatus = "missing";
-  let liMessage = "Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET to enable OAuth.";
-  if (!liSaved) {
-    liStatus = "missing";
-  } else if (!liValid) {
-    liStatus = "invalid";
-    liMessage = liVer.note;
-  } else if (liConnected) {
-    if (storedLi?.service_reachable === 0 || storedLi?.service_reachable === false) {
-      liStatus = "connection_failed";
-      liMessage = storedLi.message;
-    } else {
-      liStatus = "connected";
-      liMessage = `Connected as ${latestLinkedInAccount?.display_name || "LinkedIn Member"} (API v${liVer.version}).`;
-    }
-  } else if (latestLinkedInAccount?.status === "expired") {
-    liStatus = "connection_failed";
-    liMessage = "LinkedIn token expired. Reconnect LinkedIn OAuth.";
-  } else {
-    liStatus = "ready";
-    liMessage = "App credentials valid. Click Connect LinkedIn to authorize personal profile.";
-  }
+  const { appId: metaAppId, appSecret: metaAppSecret, graphVersion } = getEffectiveMetaCredentials();
+  const { clientId: googleId, clientSecret: googleSecret } = getEffectiveGoogleCredentials();
+  const { clientKey: ttKey, clientSecret: ttSecret } = getEffectiveTikTokCredentials();
+  const linkedinDiag = buildSocialDiag(
+    "linkedin",
+    "LinkedIn API & Personal OAuth",
+    Boolean(clientId && clientSecret),
+    Boolean(clientId && clientSecret && liVer.valid),
+    liVer.note,
+    { apiVersion: liVer.version }
+  );
+  const facebookDiag = buildSocialDiag(
+    "facebook",
+    "Facebook Pages (Meta Graph API)",
+    Boolean(metaAppId && metaAppSecret),
+    Boolean(metaAppId && metaAppSecret && /^v\d+\.\d+$/.test(graphVersion)),
+    "Invalid META_GRAPH_API_VERSION.",
+    { graphVersion }
+  );
+  const instagramDiag = buildSocialDiag(
+    "instagram",
+    "Instagram Graph API (Business/Creator)",
+    Boolean(metaAppId && metaAppSecret),
+    Boolean(metaAppId && metaAppSecret && /^v\d+\.\d+$/.test(graphVersion)),
+    "Invalid META_GRAPH_API_VERSION.",
+    { graphVersion }
+  );
+  const youtubeDiag = buildSocialDiag(
+    "youtube",
+    "YouTube Data API v3 (Google OAuth)",
+    Boolean(googleId && googleSecret),
+    Boolean(googleId && googleSecret),
+    "Missing Google OAuth credentials."
+  );
+  const tiktokDiag = buildSocialDiag(
+    "tiktok",
+    "TikTok Content Posting API v2",
+    Boolean(ttKey && ttSecret),
+    Boolean(ttKey && ttSecret),
+    "Missing TikTok Developer credentials."
+  );
   const geminiKey = getEffectiveGeminiApiKey();
   const storedGemini = diagMap.get("gemini");
   let geminiStatus = "missing";
@@ -3679,21 +6193,11 @@ async function getAdminSettingsPayload() {
   const dbStatus = environment.sqliteRestartRequired ? "restart_required" : "connected";
   const dbMessage = environment.sqliteRestartRequired ? `Restart required to switch SQLite database from ${environment.activeSqlitePath} to ${environment.configuredSqlitePath}.` : environment.databaseDialect === "postgres" ? "PostgreSQL connection active and migrations verified." : `SQLite active at ${environment.activeSqlitePath}`;
   const services = [
-    {
-      service: "linkedin",
-      label: "LinkedIn API & Personal OAuth",
-      status: liStatus,
-      statusLabel: statusToLabel(liStatus),
-      configSaved: liSaved,
-      configValid: liValid,
-      serviceReachable: storedLi?.service_reachable === null || storedLi?.service_reachable === void 0 ? null : Boolean(storedLi.service_reachable),
-      accountConnected: liConnected,
-      message: liMessage,
-      latencyMs: storedLi?.latency_ms ?? null,
-      checkedAt: storedLi?.checked_at ?? null,
-      checkedBy: storedLi?.checked_by ?? "",
-      details: { apiVersion: liVer.version }
-    },
+    linkedinDiag,
+    facebookDiag,
+    instagramDiag,
+    youtubeDiag,
+    tiktokDiag,
     {
       service: "gemini",
       label: "Google Gemini AI Studio",
@@ -3786,7 +6290,7 @@ async function runWorkerTick() {
       [nowIso, legacyCutoff]
     );
     for (const stale of stalePosts) {
-      const recoveryMsg = "Publication lease expired after worker interruption. Verify on LinkedIn before retrying to avoid duplicate posts.";
+      const recoveryMsg = "Publication lease expired after worker interruption. Verify on target platform before retrying to avoid duplicate posts.";
       const res = await db.run(
         `UPDATE posts
          SET status = 'failed',
@@ -3959,6 +6463,8 @@ async function createSessionForUser(userId) {
 function mapPostRow(row) {
   let hashtags = [];
   let mediaUrls = [];
+  let parsedMediaItems = [];
+  let platformConfig = {};
   try {
     hashtags = JSON.parse(String(row["hashtags_json"] || "[]"));
   } catch {
@@ -3969,12 +6475,27 @@ function mapPostRow(row) {
   } catch {
     mediaUrls = [];
   }
+  try {
+    parsedMediaItems = JSON.parse(String(row["media_items_json"] || "[]"));
+  } catch {
+    parsedMediaItems = [];
+  }
+  try {
+    platformConfig = JSON.parse(String(row["platform_config_json"] || "{}"));
+  } catch {
+    platformConfig = {};
+  }
+  const platform = isValidSocialPlatform(row["platform"]) ? row["platform"] : "linkedin";
+  const mediaItems = normalizeMediaItems(mediaUrls, parsedMediaItems);
   return {
     id: String(row["id"]),
     title: String(row["title"] || ""),
     content: String(row["content"] || ""),
     hashtags,
     mediaUrls,
+    mediaItems,
+    platformConfig,
+    distributionGroupId: String(row["distribution_group_id"] || ""),
     articleId: row["article_id"] ? String(row["article_id"]) : null,
     articleUrl: String(row["article_url"] || ""),
     articleTitle: String(row["article_title"] || ""),
@@ -3982,7 +6503,7 @@ function mapPostRow(row) {
     articleImageUrl: String(row["article_image_url"] || ""),
     accountId: row["account_id"] ? String(row["account_id"]) : null,
     accountName: row["account_name"] ? String(row["account_name"]) : void 0,
-    platform: "linkedin",
+    platform,
     status: String(row["status"]),
     aiGenerated: Boolean(row["ai_generated"]),
     approvalRequired: Boolean(row["approval_required"]),
@@ -3991,6 +6512,7 @@ function mapPostRow(row) {
     scheduledAt: row["scheduled_at"] ? String(row["scheduled_at"]) : null,
     publishedAt: row["published_at"] ? String(row["published_at"]) : null,
     platformPostId: String(row["platform_post_id"] || ""),
+    platformUrl: String(row["platform_url"] || ""),
     errorMessage: String(row["error_message"] || ""),
     retryCount: Number(row["retry_count"] ?? 0),
     idempotencyKey: String(row["idempotency_key"] || ""),
@@ -4000,9 +6522,16 @@ function mapPostRow(row) {
   };
 }
 function mapAccountRow(row) {
+  const platform = isValidSocialPlatform(row["platform"]) ? row["platform"] : "linkedin";
+  let metadata = {};
+  try {
+    metadata = JSON.parse(String(row["metadata_json"] || "{}"));
+  } catch {
+    metadata = {};
+  }
   return {
     id: String(row["id"]),
-    platform: "linkedin",
+    platform,
     accountType: String(row["account_type"] || "personal"),
     platformAccountId: String(row["platform_account_id"] || ""),
     profileUrl: String(row["profile_url"] || ""),
@@ -4013,9 +6542,94 @@ function mapAccountRow(row) {
     status: String(row["status"] || "disconnected"),
     tokenExpiresAt: row["token_expires_at"] ? String(row["token_expires_at"]) : null,
     hasRefreshToken: Boolean(row["encrypted_refresh_token"]),
+    metadata,
+    parentAccountId: row["parent_account_id"] ? String(row["parent_account_id"]) : null,
     createdAt: String(row["created_at"] || ""),
     updatedAt: String(row["updated_at"] || "")
   };
+}
+async function upsertPlatformAccounts(userId, items, ipAddress) {
+  const db = await getDb();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const savedIds = [];
+  await db.transaction(async (tx) => {
+    for (const item of items) {
+      const expiresAt = item.expiresInSec ? new Date(Date.now() + item.expiresInSec * 1e3).toISOString() : null;
+      const encAccess = encryptSecret(item.accessToken);
+      const encRefresh = item.refreshToken ? encryptSecret(item.refreshToken) : "";
+      const metadataJson = JSON.stringify(item.metadata || {});
+      const existing = await tx.get(
+        `SELECT id FROM social_accounts WHERE platform = ? AND platform_account_id = ?`,
+        [item.platform, item.platformAccountId]
+      );
+      let accountId = existing?.id;
+      if (accountId) {
+        await tx.run(
+          `UPDATE social_accounts
+           SET account_type = ?, profile_url = ?, display_name = ?, email = ?, avatar_url = ?,
+               encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?,
+               scopes = ?, metadata_json = ?, status = 'connected', connected_by = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            item.accountType,
+            item.profileUrl,
+            item.displayName,
+            item.email,
+            item.avatarUrl,
+            encAccess,
+            encRefresh || "",
+            expiresAt,
+            item.scopes,
+            metadataJson,
+            userId,
+            now,
+            accountId
+          ]
+        );
+      } else {
+        accountId = crypto7.randomUUID();
+        await tx.run(
+          `INSERT INTO social_accounts (
+             id, platform, account_type, platform_account_id, profile_url,
+             display_name, email, avatar_url, encrypted_access_token,
+             encrypted_refresh_token, token_expires_at, scopes, metadata_json, status,
+             connected_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', ?, ?, ?)`,
+          [
+            accountId,
+            item.platform,
+            item.accountType,
+            item.platformAccountId,
+            item.profileUrl,
+            item.displayName,
+            item.email,
+            item.avatarUrl,
+            encAccess,
+            encRefresh,
+            expiresAt,
+            item.scopes,
+            metadataJson,
+            userId,
+            now,
+            now
+          ]
+        );
+      }
+      savedIds.push(accountId);
+    }
+  });
+  for (const item of items) {
+    await recordAuditLog({
+      actorId: userId,
+      actorEmail: item.email || "",
+      action: `${item.platform}.account_connected`,
+      resourceType: "social_account",
+      resourceId: item.platformAccountId,
+      details: `Connected ${item.platform} account ${item.displayName} (${item.platformAccountId})`,
+      ipAddress
+    });
+  }
+  return savedIds;
 }
 async function createApp() {
   await getDb();
@@ -4298,6 +6912,25 @@ async function createApp() {
     });
     res.json({ ok: true });
   });
+  app.get("/api/platforms", requireAuth("view_workspace"), async (_req, res) => {
+    const db = await getDb();
+    const accountRows = await db.query(
+      `SELECT platform, status FROM social_accounts`
+    );
+    const platforms = ALL_SOCIAL_PLATFORMS.map((p) => {
+      const adapter = getPlatformAdapter(p);
+      const spec = PLATFORM_SPECS[p];
+      const matching = accountRows.filter((a) => a.platform === p);
+      return {
+        spec,
+        configured: adapter.isConfigured(),
+        redirectUri: getPlatformRedirectUri(p),
+        accountsCount: matching.length,
+        connectedCount: matching.filter((a) => a.status === "connected").length
+      };
+    });
+    res.json({ platforms });
+  });
   app.get("/api/linkedin/config", requireAuth("view_workspace"), async (_req, res) => {
     const settings = await loadAppSettings();
     res.json({
@@ -4315,13 +6948,47 @@ async function createApp() {
       });
       return;
     }
-    const { state, nonce } = await createOAuthState(req.authUser.id);
+    const { state, nonce } = await createOAuthState(req.authUser.id, {
+      platform: "linkedin",
+      redirectUri: getLinkedInRedirectUri()
+    });
     res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_OPTIONS,
       maxAge: 10 * 60 * 1e3
     });
     const url = buildLinkedInAuthorizeUrl(state);
     res.json({ url });
+  });
+  app.get("/api/oauth/:platform/auth-url", requireAuth("manage_accounts"), async (req, res) => {
+    const rawPlatform = String(req.params["platform"] || "");
+    if (!isValidSocialPlatform(rawPlatform)) {
+      res.status(400).json({ error: `Unsupported social platform: ${rawPlatform}` });
+      return;
+    }
+    const adapter = getPlatformAdapter(rawPlatform);
+    const spec = PLATFORM_SPECS[rawPlatform];
+    if (!adapter.isConfigured()) {
+      res.status(400).json({
+        error: `${spec.label} OAuth credentials are not configured yet. Configure them in Accounts & Setup -> Admin Settings.`
+      });
+      return;
+    }
+    const redirectUri = getPlatformRedirectUri(rawPlatform);
+    const pkce = rawPlatform === "tiktok" ? generatePkcePair() : void 0;
+    const { state, nonce } = await createOAuthState(req.authUser.id, {
+      platform: rawPlatform,
+      codeVerifier: pkce?.codeVerifier,
+      redirectUri
+    });
+    res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
+      ...STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1e3
+    });
+    const url = adapter.buildAuthorizeUrl({
+      state,
+      codeChallenge: pkce?.codeChallenge
+    });
+    res.json({ url, redirectUri });
   });
   app.get(["/auth/callback", "/auth/callback/"], async (req, res) => {
     const errorParam = typeof req.query["error"] === "string" ? req.query["error"] : void 0;
@@ -4332,84 +6999,78 @@ async function createApp() {
     res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
     const stateCheck = await consumeOAuthState(state, stateNonce);
     if (errorParam || !code || !stateCheck.valid || !stateCheck.userId) {
-      res.status(400).type("html").send(renderOAuthCallbackHtml(false, errorDesc || errorParam || "Invalid or expired OAuth state"));
+      res.status(400).type("html").send(renderOAuthCallbackHtml(false, errorDesc || errorParam || "Invalid or expired OAuth state", "LinkedIn", "linkedin"));
       return;
     }
     try {
       const tokenData = await exchangeLinkedInCode(code);
       const profile = await fetchLinkedInMemberProfile(tokenData.access_token);
-      const db = await getDb();
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const expiresAt = new Date(Date.now() + tokenData.expires_in * 1e3).toISOString();
-      const encAccess = encryptSecret(tokenData.access_token);
-      const encRefresh = tokenData.refresh_token ? encryptSecret(tokenData.refresh_token) : "";
-      const scopes = tokenData.scope || LINKEDIN_OAUTH_SCOPES.join(" ");
       const settings = await loadAppSettings();
-      const existing = await db.get(
-        `SELECT id FROM social_accounts WHERE platform = 'linkedin' AND platform_account_id = ?`,
-        [profile.sub]
+      await upsertPlatformAccounts(
+        stateCheck.userId,
+        [
+          {
+            platform: "linkedin",
+            accountType: "personal",
+            platformAccountId: profile.sub,
+            profileUrl: settings.target_linkedin_profile_url,
+            displayName: profile.name,
+            email: profile.email,
+            avatarUrl: profile.picture,
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token || "",
+            expiresInSec: tokenData.expires_in,
+            scopes: tokenData.scope || LINKEDIN_OAUTH_SCOPES.join(" "),
+            metadata: {}
+          }
+        ],
+        getClientIp(req)
       );
-      let accountId = existing?.id;
-      if (accountId) {
-        await db.run(
-          `UPDATE social_accounts
-           SET display_name = ?, email = ?, avatar_url = ?, encrypted_access_token = ?,
-               encrypted_refresh_token = ?, token_expires_at = ?, scopes = ?,
-               status = 'connected', connected_by = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            profile.name,
-            profile.email,
-            profile.picture,
-            encAccess,
-            encRefresh,
-            expiresAt,
-            scopes,
-            stateCheck.userId,
-            now,
-            accountId
-          ]
-        );
-      } else {
-        accountId = crypto7.randomUUID();
-        await db.run(
-          `INSERT INTO social_accounts (
-             id, platform, account_type, platform_account_id, profile_url,
-             display_name, email, avatar_url, encrypted_access_token,
-             encrypted_refresh_token, token_expires_at, scopes, status,
-             connected_by, created_at, updated_at
-           ) VALUES (?, 'linkedin', 'personal', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', ?, ?, ?)`,
-          [
-            accountId,
-            profile.sub,
-            settings.target_linkedin_profile_url,
-            profile.name,
-            profile.email,
-            profile.picture,
-            encAccess,
-            encRefresh,
-            expiresAt,
-            scopes,
-            stateCheck.userId,
-            now,
-            now
-          ]
-        );
-      }
-      await recordAuditLog({
-        actorId: stateCheck.userId,
-        actorEmail: profile.email,
-        action: "linkedin.account_connected",
-        resourceType: "social_account",
-        resourceId: accountId,
-        details: `Connected LinkedIn member ${profile.name} (${profile.sub})`,
-        ipAddress: getClientIp(req)
-      });
-      res.type("html").send(renderOAuthCallbackHtml(true));
+      res.type("html").send(renderOAuthCallbackHtml(true, void 0, "LinkedIn", "linkedin"));
     } catch (err) {
       const msg = err instanceof Error ? err.message : "LinkedIn token exchange failed";
       console.error("LinkedIn OAuth callback error:", err);
-      res.status(500).type("html").send(renderOAuthCallbackHtml(false, msg));
+      res.status(500).type("html").send(renderOAuthCallbackHtml(false, msg, "LinkedIn", "linkedin"));
+    }
+  });
+  app.get(["/auth/callback/:platform", "/auth/callback/:platform/"], async (req, res) => {
+    const rawPlatform = String(req.params["platform"] || "");
+    if (!isValidSocialPlatform(rawPlatform)) {
+      res.status(400).type("html").send(renderOAuthCallbackHtml(false, `Unsupported platform: ${rawPlatform}`));
+      return;
+    }
+    const spec = PLATFORM_SPECS[rawPlatform];
+    const errorParam = typeof req.query["error"] === "string" ? req.query["error"] : void 0;
+    const errorDesc = typeof req.query["error_description"] === "string" ? req.query["error_description"] : typeof req.query["error_message"] === "string" ? req.query["error_message"] : void 0;
+    const code = typeof req.query["code"] === "string" ? req.query["code"] : void 0;
+    const state = typeof req.query["state"] === "string" ? req.query["state"] : void 0;
+    const stateNonce = req.cookies?.[OAUTH_STATE_COOKIE_NAME];
+    res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
+    const stateCheck = await consumePlatformOAuthState(state, stateNonce, rawPlatform);
+    if (errorParam || !code || !stateCheck.valid || !stateCheck.userId) {
+      res.status(400).type("html").send(
+        renderOAuthCallbackHtml(
+          false,
+          errorDesc || errorParam || "Invalid or expired OAuth state",
+          spec.label,
+          rawPlatform
+        )
+      );
+      return;
+    }
+    try {
+      const adapter = getPlatformAdapter(rawPlatform);
+      const accountsToUpsert = await adapter.exchangeAuthorizationCode({
+        code,
+        codeVerifier: stateCheck.codeVerifier,
+        redirectUri: stateCheck.redirectUri || getPlatformRedirectUri(rawPlatform)
+      });
+      await upsertPlatformAccounts(stateCheck.userId, accountsToUpsert, getClientIp(req));
+      res.type("html").send(renderOAuthCallbackHtml(true, void 0, spec.label, rawPlatform));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `${spec.label} token exchange failed`;
+      console.error(`${spec.label} OAuth callback error:`, err);
+      res.status(500).type("html").send(renderOAuthCallbackHtml(false, msg, spec.label, rawPlatform));
     }
   });
   app.get("/api/accounts", requireAuth("view_workspace"), async (_req, res) => {
@@ -4417,7 +7078,7 @@ async function createApp() {
     const rows = await db.query(
       `SELECT id, platform, account_type, platform_account_id, profile_url, display_name,
               email, avatar_url, encrypted_refresh_token, token_expires_at, scopes,
-              status, created_at, updated_at
+              metadata_json, parent_account_id, status, created_at, updated_at
        FROM social_accounts
        ORDER BY updated_at DESC`
     );
@@ -4430,7 +7091,7 @@ async function createApp() {
       const accountId = String(req.params["id"] || "");
       const db = await getDb();
       const account = await db.get(
-        "SELECT id, display_name FROM social_accounts WHERE id = ?",
+        "SELECT id, platform, display_name FROM social_accounts WHERE id = ?",
         [accountId]
       );
       if (!account) {
@@ -4446,7 +7107,7 @@ async function createApp() {
       await recordAuditLog({
         actorId: req.authUser?.id,
         actorEmail: req.authUser?.email,
-        action: "linkedin.account_disconnected",
+        action: `${account.platform || "social"}.account_disconnected`,
         resourceType: "social_account",
         resourceId: accountId,
         details: `Disconnected ${account.display_name}`,
@@ -4464,12 +7125,29 @@ async function createApp() {
     for (const r of postCountsRows) {
       countMap.set(r.status, Number(r.cnt));
     }
+    const platformStatusRows = await db.query(
+      "SELECT platform, status, COUNT(*) as cnt FROM posts GROUP BY platform, status"
+    );
     const accountsRows = await db.query(
       `SELECT id, platform, account_type, platform_account_id, profile_url, display_name,
               email, avatar_url, encrypted_refresh_token, token_expires_at, scopes,
-              status, created_at, updated_at
+              metadata_json, parent_account_id, status, created_at, updated_at
        FROM social_accounts ORDER BY updated_at DESC`
     );
+    const mappedAccounts = accountsRows.map(mapAccountRow);
+    const platformBreakdown = ALL_SOCIAL_PLATFORMS.map((p) => {
+      const pAccounts = mappedAccounts.filter((a) => a.platform === p);
+      const countFor = (st) => platformStatusRows.filter((r) => r.platform === p && r.status === st).reduce((acc, r) => acc + Number(r.cnt), 0);
+      return {
+        platform: p,
+        connectedAccounts: pAccounts.filter((a) => a.status === "connected").length,
+        totalAccounts: pAccounts.length,
+        published: countFor("published"),
+        scheduled: countFor("scheduled"),
+        drafts: countFor("draft") + countFor("pending_approval") + countFor("approved"),
+        failed: countFor("failed")
+      };
+    });
     const historyRows = await db.query(
       "SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 8"
     );
@@ -4498,14 +7176,15 @@ async function createApp() {
     const articlesCountRow = await db.get("SELECT COUNT(*) as cnt FROM news_articles");
     const summary = {
       counts: {
-        total: (countMap.get("published") ?? 0) + (countMap.get("scheduled") ?? 0) + (countMap.get("draft") ?? 0) + (countMap.get("pending_approval") ?? 0) + (countMap.get("publishing") ?? 0) + (countMap.get("failed") ?? 0),
+        total: (countMap.get("published") ?? 0) + (countMap.get("scheduled") ?? 0) + (countMap.get("draft") ?? 0) + (countMap.get("pending_approval") ?? 0) + (countMap.get("approved") ?? 0) + (countMap.get("publishing") ?? 0) + (countMap.get("failed") ?? 0),
         published: countMap.get("published") ?? 0,
         scheduled: countMap.get("scheduled") ?? 0,
         drafts: countMap.get("draft") ?? 0,
         pendingApproval: countMap.get("pending_approval") ?? 0,
         failed: countMap.get("failed") ?? 0
       },
-      connectedAccounts: accountsRows.map(mapAccountRow),
+      platformBreakdown,
+      connectedAccounts: mappedAccounts,
       recentActivity: historyRows.map((r) => ({
         id: String(r["id"]),
         postId: String(r["post_id"]),
@@ -4517,6 +7196,7 @@ async function createApp() {
         articleTitle: String(r["article_title"] || ""),
         status: String(r["status"]),
         platformPostId: String(r["platform_post_id"] || ""),
+        platformUrl: String(r["platform_url"] || ""),
         errorDetails: String(r["error_details"] || ""),
         approvedBy: String(r["approved_by"] || ""),
         publishedAt: String(r["published_at"] || ""),
@@ -4528,37 +7208,55 @@ async function createApp() {
         totalAttempts,
         publishedLast7Days: Number(recentPubRow?.cnt ?? 0),
         articlesSynced: Number(articlesCountRow?.cnt ?? 0),
-        note: "LinkedIn personal profile OAuth (w_member_social) provides post IDs and delivery status; impression analytics require LinkedIn Marketing Developer Platform organization permissions."
+        note: "Tracks real publishing attempts across LinkedIn, Facebook Pages, Instagram Business, YouTube Data v3, and TikTok Content Posting APIs using official platform identifiers and URLs."
       }
     };
     res.json(summary);
   });
   app.get("/api/articles", requireAuth("view_workspace"), async (_req, res) => {
     const db = await getDb();
-    const rows = await db.query(
-      `SELECT a.*, p.id as linked_post_id
-       FROM news_articles a
-       LEFT JOIN posts p ON p.article_id = a.id AND p.status <> 'cancelled'
-       ORDER BY a.published_at DESC, a.fetched_at DESC
-       LIMIT 60`
+    const articleRows = await db.query(
+      `SELECT * FROM news_articles ORDER BY published_at DESC, fetched_at DESC LIMIT 60`
     );
+    const postLinks = await db.query(
+      `SELECT id, article_id, platform, status, platform_url
+       FROM posts
+       WHERE article_id IS NOT NULL AND status <> 'cancelled'`
+    );
+    const linksByArticle = /* @__PURE__ */ new Map();
+    for (const row of postLinks) {
+      const list = linksByArticle.get(row.article_id) || [];
+      const platform = isValidSocialPlatform(row.platform) ? row.platform : "linkedin";
+      list.push({
+        postId: row.id,
+        platform,
+        status: row.status,
+        platformUrl: row.platform_url || void 0
+      });
+      linksByArticle.set(row.article_id, list);
+    }
     res.json({
-      articles: rows.map((r) => ({
-        id: String(r["id"]),
-        externalId: String(r["external_id"]),
-        title: String(r["title"]),
-        articleUrl: String(r["article_url"]),
-        originalUrl: String(r["original_url"] || ""),
-        summary: String(r["summary"] || ""),
-        imageUrl: String(r["image_url"] || ""),
-        category: String(r["category"] || ""),
-        region: String(r["region"] || ""),
-        publisherName: String(r["publisher_name"] || "News+"),
-        publishedAt: r["published_at"] ? String(r["published_at"]) : null,
-        fetchedAt: String(r["fetched_at"] || ""),
-        status: String(r["status"] || "new"),
-        linkedPostId: r["linked_post_id"] ? String(r["linked_post_id"]) : null
-      }))
+      articles: articleRows.map((r) => {
+        const id = String(r["id"]);
+        const linkedPosts = linksByArticle.get(id) || [];
+        return {
+          id,
+          externalId: String(r["external_id"]),
+          title: String(r["title"]),
+          articleUrl: String(r["article_url"]),
+          originalUrl: String(r["original_url"] || ""),
+          summary: String(r["summary"] || ""),
+          imageUrl: String(r["image_url"] || ""),
+          category: String(r["category"] || ""),
+          region: String(r["region"] || ""),
+          publisherName: String(r["publisher_name"] || "News+"),
+          publishedAt: r["published_at"] ? String(r["published_at"]) : null,
+          fetchedAt: String(r["fetched_at"] || ""),
+          status: String(r["status"] || "new"),
+          linkedPostId: linkedPosts[0]?.postId ?? null,
+          linkedPosts
+        };
+      })
     });
   });
   app.post("/api/articles/sync", requireAuth("sync_articles"), async (req, res) => {
@@ -4588,6 +7286,7 @@ async function createApp() {
     try {
       const articleId = String(req.params["id"] || "");
       const useAi = Boolean(req.body?.useAi);
+      const platform = isValidSocialPlatform(req.body?.platform) ? req.body.platform : "linkedin";
       if (useAi && !canUserPerform(req.authUser.role, "use_ai")) {
         res.status(403).json({ error: "Not permitted to use AI generation." });
         return;
@@ -4597,12 +7296,42 @@ async function createApp() {
         actorId: req.authUser.id,
         actorEmail: req.authUser.email,
         useAi,
+        platform,
         tone: typeof req.body?.tone === "string" ? req.body.tone : void 0,
         accountId: typeof req.body?.accountId === "string" ? req.body.accountId : null
       });
       res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to create draft from article";
+      res.status(400).json({ error: msg });
+    }
+  });
+  app.post("/api/articles/:id/distribute", requireAuth("create_post"), async (req, res) => {
+    try {
+      const articleId = String(req.params["id"] || "");
+      const useAi = Boolean(req.body?.useAi);
+      if (useAi && !canUserPerform(req.authUser.role, "use_ai")) {
+        res.status(403).json({ error: "Not permitted to use AI generation." });
+        return;
+      }
+      const rawPlatforms = Array.isArray(req.body?.platforms) ? req.body.platforms.filter(isValidSocialPlatform) : [];
+      if (rawPlatforms.length === 0) {
+        res.status(400).json({ error: "Select at least one valid target platform." });
+        return;
+      }
+      const accountIdsByPlatform = req.body?.accountIdsByPlatform && typeof req.body.accountIdsByPlatform === "object" ? req.body.accountIdsByPlatform : void 0;
+      const out = await distributeNewsArticleToPlatforms({
+        articleId,
+        platforms: rawPlatforms,
+        actorId: req.authUser.id,
+        actorEmail: req.authUser.email,
+        useAi,
+        tone: typeof req.body?.tone === "string" ? req.body.tone : void 0,
+        accountIdsByPlatform
+      });
+      res.status(201).json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to distribute article across platforms";
       res.status(400).json({ error: msg });
     }
   });
@@ -4631,16 +7360,61 @@ async function createApp() {
       res.status(400).json({ error: "Please provide a topic or brief for AI generation." });
       return;
     }
+    const platform = isValidSocialPlatform(req.body?.platform) ? req.body.platform : "linkedin";
     try {
-      const result = await generateTopicLinkedInPost({
+      const result = await generatePlatformTopicPost({
         topic,
+        platform,
         tone: typeof req.body?.tone === "string" ? req.body.tone : void 0,
         audience: typeof req.body?.audience === "string" ? req.body.audience : void 0,
         includeUrl: typeof req.body?.includeUrl === "string" ? req.body.includeUrl : void 0
       });
-      res.json({ content: result.content, hashtags: normalizeHashtags(result.hashtags) });
+      res.json({
+        title: result.title,
+        content: result.content,
+        hashtags: normalizeHashtags(result.hashtags),
+        platform
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Gemini AI generation failed";
+      res.status(500).json({ error: msg });
+    }
+  });
+  app.post("/api/ai/generate-multi", requireAuth("use_ai"), async (req, res) => {
+    const limit = checkRateLimit(`ai:${req.authUser.id}`, 15, 6e4);
+    if (!limit.allowed) {
+      res.status(429).json({ error: `AI rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+      return;
+    }
+    const topic = String(req.body?.topic || "").trim();
+    const platforms = Array.isArray(req.body?.platforms) ? req.body.platforms.filter(isValidSocialPlatform) : [];
+    if (!topic) {
+      res.status(400).json({ error: "Provide a topic or brief for multi-platform AI generation." });
+      return;
+    }
+    if (platforms.length === 0) {
+      res.status(400).json({ error: "Select at least one target platform." });
+      return;
+    }
+    try {
+      const rawDrafts = await generateMultiPlatformArticleDrafts({
+        platforms,
+        title: topic.slice(0, 120),
+        summary: topic,
+        articleUrl: typeof req.body?.includeUrl === "string" ? req.body.includeUrl : "",
+        tone: typeof req.body?.tone === "string" ? req.body.tone : void 0
+      });
+      const drafts = {};
+      for (const p of platforms) {
+        drafts[p] = {
+          title: rawDrafts[p].title,
+          content: rawDrafts[p].content,
+          hashtags: normalizeHashtags(rawDrafts[p].hashtags)
+        };
+      }
+      res.json({ drafts });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Multi-platform AI generation failed";
       res.status(500).json({ error: msg });
     }
   });
@@ -4652,6 +7426,7 @@ async function createApp() {
     }
     const content = String(req.body?.content || "").trim();
     const mode = String(req.body?.mode || "improve");
+    const platform = isValidSocialPlatform(req.body?.platform) ? req.body.platform : "linkedin";
     if (!content) {
       res.status(400).json({ error: "Post content is required before transforming." });
       return;
@@ -4664,6 +7439,7 @@ async function createApp() {
       const result = await transformPostContent({
         content,
         mode,
+        platform,
         tone: typeof req.body?.tone === "string" ? req.body.tone : void 0
       });
       res.json({ content: result.content, hashtags: normalizeHashtags(result.hashtags) });
@@ -4676,7 +7452,7 @@ async function createApp() {
     const dataUrl = String(req.body?.dataUrl || "");
     const match = /^data:(image\/(?:jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
-      res.status(400).json({ error: "Invalid image payload. LinkedIn Images API supports JPEG, PNG, and GIF." });
+      res.status(400).json({ error: "Invalid image payload. Supported image formats: JPEG, PNG, and GIF." });
       return;
     }
     const mime = match[1];
@@ -4694,8 +7470,83 @@ async function createApp() {
       return;
     }
     fs5.writeFileSync(targetPath, buffer);
-    res.status(201).json({ url: `/api/uploads/${filename}` });
+    res.status(201).json({
+      url: `/api/uploads/${filename}`,
+      kind: "image",
+      mimeType: mime === "image/jpg" ? "image/jpeg" : mime,
+      fileName: filename,
+      sizeBytes: buffer.byteLength
+    });
   });
+  app.post(
+    "/api/uploads/media",
+    requireAuth("create_post"),
+    express.raw({
+      type: [
+        "video/mp4",
+        "video/quicktime",
+        "video/webm",
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "application/octet-stream"
+      ],
+      limit: "250mb"
+    }),
+    (req, res) => {
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buffer.byteLength === 0 || buffer.byteLength > 250 * 1024 * 1024) {
+        res.status(400).json({ error: "Media file must be between 1 byte and 250 MB." });
+        return;
+      }
+      const rawHeaderMime = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const rawFileNameHeader = String(req.headers["x-file-name"] || "");
+      let originalFileName = "media";
+      try {
+        originalFileName = decodeURIComponent(rawFileNameHeader) || "media";
+      } catch {
+        originalFileName = rawFileNameHeader || "media";
+      }
+      const extFromName = path6.extname(originalFileName).toLowerCase();
+      const mimeToExt = {
+        "video/mp4": ".mp4",
+        "video/quicktime": ".mov",
+        "video/webm": ".webm",
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp"
+      };
+      const allowedExts = /* @__PURE__ */ new Set([".mp4", ".mov", ".webm", ".jpg", ".jpeg", ".png", ".gif", ".webp"]);
+      let ext = mimeToExt[rawHeaderMime] || "";
+      if (!ext && allowedExts.has(extFromName)) {
+        ext = extFromName === ".jpeg" ? ".jpg" : extFromName;
+      }
+      if (!ext) {
+        res.status(400).json({
+          error: "Unsupported media format. Upload MP4, MOV, WebM video or JPEG, PNG, GIF, WebP image."
+        });
+        return;
+      }
+      const filename = `${crypto7.randomUUID()}${ext}`;
+      const uploadsDir = getUploadsDir();
+      const targetPath = path6.resolve(uploadsDir, filename);
+      if (!targetPath.startsWith(uploadsDir + path6.sep)) {
+        res.status(400).json({ error: "Invalid upload path." });
+        return;
+      }
+      fs5.writeFileSync(targetPath, buffer);
+      const resolvedMime = rawHeaderMime !== "application/octet-stream" && mimeToExt[rawHeaderMime] ? rawHeaderMime : ext === ".mp4" ? "video/mp4" : ext === ".mov" ? "video/quicktime" : ext === ".webm" ? "video/webm" : ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : ext === ".webp" ? "image/webp" : "image/jpeg";
+      res.status(201).json({
+        url: `/api/uploads/${filename}`,
+        kind: inferMediaKind(filename, resolvedMime),
+        mimeType: resolvedMime,
+        fileName: originalFileName.slice(0, 120),
+        sizeBytes: buffer.byteLength
+      });
+    }
+  );
   app.get("/api/uploads/:filename", requireAuth("view_workspace"), (req, res) => {
     const filename = String(req.params["filename"] || "");
     if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
@@ -4705,28 +7556,53 @@ async function createApp() {
     const uploadsDir = getUploadsDir();
     const resolved = path6.resolve(uploadsDir, filename);
     if (!resolved.startsWith(uploadsDir + path6.sep) || !fs5.existsSync(resolved)) {
-      res.status(404).json({ error: "Image not found" });
+      res.status(404).json({ error: "Media file not found" });
       return;
     }
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
     res.sendFile(resolved);
   });
+  app.get("/api/media/public/:filename", (req, res) => {
+    const filename = String(req.params["filename"] || "");
+    const exp = typeof req.query["exp"] === "string" ? req.query["exp"] : void 0;
+    const sig = typeof req.query["sig"] === "string" ? req.query["sig"] : void 0;
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename) || !verifySignedMediaToken(filename, exp, sig)) {
+      res.status(403).json({ error: "Invalid or expired signed media URL" });
+      return;
+    }
+    const uploadsDir = getUploadsDir();
+    const resolved = path6.resolve(uploadsDir, filename);
+    if (!resolved.startsWith(uploadsDir + path6.sep) || !fs5.existsSync(resolved)) {
+      res.status(404).json({ error: "Media file not found" });
+      return;
+    }
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "public, max-age=900");
+    res.sendFile(resolved);
+  });
   app.get("/api/posts", requireAuth("view_workspace"), async (req, res) => {
     const statusFilter = typeof req.query["status"] === "string" ? req.query["status"] : void 0;
+    const platformFilter = typeof req.query["platform"] === "string" && isValidSocialPlatform(req.query["platform"]) ? req.query["platform"] : void 0;
     const db = await getDb();
-    const rows = statusFilter ? await db.query(
+    const conditions = [];
+    const params = [];
+    if (statusFilter) {
+      conditions.push("p.status = ?");
+      params.push(statusFilter);
+    }
+    if (platformFilter) {
+      conditions.push("p.platform = ?");
+      params.push(platformFilter);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const rows = await db.query(
       `SELECT p.*, sa.display_name as account_name
-           FROM posts p
-           LEFT JOIN social_accounts sa ON sa.id = p.account_id
-           WHERE p.status = ?
-           ORDER BY p.updated_at DESC`,
-      [statusFilter]
-    ) : await db.query(
-      `SELECT p.*, sa.display_name as account_name
-           FROM posts p
-           LEFT JOIN social_accounts sa ON sa.id = p.account_id
-           ORDER BY p.updated_at DESC`
+       FROM posts p
+       LEFT JOIN social_accounts sa ON sa.id = p.account_id
+       ${whereClause}
+       ORDER BY p.updated_at DESC`,
+      params
     );
     res.json({ posts: rows.map(mapPostRow) });
   });
@@ -4736,34 +7612,63 @@ async function createApp() {
       res.status(400).json({ error: "Post content cannot be empty." });
       return;
     }
+    const platform = isValidSocialPlatform(req.body?.platform) ? req.body.platform : "linkedin";
     const title = String(req.body?.title || "").trim();
     const hashtags = normalizeHashtags(Array.isArray(req.body?.hashtags) ? req.body.hashtags : []);
-    const rawMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls.map(String).filter(Boolean).slice(0, 20) : [];
+    const rawMediaUrls = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls.map(String).filter(Boolean).slice(0, 35) : [];
+    const rawMediaItems = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems.slice(0, 35) : [];
     let mediaUrls;
+    let sanitizedMediaItems;
     let articleUrl;
     let articleImageUrl;
     try {
       mediaUrls = rawMediaUrls.map((u) => u.startsWith("/api/uploads/") ? u : sanitizeSafeHttpUrl(u));
+      sanitizedMediaItems = rawMediaItems.filter((item) => item && typeof item.url === "string" && item.url.trim()).map((item) => ({
+        ...item,
+        url: item.url.startsWith("/api/uploads/") ? item.url : sanitizeSafeHttpUrl(item.url)
+      }));
       articleUrl = sanitizeSafeHttpUrl(String(req.body?.articleUrl || ""));
       articleImageUrl = sanitizeSafeHttpUrl(String(req.body?.articleImageUrl || ""));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : "Invalid URL" });
       return;
     }
+    const mediaItems = normalizeMediaItems(mediaUrls, sanitizedMediaItems);
+    const mergedMediaUrls = mediaItems.map((m) => m.url);
+    const platformConfig = req.body?.platformConfig && typeof req.body.platformConfig === "object" ? req.body.platformConfig : {};
+    const distributionGroupId = typeof req.body?.distributionGroupId === "string" && req.body.distributionGroupId ? req.body.distributionGroupId : "";
     const articleId = typeof req.body?.articleId === "string" && req.body.articleId ? req.body.articleId : null;
     const articleTitle = String(req.body?.articleTitle || "").trim();
     const articleSummary = String(req.body?.articleSummary || "").trim();
     const accountId = typeof req.body?.accountId === "string" && req.body.accountId ? req.body.accountId : null;
     const aiGenerated = Boolean(req.body?.aiGenerated);
     const submitForApproval = Boolean(req.body?.submitForApproval);
+    if (submitForApproval) {
+      const check = validatePostForPlatform({
+        platform,
+        title,
+        content,
+        hashtags,
+        mediaItems,
+        articleUrl,
+        platformConfig
+      });
+      if (!check.ok) {
+        res.status(400).json({ error: check.reason });
+        return;
+      }
+    }
     const db = await getDb();
     if (articleId) {
       const existing = await db.get(
-        `SELECT id FROM posts WHERE article_id = ? AND status <> 'cancelled' LIMIT 1`,
-        [articleId]
+        `SELECT id FROM posts WHERE article_id = ? AND platform = ? AND status <> 'cancelled' LIMIT 1`,
+        [articleId, platform]
       );
       if (existing) {
-        res.status(409).json({ error: "A post already exists for this News+ article.", existingPostId: existing.id });
+        res.status(409).json({
+          error: `A ${PLATFORM_SPECS[platform].label} post already exists for this News+ article.`,
+          existingPostId: existing.id
+        });
         return;
       }
     }
@@ -4774,23 +7679,28 @@ async function createApp() {
     const status = submitForApproval ? "pending_approval" : "draft";
     await db.run(
       `INSERT INTO posts (
-         id, title, content, hashtags_json, media_urls_json, article_id,
+         id, title, content, hashtags_json, media_urls_json, media_items_json,
+         platform_config_json, distribution_group_id, article_id,
          article_url, article_title, article_summary, article_image_url,
          account_id, platform, status, ai_generated, approval_required,
          idempotency_key, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'linkedin', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         postId,
         title,
         content,
         JSON.stringify(hashtags),
-        JSON.stringify(mediaUrls),
+        JSON.stringify(mergedMediaUrls),
+        JSON.stringify(mediaItems),
+        JSON.stringify(platformConfig),
+        distributionGroupId,
         articleId,
         articleUrl,
         articleTitle,
         articleSummary,
         articleImageUrl,
         accountId,
+        platform,
         status,
         aiGenerated ? 1 : 0,
         approvalRequired ? 1 : 0,
@@ -4806,7 +7716,7 @@ async function createApp() {
       action: "post.created",
       resourceType: "post",
       resourceId: postId,
-      details: `status=${status}`,
+      details: `platform=${platform}, status=${status}`,
       ipAddress: getClientIp(req)
     });
     const created = await db.get(
@@ -4828,6 +7738,8 @@ async function createApp() {
       res.status(400).json({ error: "Published posts cannot be edited." });
       return;
     }
+    const existingPlatform = isValidSocialPlatform(existing["platform"]) ? existing["platform"] : "linkedin";
+    const nextPlatform = isValidSocialPlatform(req.body?.platform) ? req.body.platform : existingPlatform;
     const nextContent = typeof req.body?.content === "string" ? req.body.content.trim() : String(existing["content"]);
     if (!nextContent) {
       res.status(400).json({ error: "Post content cannot be empty." });
@@ -4835,32 +7747,45 @@ async function createApp() {
     }
     const nextTitle = typeof req.body?.title === "string" ? req.body.title.trim() : String(existing["title"] || "");
     const nextHashtags = Array.isArray(req.body?.hashtags) ? normalizeHashtags(req.body.hashtags) : JSON.parse(String(existing["hashtags_json"] || "[]"));
-    const rawNextMedia = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls.map(String).filter(Boolean).slice(0, 20) : JSON.parse(String(existing["media_urls_json"] || "[]"));
+    const rawNextMedia = Array.isArray(req.body?.mediaUrls) ? req.body.mediaUrls.map(String).filter(Boolean).slice(0, 35) : JSON.parse(String(existing["media_urls_json"] || "[]"));
+    const rawNextMediaItems = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems.slice(0, 35) : JSON.parse(String(existing["media_items_json"] || "[]"));
     let nextMedia;
+    let nextMediaItems;
     let nextArticleUrl;
     try {
       nextMedia = rawNextMedia.map((u) => u.startsWith("/api/uploads/") ? u : sanitizeSafeHttpUrl(u));
+      const cleanItems = rawNextMediaItems.filter((item) => item && typeof item.url === "string" && item.url.trim()).map((item) => ({
+        ...item,
+        url: item.url.startsWith("/api/uploads/") ? item.url : sanitizeSafeHttpUrl(item.url)
+      }));
+      nextMediaItems = normalizeMediaItems(nextMedia, cleanItems);
+      nextMedia = nextMediaItems.map((m) => m.url);
       nextArticleUrl = typeof req.body?.articleUrl === "string" ? sanitizeSafeHttpUrl(req.body.articleUrl) : String(existing["article_url"] || "");
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : "Invalid URL" });
       return;
     }
+    const nextPlatformConfig = req.body?.platformConfig && typeof req.body.platformConfig === "object" ? req.body.platformConfig : JSON.parse(String(existing["platform_config_json"] || "{}"));
     const nextAccountId = req.body?.accountId !== void 0 ? req.body.accountId ? String(req.body.accountId) : null : existing["account_id"] ? String(existing["account_id"]) : null;
     const nextAi = typeof req.body?.aiGenerated === "boolean" ? req.body.aiGenerated : Boolean(existing["ai_generated"]);
-    const contentChanged = nextContent !== String(existing["content"]) || JSON.stringify(nextHashtags) !== String(existing["hashtags_json"]) || JSON.stringify(nextMedia) !== String(existing["media_urls_json"]) || nextArticleUrl !== String(existing["article_url"] || "");
+    const contentChanged = nextPlatform !== existingPlatform || nextContent !== String(existing["content"]) || JSON.stringify(nextHashtags) !== String(existing["hashtags_json"]) || JSON.stringify(nextMedia) !== String(existing["media_urls_json"]) || JSON.stringify(nextPlatformConfig) !== String(existing["platform_config_json"] || "{}") || nextArticleUrl !== String(existing["article_url"] || "");
     const transition = resolvePostStatusAfterEdit(currentStatus, contentChanged);
     const now = (/* @__PURE__ */ new Date()).toISOString();
     await db.run(
       `UPDATE posts
-       SET title = ?, content = ?, hashtags_json = ?, media_urls_json = ?, article_url = ?,
+       SET platform = ?, title = ?, content = ?, hashtags_json = ?, media_urls_json = ?,
+           media_items_json = ?, platform_config_json = ?, article_url = ?,
            account_id = ?, ai_generated = ?, status = ?,
            approved_by = ?, approved_at = ?, updated_at = ?
        WHERE id = ?`,
       [
+        nextPlatform,
         nextTitle,
         nextContent,
         JSON.stringify(nextHashtags),
         JSON.stringify(nextMedia),
+        JSON.stringify(nextMediaItems),
+        JSON.stringify(nextPlatformConfig),
         nextArticleUrl,
         nextAccountId,
         nextAi ? 1 : 0,
@@ -4877,7 +7802,7 @@ async function createApp() {
       action: "post.updated",
       resourceType: "post",
       resourceId: postId,
-      details: transition.clearApproval ? "Approval cleared after edit" : "Updated draft",
+      details: transition.clearApproval ? "Approval cleared after edit" : `Updated ${nextPlatform} draft`,
       ipAddress: getClientIp(req)
     });
     const updated = await db.get(
@@ -4889,6 +7814,25 @@ async function createApp() {
   app.post("/api/posts/:id/submit", requireAuth("create_post"), async (req, res) => {
     const postId = String(req.params["id"] || "");
     const db = await getDb();
+    const row = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
+    if (!row) {
+      res.status(404).json({ error: "Post not found." });
+      return;
+    }
+    const post = mapPostRow(row);
+    const platformCheck = validatePostForPlatform({
+      platform: post.platform,
+      title: post.title,
+      content: post.content,
+      hashtags: post.hashtags,
+      mediaItems: post.mediaItems || [],
+      articleUrl: post.articleUrl,
+      platformConfig: post.platformConfig
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
+      return;
+    }
     await db.run(
       `UPDATE posts SET status = 'pending_approval', updated_at = ? WHERE id = ? AND status IN ('draft', 'failed')`,
       [(/* @__PURE__ */ new Date()).toISOString(), postId]
@@ -4906,20 +7850,31 @@ async function createApp() {
   app.post("/api/posts/:id/approve", requireAuth("approve_post"), async (req, res) => {
     const postId = String(req.params["id"] || "");
     const db = await getDb();
-    const post = await db.get(
-      "SELECT status, scheduled_at FROM posts WHERE id = ?",
-      [postId]
-    );
-    if (!post) {
+    const row = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
+    if (!row) {
       res.status(404).json({ error: "Post not found." });
       return;
     }
-    if (post.status === "published" || post.status === "publishing") {
+    const mapped = mapPostRow(row);
+    if (mapped.status === "published" || mapped.status === "publishing") {
       res.status(400).json({ error: "Post is already published." });
       return;
     }
+    const platformCheck = validatePostForPlatform({
+      platform: mapped.platform,
+      title: mapped.title,
+      content: mapped.content,
+      hashtags: mapped.hashtags,
+      mediaItems: mapped.mediaItems || [],
+      articleUrl: mapped.articleUrl,
+      platformConfig: mapped.platformConfig
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
+      return;
+    }
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    const nextStatus = post.scheduled_at ? "scheduled" : "approved";
+    const nextStatus = mapped.scheduledAt ? "scheduled" : "approved";
     await db.run(
       `UPDATE posts SET status = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`,
       [nextStatus, req.authUser.email, now, now, postId]
@@ -4930,7 +7885,7 @@ async function createApp() {
       action: "post.approved",
       resourceType: "post",
       resourceId: postId,
-      details: `Approved by ${req.authUser.email}`,
+      details: `Approved ${mapped.platform} post by ${req.authUser.email}`,
       ipAddress: getClientIp(req)
     });
     const updated = await db.get(
@@ -4967,26 +7922,38 @@ async function createApp() {
       return;
     }
     const db = await getDb();
-    const post = await db.get("SELECT ai_generated, approval_required, approved_by, approved_at, status FROM posts WHERE id = ?", [
-      postId
-    ]);
-    if (!post) {
+    const row = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
+    if (!row) {
       res.status(404).json({ error: "Post not found." });
       return;
     }
+    const mapped = mapPostRow(row);
     const settings = await loadAppSettings();
     const check = validateApprovalForPublish(
       {
-        aiGenerated: Boolean(post.ai_generated),
-        approvalRequired: Boolean(post.approval_required),
-        approvedBy: post.approved_by,
-        approvedAt: post.approved_at,
-        status: post.status
+        aiGenerated: mapped.aiGenerated,
+        approvalRequired: mapped.approvalRequired,
+        approvedBy: mapped.approvedBy,
+        approvedAt: mapped.approvedAt,
+        status: mapped.status
       },
       settings
     );
     if (!check.ok) {
       res.status(400).json({ error: check.reason });
+      return;
+    }
+    const platformCheck = validatePostForPlatform({
+      platform: mapped.platform,
+      title: mapped.title,
+      content: mapped.content,
+      hashtags: mapped.hashtags,
+      mediaItems: mapped.mediaItems || [],
+      articleUrl: mapped.articleUrl,
+      platformConfig: mapped.platformConfig
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
       return;
     }
     const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -5000,7 +7967,7 @@ async function createApp() {
       action: "post.scheduled",
       resourceType: "post",
       resourceId: postId,
-      details: `Scheduled for ${parsedDate.toISOString()}`,
+      details: `Scheduled ${mapped.platform} for ${parsedDate.toISOString()}`,
       ipAddress: getClientIp(req)
     });
     const updated = await db.get(
@@ -5064,9 +8031,13 @@ async function createApp() {
     });
     res.json({ ok: true });
   });
-  app.get("/api/history", requireAuth("view_workspace"), async (_req, res) => {
+  app.get("/api/history", requireAuth("view_workspace"), async (req, res) => {
+    const platformFilter = typeof req.query["platform"] === "string" && isValidSocialPlatform(req.query["platform"]) ? req.query["platform"] : void 0;
     const db = await getDb();
-    const rows = await db.query(
+    const rows = platformFilter ? await db.query(
+      "SELECT * FROM publishing_history WHERE platform = ? ORDER BY published_at DESC LIMIT 200",
+      [platformFilter]
+    ) : await db.query(
       "SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 200"
     );
     res.json({
@@ -5081,6 +8052,7 @@ async function createApp() {
         articleTitle: String(r["article_title"] || ""),
         status: String(r["status"]),
         platformPostId: String(r["platform_post_id"] || ""),
+        platformUrl: String(r["platform_url"] || ""),
         errorDetails: String(r["error_details"] || ""),
         approvedBy: String(r["approved_by"] || ""),
         publishedAt: String(r["published_at"] || ""),
@@ -5305,6 +8277,29 @@ async function createApp() {
       const diagnostic = await testNewsPlusConnection(
         { id: req.authUser.id, email: req.authUser.email },
         overrideBaseUrl,
+        getClientIp(req)
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    }
+  );
+  app.post(
+    "/api/admin/test/:platform",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const rawPlatform = String(req.params["platform"] || "");
+      if (!isValidSocialPlatform(rawPlatform)) {
+        res.status(404).json({ error: `Unsupported diagnostic target: ${rawPlatform}` });
+        return;
+      }
+      const limit = checkRateLimit(`test-${rawPlatform}:${req.authUser.id}`, 20, 6e4);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const diagnostic = await testPlatformConnection(
+        rawPlatform,
+        { id: req.authUser.id, email: req.authUser.email },
         getClientIp(req)
       );
       const payload = await getAdminSettingsPayload();

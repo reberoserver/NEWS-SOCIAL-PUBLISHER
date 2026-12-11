@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, ExternalLink, Newspaper, RefreshCw, Sparkles } from 'lucide-react';
-import type { NewsArticleItem, WorkspaceUser } from '../../shared/types';
+import { ExternalLink, Newspaper, RefreshCw, Send, Sparkles } from 'lucide-react';
+import { ALL_SOCIAL_PLATFORMS, getPlatformSpec } from '../../shared/platforms';
+import type { NewsArticleItem, SocialPlatform, WorkspaceUser } from '../../shared/types';
 import { apiFetch } from '../lib/api';
 import { formatKigaliDateTime } from '../utils/timezone';
+import { PlatformBadge, PlatformIcon } from './PlatformBadge';
 
 interface ArticlesFeedViewProps {
   user: WorkspaceUser;
@@ -21,6 +23,7 @@ export function ArticlesFeedView({
   const [search, setSearch] = useState('');
   const [regionFilter, setRegionFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState<'all' | 'new' | 'drafted'>('all');
+  const [targetPlatforms, setTargetPlatforms] = useState<SocialPlatform[]>(['linkedin', 'facebook']);
   const [syncing, setSyncing] = useState(false);
   const [draftingId, setDraftingId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -39,8 +42,8 @@ export function ArticlesFeedView({
     return articles.filter((art) => {
       if (art.status === 'ignored') return false;
       if (regionFilter !== 'All' && art.region !== regionFilter) return false;
-      if (statusFilter === 'new' && art.linkedPostId) return false;
-      if (statusFilter === 'drafted' && !art.linkedPostId) return false;
+      if (statusFilter === 'new' && art.linkedPosts.length > 0) return false;
+      if (statusFilter === 'drafted' && art.linkedPosts.length === 0) return false;
       if (!q) return true;
       return (
         art.title.toLowerCase().includes(q) ||
@@ -50,6 +53,15 @@ export function ArticlesFeedView({
       );
     });
   }, [articles, search, regionFilter, statusFilter]);
+
+  const toggleTargetPlatform = (platform: SocialPlatform) => {
+    setTargetPlatforms((prev) => {
+      if (prev.includes(platform)) {
+        return prev.length > 1 ? prev.filter((p) => p !== platform) : prev;
+      }
+      return [...prev, platform];
+    });
+  };
 
   const handleSync = async () => {
     setSyncing(true);
@@ -71,29 +83,47 @@ export function ArticlesFeedView({
     }
   };
 
-  const handleCreateDraft = async (articleId: string, useAi: boolean) => {
+  const handleDistribute = async (articleId: string, useAi: boolean) => {
+    if (targetPlatforms.length === 0) {
+      setBanner({ type: 'error', message: 'Select at least one target platform first.' });
+      return;
+    }
     setDraftingId(articleId);
     setBanner(null);
     try {
-      const res = await apiFetch<{ postId: string; duplicate: boolean }>(
-        `/api/articles/${articleId}/draft`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ useAi }),
-        },
-      );
+      const res = await apiFetch<{
+        groupId: string;
+        results: Array<{ platform: SocialPlatform; postId: string; duplicate: boolean }>;
+      }>(`/api/articles/${articleId}/distribute`, {
+        method: 'POST',
+        body: JSON.stringify({
+          platforms: targetPlatforms,
+          useAi,
+        }),
+      });
       await onRefreshAll();
-      if (res.duplicate) {
+
+      const createdCount = res.results.filter((r) => !r.duplicate).length;
+      const dupCount = res.results.filter((r) => r.duplicate).length;
+
+      if (res.results.length === 1 && res.results[0]) {
+        if (dupCount > 0) {
+          setBanner({
+            type: 'success',
+            message: `Existing ${getPlatformSpec(res.results[0].platform).label} draft opened.`,
+          });
+        }
+        onOpenPostInStudio(res.results[0].postId);
+      } else {
         setBanner({
           type: 'success',
-          message: 'Duplicate avoided — opening the existing draft linked to this article.',
+          message: `Distributed story across ${res.results.length} platform(s): ${createdCount} new draft(s) created${dupCount > 0 ? `, ${dupCount} existing draft(s) reused` : ''}. Click any platform draft below to review or edit in Studio.`,
         });
       }
-      onOpenPostInStudio(res.postId);
     } catch (err) {
       setBanner({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Could not create draft',
+        message: err instanceof Error ? err.message : 'Could not distribute article',
       });
     } finally {
       setDraftingId(null);
@@ -111,23 +141,60 @@ export function ArticlesFeedView({
 
   return (
     <div className="space-y-6">
-      <div className="bg-[#111827] border border-white/10 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-base font-semibold text-white">News+ Live Feed (newsplus.ink)</h2>
-          <p className="text-xs text-slate-400 mt-1">
-            Fetches newly published stories from https://newsplus.ink/api/articles, prevents duplicate posts, and creates LinkedIn drafts for editorial approval.
-          </p>
+      <div className="bg-[#111827] border border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-white">
+              News+ Live Feed &amp; Multi-Platform Distribution
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              Syncs live stories from https://newsplus.ink/api/articles, deduplicates per platform, and generates platform-tailored drafts for editorial approval.
+            </p>
+          </div>
+          {canSync && (
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={handleSync}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              {syncing ? 'Syncing News+...' : 'Sync News+ Articles'}
+            </button>
+          )}
         </div>
+
+        {/* Multi-Platform Target Selector Bar */}
         {canSync && (
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={handleSync}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-            {syncing ? 'Syncing News+...' : 'Sync News+ Articles'}
-          </button>
+          <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-300 mr-1">
+                Distribute to platforms:
+              </span>
+              {ALL_SOCIAL_PLATFORMS.map((p) => {
+                const active = targetPlatforms.includes(p);
+                const spec = getPlatformSpec(p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => toggleTargetPlatform(p)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-blue-600/20 border-blue-500/50 text-white'
+                        : 'bg-[#090d16] border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <PlatformIcon platform={p} className="w-3.5 h-3.5" />
+                    <span>{spec.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Note: YouTube &amp; TikTok drafts still require attaching a video in Studio before publish.
+            </p>
+          </div>
         )}
       </div>
 
@@ -181,7 +248,7 @@ export function ArticlesFeedView({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              {tab === 'all' ? 'All' : tab === 'new' ? 'Undrafted' : 'Drafted'}
+              {tab === 'all' ? 'All' : tab === 'new' ? 'Undrafted' : 'Distributed'}
             </button>
           ))}
         </div>
@@ -247,6 +314,26 @@ export function ArticlesFeedView({
                   {article.summary || 'Full reporting available on News+.'}
                 </p>
 
+                {/* Existing per-platform drafts linked to this story */}
+                {article.linkedPosts.length > 0 && (
+                  <div className="mt-3 pt-3 border-t border-white/10 space-y-1.5">
+                    <p className="text-[11px] font-medium text-slate-400">Linked Channel Drafts:</p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {article.linkedPosts.map((ref) => (
+                        <button
+                          key={ref.postId}
+                          type="button"
+                          onClick={() => onOpenPostInStudio(ref.postId)}
+                          className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] bg-[#090d16] hover:bg-white/5 border border-white/10 rounded-md text-slate-200 cursor-pointer"
+                        >
+                          <PlatformBadge platform={ref.platform} compact />
+                          <span className="capitalize text-slate-400">{ref.status.replace('_', ' ')}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-4 pt-4 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
                   <a
                     href={article.articleUrl}
@@ -257,35 +344,29 @@ export function ArticlesFeedView({
                     News+ Link <ExternalLink className="w-3 h-3" />
                   </a>
 
-                  {article.linkedPostId ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenPostInStudio(article.linkedPostId!)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 rounded-md cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      Open Linked Draft
-                    </button>
-                  ) : (
-                    canSync && (
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={draftingId === article.id}
-                          onClick={() => handleCreateDraft(article.id, true)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md cursor-pointer"
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          AI Draft
-                        </button>
-                        <button
-                          type="button"
-                          disabled={draftingId === article.id}
-                          onClick={() => handleCreateDraft(article.id, false)}
-                          className="px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md cursor-pointer"
-                        >
-                          Quick Draft
-                        </button>
+                  {canSync && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={draftingId === article.id}
+                        onClick={() => handleDistribute(article.id, true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        {targetPlatforms.length > 1
+                          ? `AI Distribute (${targetPlatforms.length})`
+                          : 'AI Draft'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={draftingId === article.id}
+                        onClick={() => handleDistribute(article.id, false)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        Quick
+                      </button>
+                      {article.linkedPosts.length === 0 && (
                         <button
                           type="button"
                           onClick={() => handleIgnore(article.id)}
@@ -293,8 +374,8 @@ export function ArticlesFeedView({
                         >
                           Ignore
                         </button>
-                      </div>
-                    )
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

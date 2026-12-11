@@ -117,6 +117,7 @@ test('migrations 001, 002 & 003 apply idempotently with expected tables and inde
       '002_indexes_and_validation.sql',
       '003_oauth_and_worker_locks.sql',
       '004_system_settings.sql',
+      '005_multi_platform.sql',
     ],
   );
 
@@ -1051,7 +1052,7 @@ test('atomic publishing finalization: transaction commit, history insert rollbac
   assert.equal(pgOk.ok, true);
   assert.equal(releaseCalls, 1);
   assert.equal(executedPgQueries[0]?.sql, 'BEGIN');
-  assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts[\s\S]*WHERE id = \$5 AND status = 'publishing' AND publish_lock_token = \$6/);
+  assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts[\s\S]*WHERE id = \$6 AND status = 'publishing' AND publish_lock_token = \$7/);
   assert.match(executedPgQueries[2]?.sql || '', /INSERT INTO publishing_history[\s\S]*VALUES \(\$1, \$2/);
   assert.equal(executedPgQueries[3]?.sql, 'COMMIT');
 
@@ -1822,6 +1823,497 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     assert.equal(auditRes.text.includes(newDekHex), false);
   } finally {
     globalThis.fetch = originalFetch;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('Multi-Platform Publishing: Meta (FB & IG), YouTube, TikTok OAuth, News+ distribution, media uploads & signed URLs', async () => {
+  const realFetch = originalFetch;
+  const app = await createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const httpCall = async (
+    route: string,
+    opts: {
+      method?: string;
+      cookie?: string;
+      body?: unknown;
+      rawBody?: Buffer;
+      headers?: Record<string, string>;
+    } = {},
+  ) => {
+    const headers: Record<string, string> = { ...(opts.headers || {}) };
+    if (opts.cookie) headers['Cookie'] = opts.cookie;
+    if (opts.method && opts.method !== 'GET') {
+      headers['Origin'] = baseUrl;
+    }
+    if (opts.body !== undefined && !opts.rawBody) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await realFetch(`${baseUrl}${route}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.rawBody
+        ? new Uint8Array(opts.rawBody)
+        : opts.body !== undefined
+          ? JSON.stringify(opts.body)
+          : undefined,
+    });
+    const setCookies =
+      typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
+    const text = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, json, text, setCookies };
+  };
+
+  let uploadedVideoFile = '';
+  let uploadedImageFile = '';
+  try {
+    const db = await getDb();
+    const adminRow = await db.get<{ id: string }>(
+      `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+    );
+    assert.ok(adminRow);
+
+    // Log in with rotated password from previous test (or fallback if test run individually)
+    let loginRes = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: 'KigaliAdmin#2027!' },
+    });
+    if (loginRes.status !== 200) {
+      loginRes = await httpCall('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'reberoedu@gmail.com', password: 'ReberoAdmin#2026' },
+      });
+    }
+    assert.equal(loginRes.status, 200);
+    const adminCookie = loginRes.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // 1. Configure Meta, Google (YouTube), and TikTok credentials via Admin Settings
+    const bulkCreds = await httpCall('/api/admin/settings/bulk', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        updates: {
+          FACEBOOK_APP_ID: '1020304050607080',
+          FACEBOOK_APP_SECRET: 'meta-secret-xyz-123456',
+          GOOGLE_CLIENT_ID: 'google-client-id-123.apps.googleusercontent.com',
+          GOOGLE_CLIENT_SECRET: 'google-client-secret-xyz',
+          TIKTOK_CLIENT_KEY: 'aw_tiktok_client_key_123',
+          TIKTOK_CLIENT_SECRET: 'tiktok-client-secret-xyz',
+        },
+      },
+    });
+    assert.equal(bulkCreds.status, 200);
+    assert.equal(bulkCreds.text.includes('meta-secret-xyz-123456'), false);
+    assert.equal(bulkCreds.text.includes('google-client-secret-xyz'), false);
+    assert.equal(bulkCreds.text.includes('tiktok-client-secret-xyz'), false);
+
+    // Verify /api/platforms reports all 5 configured
+    const platformsRes = await httpCall('/api/platforms', { cookie: adminCookie });
+    assert.equal(platformsRes.status, 200);
+    const platformsList = platformsRes.json?.['platforms'] as Array<{
+      spec: { id: string };
+      configured: boolean;
+      redirectUri: string;
+    }>;
+    assert.equal(platformsList.length, 5);
+    assert.equal(platformsList.every((p) => p.configured), true);
+
+    // 2. Test Facebook Pages + Instagram + YouTube + TikTok OAuth callbacks
+    const connectViaOAuth = async (
+      platform: 'facebook' | 'instagram' | 'youtube' | 'tiktok',
+      mockFetchImpl: typeof fetch,
+    ) => {
+      const authUrlRes = await httpCall(`/api/oauth/${platform}/auth-url`, { cookie: adminCookie });
+      assert.equal(authUrlRes.status, 200);
+      const authUrl = new URL(String(authUrlRes.json?.['url']));
+      const state = authUrl.searchParams.get('state') || '';
+      const nonceCookie = authUrlRes.setCookies
+        .find((c) => c.startsWith('linkedin_oauth_nonce='))!
+        .split(';')[0];
+
+      globalThis.fetch = mockFetchImpl;
+      const cb = await httpCall(
+        `/auth/callback/${platform}?code=mock-code-${platform}&state=${encodeURIComponent(state)}`,
+        { cookie: `${adminCookie}; ${nonceCookie}` },
+      );
+      assert.equal(cb.status, 200);
+      assert.match(cb.text, /OAUTH_AUTH_SUCCESS/);
+    };
+
+    // Facebook Pages (returns 2 managed Pages)
+    await connectViaOAuth('facebook', (async (input, init) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token') && u.includes('fb_exchange_token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'fb-long-user-token', expires_in: 5184000 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('/oauth/access_token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'fb-short-user-token', expires_in: 3600 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'fb-page-newsplus-1',
+                name: 'News+ Rwanda Page',
+                access_token: 'fb-page-token-1',
+                link: 'https://www.facebook.com/newsplusrwanda',
+              },
+              {
+                id: 'fb-page-rebero-2',
+                name: 'Rebero Tech Page',
+                access_token: 'fb-page-token-2',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch);
+
+    // Instagram Business via Linked Facebook Page
+    await connectViaOAuth('instagram', (async (input, init) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'ig-user-token', expires_in: 5184000 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('/me/accounts')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'fb-page-newsplus-1',
+                name: 'News+ Rwanda Page',
+                access_token: 'fb-page-token-1',
+                instagram_business_account: {
+                  id: 'ig-biz-17841400',
+                  username: 'newsplus_rw',
+                  name: 'News+ Rwanda',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch);
+
+    // YouTube Channel
+    await connectViaOAuth('youtube', (async (input, init) => {
+      const u = String(input);
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(
+          JSON.stringify({
+            access_token: 'yt-access-token',
+            refresh_token: 'yt-refresh-token',
+            expires_in: 3599,
+            scope: 'https://www.googleapis.com/auth/youtube.upload',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('youtube/v3/channels')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'UC_newsplus_rw',
+                snippet: { title: 'News+ TV', customUrl: '@newsplustv' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch);
+
+    // TikTok Creator (verifies PKCE code_verifier passed cleanly)
+    await connectViaOAuth('tiktok', (async (input, init) => {
+      const u = String(input);
+      if (u === 'https://open.tiktokapis.com/v2/oauth/token/') {
+        const bodyStr = String(init?.body || '');
+        assert.equal(bodyStr.includes('code_verifier='), true);
+        return new Response(
+          JSON.stringify({
+            open_id: 'tt-open-id-555',
+            access_token: 'tt-access-token',
+            refresh_token: 'tt-refresh-token',
+            expires_in: 86400,
+            scope: 'user.info.basic,video.upload,video.publish',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('tiktokapis.com/v2/user/info/')) {
+        return new Response(
+          JSON.stringify({
+            data: { user: { open_id: 'tt-open-id-555', display_name: 'News+ TikTok', username: 'newsplustk' } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch);
+
+    const accountsRes = await httpCall('/api/accounts', { cookie: adminCookie });
+    const accountsList = accountsRes.json?.['accounts'] as Array<{
+      id: string;
+      platform: string;
+      status: string;
+    }>;
+    assert.equal(accountsList.some((a) => a.platform === 'facebook' && a.status === 'connected'), true);
+    assert.equal(accountsList.some((a) => a.platform === 'instagram' && a.status === 'connected'), true);
+    assert.equal(accountsList.some((a) => a.platform === 'youtube' && a.status === 'connected'), true);
+    assert.equal(accountsList.some((a) => a.platform === 'tiktok' && a.status === 'connected'), true);
+
+    // 3. Binary Video & Image upload via /api/uploads/media + HMAC signed /api/media/public/:filename
+    const mockMp4 = Buffer.from('00000018667479706d703432', 'hex');
+    const vidUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: mockMp4,
+      headers: {
+        'Content-Type': 'video/mp4',
+        'x-file-name': encodeURIComponent('kigali-brief.mp4'),
+      },
+    });
+    assert.equal(vidUp.status, 201);
+    assert.equal(vidUp.json?.['kind'], 'video');
+    uploadedVideoFile = path.basename(String(vidUp.json?.['url']));
+
+    const imgUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: TINY_PNG,
+      headers: {
+        'Content-Type': 'image/png',
+        'x-file-name': encodeURIComponent('kigali-cover.png'),
+      },
+    });
+    assert.equal(imgUp.status, 201);
+    assert.equal(imgUp.json?.['kind'], 'image');
+    uploadedImageFile = path.basename(String(imgUp.json?.['url']));
+
+    // Unsigned / tampered public media route must return 403
+    const badPublic = await httpCall(`/api/media/public/${uploadedImageFile}?exp=9999999999999&sig=bad`);
+    assert.equal(badPublic.status, 403);
+
+    // 4. Multi-platform News+ distribution + per-platform deduplication
+    const testArticleId = crypto.randomUUID();
+    await db.run(
+      `INSERT INTO news_articles (id, external_id, title, article_url, original_url, summary, image_url, category, region, publisher_name, fetched_at, status)
+       VALUES (?, ?, 'East Africa Fibre Corridor Launches', 'https://newsplus.ink/article/fibre-ea', 'https://newsplus.ink/article/fibre-ea',
+               'Cross-border high-capacity fibre link connects Kigali to Mombasa.', '', 'Tech', 'Rwanda', 'News+', ?, 'new')`,
+      [testArticleId, `ext-${testArticleId}`, new Date().toISOString()],
+    );
+
+    const dist1 = await httpCall(`/api/articles/${testArticleId}/distribute`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { platforms: ['facebook', 'instagram', 'youtube', 'tiktok'], useAi: false },
+    });
+    assert.equal(dist1.status, 201);
+    const distResults = dist1.json?.['results'] as Array<{
+      platform: string;
+      postId: string;
+      duplicate: boolean;
+    }>;
+    assert.equal(distResults.length, 4);
+    assert.equal(distResults.every((r) => !r.duplicate), true);
+
+    // Re-distributing same article across facebook & youtube detects duplicates per platform cleanly
+    const dist2 = await httpCall(`/api/articles/${testArticleId}/distribute`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { platforms: ['facebook', 'youtube'], useAi: false },
+    });
+    assert.equal(dist2.status, 201);
+    const dist2Results = dist2.json?.['results'] as Array<{ duplicate: boolean }>;
+    assert.equal(dist2Results.every((r) => r.duplicate), true);
+
+    // 5. Execute actual publish on Facebook Pages, Instagram, YouTube, and TikTok using official API mocks
+    const nowIso = new Date().toISOString();
+    const fbPostId = distResults.find((r) => r.platform === 'facebook')!.postId;
+    const igPostId = distResults.find((r) => r.platform === 'instagram')!.postId;
+    const ytPostId = distResults.find((r) => r.platform === 'youtube')!.postId;
+    const ttPostId = distResults.find((r) => r.platform === 'tiktok')!.postId;
+
+    // Attach image to Instagram, video to YouTube & TikTok, and approve all 4
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [nowIso, fbPostId],
+    );
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ?, media_urls_json = ?, media_items_json = ? WHERE id = ?`,
+      [
+        nowIso,
+        JSON.stringify([`/api/uploads/${uploadedImageFile}`]),
+        JSON.stringify([{ url: `/api/uploads/${uploadedImageFile}`, kind: 'image' }]),
+        igPostId,
+      ],
+    );
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ?, media_urls_json = ?, media_items_json = ? WHERE id = ?`,
+      [
+        nowIso,
+        JSON.stringify([`/api/uploads/${uploadedVideoFile}`]),
+        JSON.stringify([{ url: `/api/uploads/${uploadedVideoFile}`, kind: 'video', mimeType: 'video/mp4' }]),
+        ytPostId,
+      ],
+    );
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ?, media_urls_json = ?, media_items_json = ? WHERE id = ?`,
+      [
+        nowIso,
+        JSON.stringify([`/api/uploads/${uploadedVideoFile}`]),
+        JSON.stringify([{ url: `/api/uploads/${uploadedVideoFile}`, kind: 'video', mimeType: 'video/mp4' }]),
+        ttPostId,
+      ],
+    );
+
+    globalThis.fetch = (async (input, init) => {
+      const u = String(input);
+      // Facebook Pages feed
+      if (u.includes('graph.facebook.com') && u.endsWith('/feed')) {
+        return new Response(JSON.stringify({ id: 'fb-page-newsplus-1_998877' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // Instagram media container -> status -> publish
+      if (u.includes('graph.facebook.com') && u.endsWith('/ig-biz-17841400/media')) {
+        return new Response(JSON.stringify({ id: 'ig-container-111' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('graph.facebook.com') && u.includes('ig-container-111?fields=status_code')) {
+        return new Response(JSON.stringify({ status_code: 'FINISHED' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('graph.facebook.com') && u.endsWith('/ig-biz-17841400/media_publish')) {
+        return new Response(JSON.stringify({ id: 'ig-published-222' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (u.includes('graph.facebook.com') && u.includes('ig-published-222?fields=permalink')) {
+        return new Response(JSON.stringify({ permalink: 'https://www.instagram.com/p/mock222/' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // YouTube resumable upload init & binary PUT
+      if (u.includes('www.googleapis.com/upload/youtube/v3/videos')) {
+        return new Response(null, {
+          status: 200,
+          headers: { Location: 'https://upload.youtube.example/session-1' },
+        });
+      }
+      if (u === 'https://upload.youtube.example/session-1') {
+        assert.equal(init?.method, 'PUT');
+        return new Response(JSON.stringify({ id: 'yt-vid-333' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      // TikTok creator_info -> video init -> PUT upload -> status fetch
+      if (u.includes('tiktokapis.com/v2/post/publish/creator_info/query/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              privacy_level_options: ['PUBLIC_TO_EVERYONE', 'SELF_ONLY'],
+              max_video_post_duration_sec: 600,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u.includes('tiktokapis.com/v2/post/publish/video/init/')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              publish_id: 'tt-pub-444',
+              upload_url: 'https://upload.tiktok.example/chunk-1',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (u === 'https://upload.tiktok.example/chunk-1') {
+        assert.equal(init?.method, 'PUT');
+        return new Response(null, { status: 201 });
+      }
+      if (u.includes('tiktokapis.com/v2/post/publish/status/fetch/')) {
+        return new Response(
+          JSON.stringify({
+            data: { status: 'PUBLISH_COMPLETE', publicaly_available_post_id: ['7444555666'] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    const fbPub = await executePublishPost(fbPostId, { id: adminRow.id, email: 'reberoedu@gmail.com' });
+    assert.equal(fbPub.ok, true);
+    assert.equal(fbPub.platformPostId, 'fb-page-newsplus-1_998877');
+
+    const igPub = await executePublishPost(igPostId, { id: adminRow.id, email: 'reberoedu@gmail.com' });
+    assert.equal(igPub.ok, true);
+    assert.equal(igPub.platformPostId, 'ig-published-222');
+    assert.equal(igPub.platformUrl, 'https://www.instagram.com/p/mock222/');
+
+    const ytPub = await executePublishPost(ytPostId, { id: adminRow.id, email: 'reberoedu@gmail.com' });
+    assert.equal(ytPub.ok, true);
+    assert.equal(ytPub.platformPostId, 'yt-vid-333');
+    assert.equal(ytPub.platformUrl, 'https://www.youtube.com/watch?v=yt-vid-333');
+
+    const ttPub = await executePublishPost(ttPostId, { id: adminRow.id, email: 'reberoedu@gmail.com' });
+    assert.equal(ttPub.ok, true);
+    assert.equal(ttPub.platformPostId, '7444555666');
+
+    // Verify dashboard platform breakdown & history API reflect all platforms
+    const dash = await httpCall('/api/dashboard', { cookie: adminCookie });
+    assert.equal(dash.status, 200);
+    const breakdown = dash.json?.['platformBreakdown'] as Array<{
+      platform: string;
+      published: number;
+    }>;
+    assert.equal(breakdown.find((b) => b.platform === 'facebook')?.published, 1);
+    assert.equal(breakdown.find((b) => b.platform === 'instagram')?.published, 1);
+    assert.equal(breakdown.find((b) => b.platform === 'youtube')?.published, 1);
+    assert.equal(breakdown.find((b) => b.platform === 'tiktok')?.published, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    const uploadsDir = getUploadsDir();
+    if (uploadedVideoFile) fs.rmSync(path.join(uploadsDir, uploadedVideoFile), { force: true });
+    if (uploadedImageFile) fs.rmSync(path.join(uploadsDir, uploadedImageFile), { force: true });
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

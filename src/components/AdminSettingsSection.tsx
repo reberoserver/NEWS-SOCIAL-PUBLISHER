@@ -3,7 +3,9 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Clapperboard,
   Database,
+  Facebook,
   KeyRound,
   Linkedin,
   Lock,
@@ -16,12 +18,14 @@ import {
   UserCog,
   X,
   XCircle,
+  Youtube,
 } from 'lucide-react';
 import type {
   AdminSettingGroup,
   AdminSettingKey,
   AdminSettingSummary,
   AdminSettingsResponse,
+  DiagnosticServiceId,
   ServiceConnectionDiagnostic,
   SettingHealthStatus,
   SettingSource,
@@ -53,6 +57,24 @@ const GROUP_META: Array<{
     title: 'LinkedIn API & OAuth Credentials',
     subtitle: 'Personal profile publishing credentials and monthly API version header.',
     icon: Linkedin,
+  },
+  {
+    id: 'meta',
+    title: 'Meta Graph API (Facebook Pages & Instagram)',
+    subtitle: 'Facebook App ID, App Secret, and Graph API version used by Facebook Pages & Instagram Business.',
+    icon: Facebook,
+  },
+  {
+    id: 'youtube',
+    title: 'YouTube Data API v3 (Google OAuth 2.0)',
+    subtitle: 'Google Cloud OAuth 2.0 client credentials for channel discovery and resumable video uploads.',
+    icon: Youtube,
+  },
+  {
+    id: 'tiktok',
+    title: 'TikTok Login Kit & Content Posting API v2',
+    subtitle: 'TikTok App Client Key and Client Secret for PKCE OAuth and chunked video publishing.',
+    icon: Clapperboard,
   },
   {
     id: 'security',
@@ -123,19 +145,26 @@ function formatSourceLabel(source: SettingSource): string {
 
 const CONFIRMATION_COPY: Partial<Record<AdminSettingKey, string>> = {
   APP_URL:
-    'Changing APP_URL changes your LinkedIn OAuth redirect URL (<APP_URL>/auth/callback). Make sure the matching URL is registered in your LinkedIn Developer App.',
+    'Changing APP_URL changes your OAuth redirect URLs for LinkedIn, Facebook, Instagram, YouTube, and TikTok. Ensure matching URLs are registered in each Developer Portal.',
   SQLITE_PATH:
     'I understand changing SQLITE_PATH requires an application restart and will point to a separate database file (existing posts/accounts will not appear unless copied).',
   SESSION_SECRET:
     'I understand rotating SESSION_SECRET immediately invalidates all previous active login sessions.',
   TOKEN_ENCRYPTION_KEY:
-    'I understand changing TOKEN_ENCRYPTION_KEY will atomically decrypt and re-encrypt all stored LinkedIn OAuth tokens and secrets using the new key.',
+    'I understand changing TOKEN_ENCRYPTION_KEY will atomically decrypt and re-encrypt all stored OAuth tokens and secrets across every platform using the new key.',
 };
 
 const SAFE_BATCH_KEYS = new Set<AdminSettingKey>([
   'LINKEDIN_CLIENT_ID',
   'LINKEDIN_CLIENT_SECRET',
   'LINKEDIN_API_VERSION',
+  'FACEBOOK_APP_ID',
+  'FACEBOOK_APP_SECRET',
+  'META_GRAPH_API_VERSION',
+  'GOOGLE_CLIENT_ID',
+  'GOOGLE_CLIENT_SECRET',
+  'TIKTOK_CLIENT_KEY',
+  'TIKTOK_CLIENT_SECRET',
   'GEMINI_API_KEY',
   'NEWSPLUS_API_BASE',
   'ADMIN_EMAIL',
@@ -354,7 +383,7 @@ export function AdminSettingsSection({ onSettingsChanged }: AdminSettingsSection
   };
 
   const handleTestService = async (
-    service: 'linkedin' | 'gemini' | 'newsplus',
+    service: Exclude<DiagnosticServiceId, 'database'>,
     overridePayload?: Record<string, string>,
   ) => {
     setTestingService(service);
@@ -548,7 +577,7 @@ export function AdminSettingsSection({ onSettingsChanged }: AdminSettingsSection
                     type="button"
                     disabled={testingService === svc.service}
                     onClick={() =>
-                      void handleTestService(svc.service as 'linkedin' | 'gemini' | 'newsplus')
+                      void handleTestService(svc.service as Exclude<DiagnosticServiceId, 'database'>)
                     }
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 rounded-md cursor-pointer disabled:opacity-50"
                   >

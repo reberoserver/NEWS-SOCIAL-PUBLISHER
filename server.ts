@@ -6,14 +6,29 @@ import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import type {
   AppSettingsMap,
+  ArticleLinkedPostRef,
   DashboardSummary,
+  PlatformBreakdownItem,
+  PlatformPostConfig,
+  PostMediaItem,
   PostRecord,
   PostStatus,
   SocialAccountSummary,
+  SocialAccountType,
+  SocialPlatform,
   UserRole,
   WorkspaceUser,
 } from './shared/types.ts';
-import { generateTopicLinkedInPost, transformPostContent } from './server/ai.ts';
+import {
+  ALL_SOCIAL_PLATFORMS,
+  PLATFORM_SPECS,
+  isValidSocialPlatform,
+} from './shared/platforms.ts';
+import {
+  generateMultiPlatformArticleDrafts,
+  generatePlatformTopicPost,
+  transformPostContent,
+} from './server/ai.ts';
 import { getEnvironmentStatus, logStartupConfigWarnings } from './server/config.ts';
 import { getDb } from './server/db.ts';
 import {
@@ -24,21 +39,34 @@ import {
   getLinkedInApiVersion,
   isLinkedInConfigured,
 } from './server/linkedin.ts';
-import { createDraftFromNewsArticle, syncNewsPlusArticles } from './server/newsplus.ts';
+import {
+  createDraftFromNewsArticle,
+  distributeNewsArticleToPlatforms,
+  syncNewsPlusArticles,
+} from './server/newsplus.ts';
 import {
   OAUTH_STATE_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   consumeOAuthState,
+  consumePlatformOAuthState,
   createOAuthState,
+  generatePkcePair,
   getLinkedInRedirectUri,
+  getPlatformRedirectUri,
   renderOAuthCallbackHtml,
+  verifySignedMediaToken,
 } from './server/oauthHelpers.ts';
+import { getPlatformAdapter } from './server/platforms/registry.ts';
+import type { OAuthAccountUpsertItem } from './server/platforms/types.ts';
 import { executePublishPost, getUploadsDir, loadAppSettings } from './server/publisher.ts';
 import {
   canUserPerform,
+  inferMediaKind,
   normalizeHashtags,
+  normalizeMediaItems,
   resolvePostStatusAfterEdit,
   validateApprovalForPublish,
+  validatePostForPlatform,
   type WorkspaceAction,
 } from './server/rules.ts';
 import {
@@ -66,6 +94,7 @@ import {
   testGeminiConnection,
   testLinkedInConnection,
   testNewsPlusConnection,
+  testPlatformConnection,
   updateAdminSetting,
 } from './server/settingsStore.ts';
 import { startBackgroundWorker } from './server/worker.ts';
@@ -177,6 +206,8 @@ async function createSessionForUser(userId: string): Promise<string> {
 function mapPostRow(row: Record<string, unknown>): PostRecord {
   let hashtags: string[] = [];
   let mediaUrls: string[] = [];
+  let parsedMediaItems: PostMediaItem[] = [];
+  let platformConfig: PlatformPostConfig = {};
   try {
     hashtags = JSON.parse(String(row['hashtags_json'] || '[]')) as string[];
   } catch {
@@ -187,12 +218,30 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
   } catch {
     mediaUrls = [];
   }
+  try {
+    parsedMediaItems = JSON.parse(String(row['media_items_json'] || '[]')) as PostMediaItem[];
+  } catch {
+    parsedMediaItems = [];
+  }
+  try {
+    platformConfig = JSON.parse(String(row['platform_config_json'] || '{}')) as PlatformPostConfig;
+  } catch {
+    platformConfig = {};
+  }
+  const platform: SocialPlatform = isValidSocialPlatform(row['platform'])
+    ? row['platform']
+    : 'linkedin';
+  const mediaItems = normalizeMediaItems(mediaUrls, parsedMediaItems);
+
   return {
     id: String(row['id']),
     title: String(row['title'] || ''),
     content: String(row['content'] || ''),
     hashtags,
     mediaUrls,
+    mediaItems,
+    platformConfig,
+    distributionGroupId: String(row['distribution_group_id'] || ''),
     articleId: row['article_id'] ? String(row['article_id']) : null,
     articleUrl: String(row['article_url'] || ''),
     articleTitle: String(row['article_title'] || ''),
@@ -200,7 +249,7 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
     articleImageUrl: String(row['article_image_url'] || ''),
     accountId: row['account_id'] ? String(row['account_id']) : null,
     accountName: row['account_name'] ? String(row['account_name']) : undefined,
-    platform: 'linkedin',
+    platform,
     status: String(row['status']) as PostStatus,
     aiGenerated: Boolean(row['ai_generated']),
     approvalRequired: Boolean(row['approval_required']),
@@ -209,6 +258,7 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
     scheduledAt: row['scheduled_at'] ? String(row['scheduled_at']) : null,
     publishedAt: row['published_at'] ? String(row['published_at']) : null,
     platformPostId: String(row['platform_post_id'] || ''),
+    platformUrl: String(row['platform_url'] || ''),
     errorMessage: String(row['error_message'] || ''),
     retryCount: Number(row['retry_count'] ?? 0),
     idempotencyKey: String(row['idempotency_key'] || ''),
@@ -219,10 +269,19 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
 }
 
 function mapAccountRow(row: Record<string, unknown>): SocialAccountSummary {
+  const platform: SocialPlatform = isValidSocialPlatform(row['platform'])
+    ? row['platform']
+    : 'linkedin';
+  let metadata: Record<string, unknown> = {};
+  try {
+    metadata = JSON.parse(String(row['metadata_json'] || '{}')) as Record<string, unknown>;
+  } catch {
+    metadata = {};
+  }
   return {
     id: String(row['id']),
-    platform: 'linkedin',
-    accountType: (String(row['account_type'] || 'personal') as 'personal' | 'organization'),
+    platform,
+    accountType: String(row['account_type'] || 'personal') as SocialAccountType,
     platformAccountId: String(row['platform_account_id'] || ''),
     profileUrl: String(row['profile_url'] || ''),
     displayName: String(row['display_name'] || ''),
@@ -232,9 +291,106 @@ function mapAccountRow(row: Record<string, unknown>): SocialAccountSummary {
     status: String(row['status'] || 'disconnected') as SocialAccountSummary['status'],
     tokenExpiresAt: row['token_expires_at'] ? String(row['token_expires_at']) : null,
     hasRefreshToken: Boolean(row['encrypted_refresh_token']),
+    metadata,
+    parentAccountId: row['parent_account_id'] ? String(row['parent_account_id']) : null,
     createdAt: String(row['created_at'] || ''),
     updatedAt: String(row['updated_at'] || ''),
   };
+}
+
+async function upsertPlatformAccounts(
+  userId: string,
+  items: OAuthAccountUpsertItem[],
+  ipAddress: string,
+): Promise<string[]> {
+  const db = await getDb();
+  const now = new Date().toISOString();
+  const savedIds: string[] = [];
+
+  await db.transaction(async (tx) => {
+    for (const item of items) {
+      const expiresAt = item.expiresInSec
+        ? new Date(Date.now() + item.expiresInSec * 1000).toISOString()
+        : null;
+      const encAccess = encryptSecret(item.accessToken);
+      const encRefresh = item.refreshToken ? encryptSecret(item.refreshToken) : '';
+      const metadataJson = JSON.stringify(item.metadata || {});
+
+      const existing = await tx.get<{ id: string }>(
+        `SELECT id FROM social_accounts WHERE platform = ? AND platform_account_id = ?`,
+        [item.platform, item.platformAccountId],
+      );
+
+      let accountId = existing?.id;
+      if (accountId) {
+        await tx.run(
+          `UPDATE social_accounts
+           SET account_type = ?, profile_url = ?, display_name = ?, email = ?, avatar_url = ?,
+               encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?,
+               scopes = ?, metadata_json = ?, status = 'connected', connected_by = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            item.accountType,
+            item.profileUrl,
+            item.displayName,
+            item.email,
+            item.avatarUrl,
+            encAccess,
+            encRefresh || '',
+            expiresAt,
+            item.scopes,
+            metadataJson,
+            userId,
+            now,
+            accountId,
+          ],
+        );
+      } else {
+        accountId = crypto.randomUUID();
+        await tx.run(
+          `INSERT INTO social_accounts (
+             id, platform, account_type, platform_account_id, profile_url,
+             display_name, email, avatar_url, encrypted_access_token,
+             encrypted_refresh_token, token_expires_at, scopes, metadata_json, status,
+             connected_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', ?, ?, ?)`,
+          [
+            accountId,
+            item.platform,
+            item.accountType,
+            item.platformAccountId,
+            item.profileUrl,
+            item.displayName,
+            item.email,
+            item.avatarUrl,
+            encAccess,
+            encRefresh,
+            expiresAt,
+            item.scopes,
+            metadataJson,
+            userId,
+            now,
+            now,
+          ],
+        );
+      }
+      savedIds.push(accountId);
+    }
+  });
+
+  for (const item of items) {
+    await recordAuditLog({
+      actorId: userId,
+      actorEmail: item.email || '',
+      action: `${item.platform}.account_connected`,
+      resourceType: 'social_account',
+      resourceId: item.platformAccountId,
+      details: `Connected ${item.platform} account ${item.displayName} (${item.platformAccountId})`,
+      ipAddress,
+    });
+  }
+
+  return savedIds;
 }
 
 export async function createApp(): Promise<express.Express> {
@@ -565,8 +721,28 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --------------------------------------------------------------------------
-  // LinkedIn OAuth & Connected Accounts
+  // Multi-Platform Specs, OAuth & Connected Accounts
   // --------------------------------------------------------------------------
+  app.get('/api/platforms', requireAuth('view_workspace'), async (_req, res) => {
+    const db = await getDb();
+    const accountRows = await db.query<{ platform: string; status: string }>(
+      `SELECT platform, status FROM social_accounts`,
+    );
+    const platforms = ALL_SOCIAL_PLATFORMS.map((p) => {
+      const adapter = getPlatformAdapter(p);
+      const spec = PLATFORM_SPECS[p];
+      const matching = accountRows.filter((a) => a.platform === p);
+      return {
+        spec,
+        configured: adapter.isConfigured(),
+        redirectUri: getPlatformRedirectUri(p),
+        accountsCount: matching.length,
+        connectedCount: matching.filter((a) => a.status === 'connected').length,
+      };
+    });
+    res.json({ platforms });
+  });
+
   app.get('/api/linkedin/config', requireAuth('view_workspace'), async (_req, res) => {
     const settings = await loadAppSettings();
     res.json({
@@ -586,7 +762,10 @@ export async function createApp(): Promise<express.Express> {
       });
       return;
     }
-    const { state, nonce } = await createOAuthState(req.authUser!.id);
+    const { state, nonce } = await createOAuthState(req.authUser!.id, {
+      platform: 'linkedin',
+      redirectUri: getLinkedInRedirectUri(),
+    });
     res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_OPTIONS,
       maxAge: 10 * 60 * 1000,
@@ -595,7 +774,40 @@ export async function createApp(): Promise<express.Express> {
     res.json({ url });
   });
 
-  // Register both /auth/callback and /auth/callback/ per OAuth specification
+  app.get('/api/oauth/:platform/auth-url', requireAuth('manage_accounts'), async (req: AuthenticatedRequest, res) => {
+    const rawPlatform = String(req.params['platform'] || '');
+    if (!isValidSocialPlatform(rawPlatform)) {
+      res.status(400).json({ error: `Unsupported social platform: ${rawPlatform}` });
+      return;
+    }
+    const adapter = getPlatformAdapter(rawPlatform);
+    const spec = PLATFORM_SPECS[rawPlatform];
+    if (!adapter.isConfigured()) {
+      res.status(400).json({
+        error: `${spec.label} OAuth credentials are not configured yet. Configure them in Accounts & Setup -> Admin Settings.`,
+      });
+      return;
+    }
+
+    const redirectUri = getPlatformRedirectUri(rawPlatform);
+    const pkce = rawPlatform === 'tiktok' ? generatePkcePair() : undefined;
+    const { state, nonce } = await createOAuthState(req.authUser!.id, {
+      platform: rawPlatform,
+      codeVerifier: pkce?.codeVerifier,
+      redirectUri,
+    });
+    res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
+      ...STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+    const url = adapter.buildAuthorizeUrl({
+      state,
+      codeChallenge: pkce?.codeChallenge,
+    });
+    res.json({ url, redirectUri });
+  });
+
+  // Register both /auth/callback and /auth/callback/ per LinkedIn OAuth specification
   app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
     const errorParam = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
     const errorDesc =
@@ -611,89 +823,94 @@ export async function createApp(): Promise<express.Express> {
       res
         .status(400)
         .type('html')
-        .send(renderOAuthCallbackHtml(false, errorDesc || errorParam || 'Invalid or expired OAuth state'));
+        .send(renderOAuthCallbackHtml(false, errorDesc || errorParam || 'Invalid or expired OAuth state', 'LinkedIn', 'linkedin'));
       return;
     }
 
     try {
       const tokenData = await exchangeLinkedInCode(code);
       const profile = await fetchLinkedInMemberProfile(tokenData.access_token);
-      const db = await getDb();
-      const now = new Date().toISOString();
-      const expiresAt = new Date(Date.now() + tokenData.expires_in * 1000).toISOString();
-      const encAccess = encryptSecret(tokenData.access_token);
-      const encRefresh = tokenData.refresh_token ? encryptSecret(tokenData.refresh_token) : '';
-      const scopes = tokenData.scope || LINKEDIN_OAUTH_SCOPES.join(' ');
       const settings = await loadAppSettings();
-
-      const existing = await db.get<{ id: string }>(
-        `SELECT id FROM social_accounts WHERE platform = 'linkedin' AND platform_account_id = ?`,
-        [profile.sub],
+      await upsertPlatformAccounts(
+        stateCheck.userId,
+        [
+          {
+            platform: 'linkedin',
+            accountType: 'personal',
+            platformAccountId: profile.sub,
+            profileUrl: settings.target_linkedin_profile_url,
+            displayName: profile.name,
+            email: profile.email,
+            avatarUrl: profile.picture,
+            accessToken: tokenData.access_token,
+            refreshToken: tokenData.refresh_token || '',
+            expiresInSec: tokenData.expires_in,
+            scopes: tokenData.scope || LINKEDIN_OAUTH_SCOPES.join(' '),
+            metadata: {},
+          },
+        ],
+        getClientIp(req),
       );
-
-      let accountId = existing?.id;
-      if (accountId) {
-        await db.run(
-          `UPDATE social_accounts
-           SET display_name = ?, email = ?, avatar_url = ?, encrypted_access_token = ?,
-               encrypted_refresh_token = ?, token_expires_at = ?, scopes = ?,
-               status = 'connected', connected_by = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            profile.name,
-            profile.email,
-            profile.picture,
-            encAccess,
-            encRefresh,
-            expiresAt,
-            scopes,
-            stateCheck.userId,
-            now,
-            accountId,
-          ],
-        );
-      } else {
-        accountId = crypto.randomUUID();
-        await db.run(
-          `INSERT INTO social_accounts (
-             id, platform, account_type, platform_account_id, profile_url,
-             display_name, email, avatar_url, encrypted_access_token,
-             encrypted_refresh_token, token_expires_at, scopes, status,
-             connected_by, created_at, updated_at
-           ) VALUES (?, 'linkedin', 'personal', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'connected', ?, ?, ?)`,
-          [
-            accountId,
-            profile.sub,
-            settings.target_linkedin_profile_url,
-            profile.name,
-            profile.email,
-            profile.picture,
-            encAccess,
-            encRefresh,
-            expiresAt,
-            scopes,
-            stateCheck.userId,
-            now,
-            now,
-          ],
-        );
-      }
-
-      await recordAuditLog({
-        actorId: stateCheck.userId,
-        actorEmail: profile.email,
-        action: 'linkedin.account_connected',
-        resourceType: 'social_account',
-        resourceId: accountId,
-        details: `Connected LinkedIn member ${profile.name} (${profile.sub})`,
-        ipAddress: getClientIp(req),
-      });
-
-      res.type('html').send(renderOAuthCallbackHtml(true));
+      res.type('html').send(renderOAuthCallbackHtml(true, undefined, 'LinkedIn', 'linkedin'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'LinkedIn token exchange failed';
       console.error('LinkedIn OAuth callback error:', err);
-      res.status(500).type('html').send(renderOAuthCallbackHtml(false, msg));
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, msg, 'LinkedIn', 'linkedin'));
+    }
+  });
+
+  app.get(['/auth/callback/:platform', '/auth/callback/:platform/'], async (req, res) => {
+    const rawPlatform = String(req.params['platform'] || '');
+    if (!isValidSocialPlatform(rawPlatform)) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, `Unsupported platform: ${rawPlatform}`));
+      return;
+    }
+    const spec = PLATFORM_SPECS[rawPlatform];
+    const errorParam = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const errorDesc =
+      typeof req.query['error_description'] === 'string'
+        ? req.query['error_description']
+        : typeof req.query['error_message'] === 'string'
+          ? req.query['error_message']
+          : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = req.cookies?.[OAUTH_STATE_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
+
+    const stateCheck = await consumePlatformOAuthState(state, stateNonce, rawPlatform);
+    if (errorParam || !code || !stateCheck.valid || !stateCheck.userId) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            errorDesc || errorParam || 'Invalid or expired OAuth state',
+            spec.label,
+            rawPlatform,
+          ),
+        );
+      return;
+    }
+
+    try {
+      const adapter = getPlatformAdapter(rawPlatform);
+      const accountsToUpsert = await adapter.exchangeAuthorizationCode({
+        code,
+        codeVerifier: stateCheck.codeVerifier,
+        redirectUri: stateCheck.redirectUri || getPlatformRedirectUri(rawPlatform),
+      });
+      await upsertPlatformAccounts(stateCheck.userId, accountsToUpsert, getClientIp(req));
+      res.type('html').send(renderOAuthCallbackHtml(true, undefined, spec.label, rawPlatform));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `${spec.label} token exchange failed`;
+      console.error(`${spec.label} OAuth callback error:`, err);
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, msg, spec.label, rawPlatform));
     }
   });
 
@@ -702,7 +919,7 @@ export async function createApp(): Promise<express.Express> {
     const rows = await db.query<Record<string, unknown>>(
       `SELECT id, platform, account_type, platform_account_id, profile_url, display_name,
               email, avatar_url, encrypted_refresh_token, token_expires_at, scopes,
-              status, created_at, updated_at
+              metadata_json, parent_account_id, status, created_at, updated_at
        FROM social_accounts
        ORDER BY updated_at DESC`,
     );
@@ -715,8 +932,8 @@ export async function createApp(): Promise<express.Express> {
     async (req: AuthenticatedRequest, res) => {
       const accountId = String(req.params['id'] || '');
       const db = await getDb();
-      const account = await db.get<{ id: string; display_name: string }>(
-        'SELECT id, display_name FROM social_accounts WHERE id = ?',
+      const account = await db.get<{ id: string; platform: string; display_name: string }>(
+        'SELECT id, platform, display_name FROM social_accounts WHERE id = ?',
         [accountId],
       );
       if (!account) {
@@ -732,7 +949,7 @@ export async function createApp(): Promise<express.Express> {
       await recordAuditLog({
         actorId: req.authUser?.id,
         actorEmail: req.authUser?.email,
-        action: 'linkedin.account_disconnected',
+        action: `${account.platform || 'social'}.account_disconnected`,
         resourceType: 'social_account',
         resourceId: accountId,
         details: `Disconnected ${account.display_name}`,
@@ -755,12 +972,34 @@ export async function createApp(): Promise<express.Express> {
       countMap.set(r.status, Number(r.cnt));
     }
 
+    const platformStatusRows = await db.query<{ platform: string; status: string; cnt: number }>(
+      'SELECT platform, status, COUNT(*) as cnt FROM posts GROUP BY platform, status',
+    );
+
     const accountsRows = await db.query<Record<string, unknown>>(
       `SELECT id, platform, account_type, platform_account_id, profile_url, display_name,
               email, avatar_url, encrypted_refresh_token, token_expires_at, scopes,
-              status, created_at, updated_at
+              metadata_json, parent_account_id, status, created_at, updated_at
        FROM social_accounts ORDER BY updated_at DESC`,
     );
+    const mappedAccounts = accountsRows.map(mapAccountRow);
+
+    const platformBreakdown: PlatformBreakdownItem[] = ALL_SOCIAL_PLATFORMS.map((p) => {
+      const pAccounts = mappedAccounts.filter((a) => a.platform === p);
+      const countFor = (st: PostStatus) =>
+        platformStatusRows
+          .filter((r) => r.platform === p && r.status === st)
+          .reduce((acc, r) => acc + Number(r.cnt), 0);
+      return {
+        platform: p,
+        connectedAccounts: pAccounts.filter((a) => a.status === 'connected').length,
+        totalAccounts: pAccounts.length,
+        published: countFor('published'),
+        scheduled: countFor('scheduled'),
+        drafts: countFor('draft') + countFor('pending_approval') + countFor('approved'),
+        failed: countFor('failed'),
+      };
+    });
 
     const historyRows = await db.query<Record<string, unknown>>(
       'SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 8',
@@ -798,6 +1037,7 @@ export async function createApp(): Promise<express.Express> {
           (countMap.get('scheduled') ?? 0) +
           (countMap.get('draft') ?? 0) +
           (countMap.get('pending_approval') ?? 0) +
+          (countMap.get('approved') ?? 0) +
           (countMap.get('publishing') ?? 0) +
           (countMap.get('failed') ?? 0),
         published: countMap.get('published') ?? 0,
@@ -806,7 +1046,8 @@ export async function createApp(): Promise<express.Express> {
         pendingApproval: countMap.get('pending_approval') ?? 0,
         failed: countMap.get('failed') ?? 0,
       },
-      connectedAccounts: accountsRows.map(mapAccountRow),
+      platformBreakdown,
+      connectedAccounts: mappedAccounts,
       recentActivity: historyRows.map((r) => ({
         id: String(r['id']),
         postId: String(r['post_id']),
@@ -818,6 +1059,7 @@ export async function createApp(): Promise<express.Express> {
         articleTitle: String(r['article_title'] || ''),
         status: String(r['status']) as 'published' | 'failed',
         platformPostId: String(r['platform_post_id'] || ''),
+        platformUrl: String(r['platform_url'] || ''),
         errorDetails: String(r['error_details'] || ''),
         approvedBy: String(r['approved_by'] || ''),
         publishedAt: String(r['published_at'] || ''),
@@ -829,7 +1071,7 @@ export async function createApp(): Promise<express.Express> {
         totalAttempts,
         publishedLast7Days: Number(recentPubRow?.cnt ?? 0),
         articlesSynced: Number(articlesCountRow?.cnt ?? 0),
-        note: 'LinkedIn personal profile OAuth (w_member_social) provides post IDs and delivery status; impression analytics require LinkedIn Marketing Developer Platform organization permissions.',
+        note: 'Tracks real publishing attempts across LinkedIn, Facebook Pages, Instagram Business, YouTube Data v3, and TikTok Content Posting APIs using official platform identifiers and URLs.',
       },
     };
 
@@ -837,34 +1079,62 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --------------------------------------------------------------------------
-  // News+ Article Automation
+  // News+ Article Automation & Multi-Platform Distribution
   // --------------------------------------------------------------------------
   app.get('/api/articles', requireAuth('view_workspace'), async (_req, res) => {
     const db = await getDb();
-    const rows = await db.query<Record<string, unknown>>(
-      `SELECT a.*, p.id as linked_post_id
-       FROM news_articles a
-       LEFT JOIN posts p ON p.article_id = a.id AND p.status <> 'cancelled'
-       ORDER BY a.published_at DESC, a.fetched_at DESC
-       LIMIT 60`,
+    const articleRows = await db.query<Record<string, unknown>>(
+      `SELECT * FROM news_articles ORDER BY published_at DESC, fetched_at DESC LIMIT 60`,
     );
+    const postLinks = await db.query<{
+      id: string;
+      article_id: string;
+      platform: string;
+      status: string;
+      platform_url: string;
+    }>(
+      `SELECT id, article_id, platform, status, platform_url
+       FROM posts
+       WHERE article_id IS NOT NULL AND status <> 'cancelled'`,
+    );
+
+    const linksByArticle = new Map<string, ArticleLinkedPostRef[]>();
+    for (const row of postLinks) {
+      const list = linksByArticle.get(row.article_id) || [];
+      const platform: SocialPlatform = isValidSocialPlatform(row.platform)
+        ? row.platform
+        : 'linkedin';
+      list.push({
+        postId: row.id,
+        platform,
+        status: row.status as PostStatus,
+        platformUrl: row.platform_url || undefined,
+      });
+      linksByArticle.set(row.article_id, list);
+    }
+
     res.json({
-      articles: rows.map((r) => ({
-        id: String(r['id']),
-        externalId: String(r['external_id']),
-        title: String(r['title']),
-        articleUrl: String(r['article_url']),
-        originalUrl: String(r['original_url'] || ''),
-        summary: String(r['summary'] || ''),
-        imageUrl: String(r['image_url'] || ''),
-        category: String(r['category'] || ''),
-        region: String(r['region'] || ''),
-        publisherName: String(r['publisher_name'] || 'News+'),
-        publishedAt: r['published_at'] ? String(r['published_at']) : null,
-        fetchedAt: String(r['fetched_at'] || ''),
-        status: String(r['status'] || 'new') as 'new' | 'drafted' | 'ignored',
-        linkedPostId: r['linked_post_id'] ? String(r['linked_post_id']) : null,
-      })),
+      articles: articleRows.map((r) => {
+        const id = String(r['id']);
+        const linkedPosts = linksByArticle.get(id) || [];
+        return {
+          id,
+          externalId: String(r['external_id']),
+          title: String(r['title']),
+          articleUrl: String(r['article_url']),
+          originalUrl: String(r['original_url'] || ''),
+          summary: String(r['summary'] || ''),
+          imageUrl: String(r['image_url'] || ''),
+          category: String(r['category'] || ''),
+          region: String(r['region'] || ''),
+          publisherName: String(r['publisher_name'] || 'News+'),
+          publishedAt: r['published_at'] ? String(r['published_at']) : null,
+          fetchedAt: String(r['fetched_at'] || ''),
+          status: String(r['status'] || 'new') as 'new' | 'drafted' | 'ignored',
+          linkedPostId: linkedPosts[0]?.postId ?? null,
+          linkedPosts,
+        };
+      }),
     });
   });
 
@@ -896,6 +1166,9 @@ export async function createApp(): Promise<express.Express> {
     try {
       const articleId = String(req.params['id'] || '');
       const useAi = Boolean(req.body?.useAi);
+      const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
+        ? req.body.platform
+        : 'linkedin';
       if (useAi && !canUserPerform(req.authUser!.role, 'use_ai')) {
         res.status(403).json({ error: 'Not permitted to use AI generation.' });
         return;
@@ -905,12 +1178,49 @@ export async function createApp(): Promise<express.Express> {
         actorId: req.authUser!.id,
         actorEmail: req.authUser!.email,
         useAi,
+        platform,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         accountId: typeof req.body?.accountId === 'string' ? req.body.accountId : null,
       });
       res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create draft from article';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/articles/:id/distribute', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
+    try {
+      const articleId = String(req.params['id'] || '');
+      const useAi = Boolean(req.body?.useAi);
+      if (useAi && !canUserPerform(req.authUser!.role, 'use_ai')) {
+        res.status(403).json({ error: 'Not permitted to use AI generation.' });
+        return;
+      }
+      const rawPlatforms = Array.isArray(req.body?.platforms)
+        ? (req.body.platforms as unknown[]).filter(isValidSocialPlatform)
+        : [];
+      if (rawPlatforms.length === 0) {
+        res.status(400).json({ error: 'Select at least one valid target platform.' });
+        return;
+      }
+      const accountIdsByPlatform =
+        req.body?.accountIdsByPlatform && typeof req.body.accountIdsByPlatform === 'object'
+          ? (req.body.accountIdsByPlatform as Partial<Record<SocialPlatform, string>>)
+          : undefined;
+
+      const out = await distributeNewsArticleToPlatforms({
+        articleId,
+        platforms: rawPlatforms,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        useAi,
+        tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
+        accountIdsByPlatform,
+      });
+      res.status(201).json(out);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to distribute article across platforms';
       res.status(400).json({ error: msg });
     }
   });
@@ -944,16 +1254,66 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Please provide a topic or brief for AI generation.' });
       return;
     }
+    const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
+      ? req.body.platform
+      : 'linkedin';
     try {
-      const result = await generateTopicLinkedInPost({
+      const result = await generatePlatformTopicPost({
         topic,
+        platform,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         audience: typeof req.body?.audience === 'string' ? req.body.audience : undefined,
         includeUrl: typeof req.body?.includeUrl === 'string' ? req.body.includeUrl : undefined,
       });
-      res.json({ content: result.content, hashtags: normalizeHashtags(result.hashtags) });
+      res.json({
+        title: result.title,
+        content: result.content,
+        hashtags: normalizeHashtags(result.hashtags),
+        platform,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Gemini AI generation failed';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/ai/generate-multi', requireAuth('use_ai'), async (req: AuthenticatedRequest, res) => {
+    const limit = checkRateLimit(`ai:${req.authUser!.id}`, 15, 60_000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: `AI rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+      return;
+    }
+    const topic = String(req.body?.topic || '').trim();
+    const platforms = Array.isArray(req.body?.platforms)
+      ? (req.body.platforms as unknown[]).filter(isValidSocialPlatform)
+      : [];
+    if (!topic) {
+      res.status(400).json({ error: 'Provide a topic or brief for multi-platform AI generation.' });
+      return;
+    }
+    if (platforms.length === 0) {
+      res.status(400).json({ error: 'Select at least one target platform.' });
+      return;
+    }
+    try {
+      const rawDrafts = await generateMultiPlatformArticleDrafts({
+        platforms,
+        title: topic.slice(0, 120),
+        summary: topic,
+        articleUrl: typeof req.body?.includeUrl === 'string' ? req.body.includeUrl : '',
+        tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
+      });
+      const drafts: Record<string, { title: string; content: string; hashtags: string[] }> = {};
+      for (const p of platforms) {
+        drafts[p] = {
+          title: rawDrafts[p].title,
+          content: rawDrafts[p].content,
+          hashtags: normalizeHashtags(rawDrafts[p].hashtags),
+        };
+      }
+      res.json({ drafts });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Multi-platform AI generation failed';
       res.status(500).json({ error: msg });
     }
   });
@@ -966,6 +1326,9 @@ export async function createApp(): Promise<express.Express> {
     }
     const content = String(req.body?.content || '').trim();
     const mode = String(req.body?.mode || 'improve') as 'rewrite' | 'shorten' | 'improve' | 'hashtags';
+    const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
+      ? req.body.platform
+      : 'linkedin';
     if (!content) {
       res.status(400).json({ error: 'Post content is required before transforming.' });
       return;
@@ -978,6 +1341,7 @@ export async function createApp(): Promise<express.Express> {
       const result = await transformPostContent({
         content,
         mode,
+        platform,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
       });
       res.json({ content: result.content, hashtags: normalizeHashtags(result.hashtags) });
@@ -988,13 +1352,13 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --------------------------------------------------------------------------
-  // Image Uploads (Local Confinement)
+  // Image & Video Media Uploads (Local Confinement + Signed Public Fetch URLs)
   // --------------------------------------------------------------------------
   app.post('/api/uploads', requireAuth('create_post'), async (req, res) => {
     const dataUrl = String(req.body?.dataUrl || '');
     const match = /^data:(image\/(?:jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
-      res.status(400).json({ error: 'Invalid image payload. LinkedIn Images API supports JPEG, PNG, and GIF.' });
+      res.status(400).json({ error: 'Invalid image payload. Supported image formats: JPEG, PNG, and GIF.' });
       return;
     }
     const mime = match[1];
@@ -1016,8 +1380,109 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     fs.writeFileSync(targetPath, buffer);
-    res.status(201).json({ url: `/api/uploads/${filename}` });
+    res.status(201).json({
+      url: `/api/uploads/${filename}`,
+      kind: 'image',
+      mimeType: mime === 'image/jpg' ? 'image/jpeg' : mime,
+      fileName: filename,
+      sizeBytes: buffer.byteLength,
+    });
   });
+
+  app.post(
+    '/api/uploads/media',
+    requireAuth('create_post'),
+    express.raw({
+      type: [
+        'video/mp4',
+        'video/quicktime',
+        'video/webm',
+        'image/jpeg',
+        'image/png',
+        'image/gif',
+        'image/webp',
+        'application/octet-stream',
+      ],
+      limit: '250mb',
+    }),
+    (req, res) => {
+      const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buffer.byteLength === 0 || buffer.byteLength > 250 * 1024 * 1024) {
+        res.status(400).json({ error: 'Media file must be between 1 byte and 250 MB.' });
+        return;
+      }
+
+      const rawHeaderMime = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const rawFileNameHeader = String(req.headers['x-file-name'] || '');
+      let originalFileName = 'media';
+      try {
+        originalFileName = decodeURIComponent(rawFileNameHeader) || 'media';
+      } catch {
+        originalFileName = rawFileNameHeader || 'media';
+      }
+      const extFromName = path.extname(originalFileName).toLowerCase();
+
+      const mimeToExt: Record<string, string> = {
+        'video/mp4': '.mp4',
+        'video/quicktime': '.mov',
+        'video/webm': '.webm',
+        'image/jpeg': '.jpg',
+        'image/png': '.png',
+        'image/gif': '.gif',
+        'image/webp': '.webp',
+      };
+      const allowedExts = new Set(['.mp4', '.mov', '.webm', '.jpg', '.jpeg', '.png', '.gif', '.webp']);
+
+      let ext = mimeToExt[rawHeaderMime] || '';
+      if (!ext && allowedExts.has(extFromName)) {
+        ext = extFromName === '.jpeg' ? '.jpg' : extFromName;
+      }
+      if (!ext) {
+        res.status(400).json({
+          error:
+            'Unsupported media format. Upload MP4, MOV, WebM video or JPEG, PNG, GIF, WebP image.',
+        });
+        return;
+      }
+
+      const filename = `${crypto.randomUUID()}${ext}`;
+      const uploadsDir = getUploadsDir();
+      const targetPath = path.resolve(uploadsDir, filename);
+      if (!targetPath.startsWith(uploadsDir + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload path.' });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buffer);
+      const resolvedMime =
+        rawHeaderMime !== 'application/octet-stream' && mimeToExt[rawHeaderMime]
+          ? rawHeaderMime
+          : ext === '.mp4'
+            ? 'video/mp4'
+            : ext === '.mov'
+              ? 'video/quicktime'
+              : ext === '.webm'
+                ? 'video/webm'
+                : ext === '.png'
+                  ? 'image/png'
+                  : ext === '.gif'
+                    ? 'image/gif'
+                    : ext === '.webp'
+                      ? 'image/webp'
+                      : 'image/jpeg';
+
+      res.status(201).json({
+        url: `/api/uploads/${filename}`,
+        kind: inferMediaKind(filename, resolvedMime),
+        mimeType: resolvedMime,
+        fileName: originalFileName.slice(0, 120),
+        sizeBytes: buffer.byteLength,
+      });
+    },
+  );
 
   app.get('/api/uploads/:filename', requireAuth('view_workspace'), (req, res) => {
     const filename = String(req.params['filename'] || '');
@@ -1028,11 +1493,30 @@ export async function createApp(): Promise<express.Express> {
     const uploadsDir = getUploadsDir();
     const resolved = path.resolve(uploadsDir, filename);
     if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Image not found' });
+      res.status(404).json({ error: 'Media file not found' });
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.sendFile(resolved);
+  });
+
+  app.get('/api/media/public/:filename', (req, res) => {
+    const filename = String(req.params['filename'] || '');
+    const exp = typeof req.query['exp'] === 'string' ? req.query['exp'] : undefined;
+    const sig = typeof req.query['sig'] === 'string' ? req.query['sig'] : undefined;
+    if (!/^[a-zA-Z0-9._-]+$/.test(filename) || !verifySignedMediaToken(filename, exp, sig)) {
+      res.status(403).json({ error: 'Invalid or expired signed media URL' });
+      return;
+    }
+    const uploadsDir = getUploadsDir();
+    const resolved = path.resolve(uploadsDir, filename);
+    if (!resolved.startsWith(uploadsDir + path.sep) || !fs.existsSync(resolved)) {
+      res.status(404).json({ error: 'Media file not found' });
+      return;
+    }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=900');
     res.sendFile(resolved);
   });
 
@@ -1041,22 +1525,31 @@ export async function createApp(): Promise<express.Express> {
   // --------------------------------------------------------------------------
   app.get('/api/posts', requireAuth('view_workspace'), async (req, res) => {
     const statusFilter = typeof req.query['status'] === 'string' ? req.query['status'] : undefined;
+    const platformFilter =
+      typeof req.query['platform'] === 'string' && isValidSocialPlatform(req.query['platform'])
+        ? req.query['platform']
+        : undefined;
     const db = await getDb();
-    const rows = statusFilter
-      ? await db.query<Record<string, unknown>>(
-          `SELECT p.*, sa.display_name as account_name
-           FROM posts p
-           LEFT JOIN social_accounts sa ON sa.id = p.account_id
-           WHERE p.status = ?
-           ORDER BY p.updated_at DESC`,
-          [statusFilter],
-        )
-      : await db.query<Record<string, unknown>>(
-          `SELECT p.*, sa.display_name as account_name
-           FROM posts p
-           LEFT JOIN social_accounts sa ON sa.id = p.account_id
-           ORDER BY p.updated_at DESC`,
-        );
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (statusFilter) {
+      conditions.push('p.status = ?');
+      params.push(statusFilter);
+    }
+    if (platformFilter) {
+      conditions.push('p.platform = ?');
+      params.push(platformFilter);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT p.*, sa.display_name as account_name
+       FROM posts p
+       LEFT JOIN social_accounts sa ON sa.id = p.account_id
+       ${whereClause}
+       ORDER BY p.updated_at DESC`,
+      params,
+    );
     res.json({ posts: rows.map(mapPostRow) });
   });
 
@@ -1066,22 +1559,48 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Post content cannot be empty.' });
       return;
     }
+    const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
+      ? req.body.platform
+      : 'linkedin';
     const title = String(req.body?.title || '').trim();
     const hashtags = normalizeHashtags(Array.isArray(req.body?.hashtags) ? req.body.hashtags : []);
     const rawMediaUrls = Array.isArray(req.body?.mediaUrls)
-      ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 20)
+      ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 35)
       : [];
+    const rawMediaItems = Array.isArray(req.body?.mediaItems)
+      ? (req.body.mediaItems as PostMediaItem[]).slice(0, 35)
+      : [];
+
     let mediaUrls: string[];
+    let sanitizedMediaItems: PostMediaItem[];
     let articleUrl: string;
     let articleImageUrl: string;
     try {
       mediaUrls = rawMediaUrls.map((u) => (u.startsWith('/api/uploads/') ? u : sanitizeSafeHttpUrl(u)));
+      sanitizedMediaItems = rawMediaItems
+        .filter((item) => item && typeof item.url === 'string' && item.url.trim())
+        .map((item) => ({
+          ...item,
+          url: item.url.startsWith('/api/uploads/') ? item.url : sanitizeSafeHttpUrl(item.url),
+        }));
       articleUrl = sanitizeSafeHttpUrl(String(req.body?.articleUrl || ''));
       articleImageUrl = sanitizeSafeHttpUrl(String(req.body?.articleImageUrl || ''));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL' });
       return;
     }
+
+    const mediaItems = normalizeMediaItems(mediaUrls, sanitizedMediaItems);
+    const mergedMediaUrls = mediaItems.map((m) => m.url);
+    const platformConfig =
+      req.body?.platformConfig && typeof req.body.platformConfig === 'object'
+        ? (req.body.platformConfig as PlatformPostConfig)
+        : {};
+    const distributionGroupId =
+      typeof req.body?.distributionGroupId === 'string' && req.body.distributionGroupId
+        ? req.body.distributionGroupId
+        : '';
+
     const articleId = typeof req.body?.articleId === 'string' && req.body.articleId ? req.body.articleId : null;
     const articleTitle = String(req.body?.articleTitle || '').trim();
     const articleSummary = String(req.body?.articleSummary || '').trim();
@@ -1089,14 +1608,33 @@ export async function createApp(): Promise<express.Express> {
     const aiGenerated = Boolean(req.body?.aiGenerated);
     const submitForApproval = Boolean(req.body?.submitForApproval);
 
+    if (submitForApproval) {
+      const check = validatePostForPlatform({
+        platform,
+        title,
+        content,
+        hashtags,
+        mediaItems,
+        articleUrl,
+        platformConfig,
+      });
+      if (!check.ok) {
+        res.status(400).json({ error: check.reason });
+        return;
+      }
+    }
+
     const db = await getDb();
     if (articleId) {
       const existing = await db.get<{ id: string }>(
-        `SELECT id FROM posts WHERE article_id = ? AND status <> 'cancelled' LIMIT 1`,
-        [articleId],
+        `SELECT id FROM posts WHERE article_id = ? AND platform = ? AND status <> 'cancelled' LIMIT 1`,
+        [articleId, platform],
       );
       if (existing) {
-        res.status(409).json({ error: 'A post already exists for this News+ article.', existingPostId: existing.id });
+        res.status(409).json({
+          error: `A ${PLATFORM_SPECS[platform].label} post already exists for this News+ article.`,
+          existingPostId: existing.id,
+        });
         return;
       }
     }
@@ -1110,23 +1648,28 @@ export async function createApp(): Promise<express.Express> {
 
     await db.run(
       `INSERT INTO posts (
-         id, title, content, hashtags_json, media_urls_json, article_id,
+         id, title, content, hashtags_json, media_urls_json, media_items_json,
+         platform_config_json, distribution_group_id, article_id,
          article_url, article_title, article_summary, article_image_url,
          account_id, platform, status, ai_generated, approval_required,
          idempotency_key, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'linkedin', ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         postId,
         title,
         content,
         JSON.stringify(hashtags),
-        JSON.stringify(mediaUrls),
+        JSON.stringify(mergedMediaUrls),
+        JSON.stringify(mediaItems),
+        JSON.stringify(platformConfig),
+        distributionGroupId,
         articleId,
         articleUrl,
         articleTitle,
         articleSummary,
         articleImageUrl,
         accountId,
+        platform,
         status,
         aiGenerated ? 1 : 0,
         approvalRequired ? 1 : 0,
@@ -1143,7 +1686,7 @@ export async function createApp(): Promise<express.Express> {
       action: 'post.created',
       resourceType: 'post',
       resourceId: postId,
-      details: `status=${status}`,
+      details: `platform=${platform}, status=${status}`,
       ipAddress: getClientIp(req),
     });
 
@@ -1168,6 +1711,13 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
 
+    const existingPlatform: SocialPlatform = isValidSocialPlatform(existing['platform'])
+      ? existing['platform']
+      : 'linkedin';
+    const nextPlatform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
+      ? req.body.platform
+      : existingPlatform;
+
     const nextContent =
       typeof req.body?.content === 'string' ? req.body.content.trim() : String(existing['content']);
     if (!nextContent) {
@@ -1180,12 +1730,25 @@ export async function createApp(): Promise<express.Express> {
       ? normalizeHashtags(req.body.hashtags)
       : (JSON.parse(String(existing['hashtags_json'] || '[]')) as string[]);
     const rawNextMedia = Array.isArray(req.body?.mediaUrls)
-      ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 20)
+      ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 35)
       : (JSON.parse(String(existing['media_urls_json'] || '[]')) as string[]);
+    const rawNextMediaItems = Array.isArray(req.body?.mediaItems)
+      ? (req.body.mediaItems as PostMediaItem[]).slice(0, 35)
+      : (JSON.parse(String(existing['media_items_json'] || '[]')) as PostMediaItem[]);
+
     let nextMedia: string[];
+    let nextMediaItems: PostMediaItem[];
     let nextArticleUrl: string;
     try {
       nextMedia = rawNextMedia.map((u) => (u.startsWith('/api/uploads/') ? u : sanitizeSafeHttpUrl(u)));
+      const cleanItems = rawNextMediaItems
+        .filter((item) => item && typeof item.url === 'string' && item.url.trim())
+        .map((item) => ({
+          ...item,
+          url: item.url.startsWith('/api/uploads/') ? item.url : sanitizeSafeHttpUrl(item.url),
+        }));
+      nextMediaItems = normalizeMediaItems(nextMedia, cleanItems);
+      nextMedia = nextMediaItems.map((m) => m.url);
       nextArticleUrl =
         typeof req.body?.articleUrl === 'string'
           ? sanitizeSafeHttpUrl(req.body.articleUrl)
@@ -1194,6 +1757,12 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL' });
       return;
     }
+
+    const nextPlatformConfig =
+      req.body?.platformConfig && typeof req.body.platformConfig === 'object'
+        ? (req.body.platformConfig as PlatformPostConfig)
+        : (JSON.parse(String(existing['platform_config_json'] || '{}')) as PlatformPostConfig);
+
     const nextAccountId =
       req.body?.accountId !== undefined
         ? req.body.accountId
@@ -1208,9 +1777,11 @@ export async function createApp(): Promise<express.Express> {
         : Boolean(existing['ai_generated']);
 
     const contentChanged =
+      nextPlatform !== existingPlatform ||
       nextContent !== String(existing['content']) ||
       JSON.stringify(nextHashtags) !== String(existing['hashtags_json']) ||
       JSON.stringify(nextMedia) !== String(existing['media_urls_json']) ||
+      JSON.stringify(nextPlatformConfig) !== String(existing['platform_config_json'] || '{}') ||
       nextArticleUrl !== String(existing['article_url'] || '');
 
     const transition = resolvePostStatusAfterEdit(currentStatus, contentChanged);
@@ -1218,15 +1789,19 @@ export async function createApp(): Promise<express.Express> {
 
     await db.run(
       `UPDATE posts
-       SET title = ?, content = ?, hashtags_json = ?, media_urls_json = ?, article_url = ?,
+       SET platform = ?, title = ?, content = ?, hashtags_json = ?, media_urls_json = ?,
+           media_items_json = ?, platform_config_json = ?, article_url = ?,
            account_id = ?, ai_generated = ?, status = ?,
            approved_by = ?, approved_at = ?, updated_at = ?
        WHERE id = ?`,
       [
+        nextPlatform,
         nextTitle,
         nextContent,
         JSON.stringify(nextHashtags),
         JSON.stringify(nextMedia),
+        JSON.stringify(nextMediaItems),
+        JSON.stringify(nextPlatformConfig),
         nextArticleUrl,
         nextAccountId,
         nextAi ? 1 : 0,
@@ -1244,7 +1819,7 @@ export async function createApp(): Promise<express.Express> {
       action: 'post.updated',
       resourceType: 'post',
       resourceId: postId,
-      details: transition.clearApproval ? 'Approval cleared after edit' : 'Updated draft',
+      details: transition.clearApproval ? 'Approval cleared after edit' : `Updated ${nextPlatform} draft`,
       ipAddress: getClientIp(req),
     });
 
@@ -1258,6 +1833,26 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/posts/:id/submit', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
     const postId = String(req.params['id'] || '');
     const db = await getDb();
+    const row = await db.get<Record<string, unknown>>('SELECT * FROM posts WHERE id = ?', [postId]);
+    if (!row) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const post = mapPostRow(row);
+    const platformCheck = validatePostForPlatform({
+      platform: post.platform,
+      title: post.title,
+      content: post.content,
+      hashtags: post.hashtags,
+      mediaItems: post.mediaItems || [],
+      articleUrl: post.articleUrl,
+      platformConfig: post.platformConfig,
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
+      return;
+    }
+
     await db.run(
       `UPDATE posts SET status = 'pending_approval', updated_at = ? WHERE id = ? AND status IN ('draft', 'failed')`,
       [new Date().toISOString(), postId],
@@ -1276,20 +1871,32 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/posts/:id/approve', requireAuth('approve_post'), async (req: AuthenticatedRequest, res) => {
     const postId = String(req.params['id'] || '');
     const db = await getDb();
-    const post = await db.get<{ status: PostStatus; scheduled_at: string | null }>(
-      'SELECT status, scheduled_at FROM posts WHERE id = ?',
-      [postId],
-    );
-    if (!post) {
+    const row = await db.get<Record<string, unknown>>('SELECT * FROM posts WHERE id = ?', [postId]);
+    if (!row) {
       res.status(404).json({ error: 'Post not found.' });
       return;
     }
-    if (post.status === 'published' || post.status === 'publishing') {
+    const mapped = mapPostRow(row);
+    if (mapped.status === 'published' || mapped.status === 'publishing') {
       res.status(400).json({ error: 'Post is already published.' });
       return;
     }
+    const platformCheck = validatePostForPlatform({
+      platform: mapped.platform,
+      title: mapped.title,
+      content: mapped.content,
+      hashtags: mapped.hashtags,
+      mediaItems: mapped.mediaItems || [],
+      articleUrl: mapped.articleUrl,
+      platformConfig: mapped.platformConfig,
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
+      return;
+    }
+
     const now = new Date().toISOString();
-    const nextStatus: PostStatus = post.scheduled_at ? 'scheduled' : 'approved';
+    const nextStatus: PostStatus = mapped.scheduledAt ? 'scheduled' : 'approved';
     await db.run(
       `UPDATE posts SET status = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`,
       [nextStatus, req.authUser!.email, now, now, postId],
@@ -1300,7 +1907,7 @@ export async function createApp(): Promise<express.Express> {
       action: 'post.approved',
       resourceType: 'post',
       resourceId: postId,
-      details: `Approved by ${req.authUser!.email}`,
+      details: `Approved ${mapped.platform} post by ${req.authUser!.email}`,
       ipAddress: getClientIp(req),
     });
     const updated = await db.get<Record<string, unknown>>(
@@ -1340,32 +1947,38 @@ export async function createApp(): Promise<express.Express> {
     }
 
     const db = await getDb();
-    const post = await db.get<{
-      ai_generated: number | boolean;
-      approval_required: number | boolean;
-      approved_by: string | null;
-      approved_at: string | null;
-      status: PostStatus;
-    }>('SELECT ai_generated, approval_required, approved_by, approved_at, status FROM posts WHERE id = ?', [
-      postId,
-    ]);
-    if (!post) {
+    const row = await db.get<Record<string, unknown>>('SELECT * FROM posts WHERE id = ?', [postId]);
+    if (!row) {
       res.status(404).json({ error: 'Post not found.' });
       return;
     }
+    const mapped = mapPostRow(row);
     const settings = await loadAppSettings();
     const check = validateApprovalForPublish(
       {
-        aiGenerated: Boolean(post.ai_generated),
-        approvalRequired: Boolean(post.approval_required),
-        approvedBy: post.approved_by,
-        approvedAt: post.approved_at,
-        status: post.status,
+        aiGenerated: mapped.aiGenerated,
+        approvalRequired: mapped.approvalRequired,
+        approvedBy: mapped.approvedBy,
+        approvedAt: mapped.approvedAt,
+        status: mapped.status,
       },
       settings,
     );
     if (!check.ok) {
       res.status(400).json({ error: check.reason });
+      return;
+    }
+    const platformCheck = validatePostForPlatform({
+      platform: mapped.platform,
+      title: mapped.title,
+      content: mapped.content,
+      hashtags: mapped.hashtags,
+      mediaItems: mapped.mediaItems || [],
+      articleUrl: mapped.articleUrl,
+      platformConfig: mapped.platformConfig,
+    });
+    if (!platformCheck.ok) {
+      res.status(400).json({ error: platformCheck.reason });
       return;
     }
 
@@ -1380,7 +1993,7 @@ export async function createApp(): Promise<express.Express> {
       action: 'post.scheduled',
       resourceType: 'post',
       resourceId: postId,
-      details: `Scheduled for ${parsedDate.toISOString()}`,
+      details: `Scheduled ${mapped.platform} for ${parsedDate.toISOString()}`,
       ipAddress: getClientIp(req),
     });
     const updated = await db.get<Record<string, unknown>>(
@@ -1451,11 +2064,20 @@ export async function createApp(): Promise<express.Express> {
   // --------------------------------------------------------------------------
   // Publishing History, Audit Logs, Settings
   // --------------------------------------------------------------------------
-  app.get('/api/history', requireAuth('view_workspace'), async (_req, res) => {
+  app.get('/api/history', requireAuth('view_workspace'), async (req, res) => {
+    const platformFilter =
+      typeof req.query['platform'] === 'string' && isValidSocialPlatform(req.query['platform'])
+        ? req.query['platform']
+        : undefined;
     const db = await getDb();
-    const rows = await db.query<Record<string, unknown>>(
-      'SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 200',
-    );
+    const rows = platformFilter
+      ? await db.query<Record<string, unknown>>(
+          'SELECT * FROM publishing_history WHERE platform = ? ORDER BY published_at DESC LIMIT 200',
+          [platformFilter],
+        )
+      : await db.query<Record<string, unknown>>(
+          'SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 200',
+        );
     res.json({
       history: rows.map((r) => ({
         id: String(r['id']),
@@ -1468,6 +2090,7 @@ export async function createApp(): Promise<express.Express> {
         articleTitle: String(r['article_title'] || ''),
         status: String(r['status']) as 'published' | 'failed',
         platformPostId: String(r['platform_post_id'] || ''),
+        platformUrl: String(r['platform_url'] || ''),
         errorDetails: String(r['error_details'] || ''),
         approvedBy: String(r['approved_by'] || ''),
         publishedAt: String(r['published_at'] || ''),
@@ -1720,6 +2343,30 @@ export async function createApp(): Promise<express.Express> {
       const diagnostic = await testNewsPlusConnection(
         { id: req.authUser!.id, email: req.authUser!.email },
         overrideBaseUrl,
+        getClientIp(req),
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    },
+  );
+
+  app.post(
+    '/api/admin/test/:platform',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const rawPlatform = String(req.params['platform'] || '');
+      if (!isValidSocialPlatform(rawPlatform)) {
+        res.status(404).json({ error: `Unsupported diagnostic target: ${rawPlatform}` });
+        return;
+      }
+      const limit = checkRateLimit(`test-${rawPlatform}:${req.authUser!.id}`, 20, 60_000);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const diagnostic = await testPlatformConnection(
+        rawPlatform,
+        { id: req.authUser!.id, email: req.authUser!.email },
         getClientIp(req),
       );
       const payload = await getAdminSettingsPayload();

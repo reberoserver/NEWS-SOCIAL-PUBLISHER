@@ -1,4 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { getPlatformSpec } from '../shared/platforms.ts';
+import type { SocialPlatform } from '../shared/types.ts';
 import { getEffectiveGeminiApiKey } from './runtimeConfig.ts';
 
 export const GEMINI_MODEL_NAME = 'gemini-4-hydrogen';
@@ -13,12 +15,27 @@ function getAiClient(overrideApiKey?: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 10000,
+      timeout: 15000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+function getPlatformPromptGuidelines(platform: SocialPlatform): string {
+  switch (platform) {
+    case 'linkedin':
+      return 'LinkedIn: executive analytical commentary (600–1,400 chars), crisp hook, short paragraphs, 3–5 professional hashtags, include full canonical URL if provided.';
+    case 'facebook':
+      return 'Facebook Page: conversational newsroom summary (200–650 chars) inviting thoughtful discussion, 2–3 hashtags, include the article URL cleanly.';
+    case 'instagram':
+      return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250–900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6–10 relevant hashtags.';
+    case 'youtube':
+      return 'YouTube Video/Shorts: catchy factual Video Title (<= 90 chars), informative video description (300–1,200 chars) with key points, News+ URL reference, and 4–6 hashtags.';
+    case 'tiktok':
+      return 'TikTok Short Video/Photo Carousel: high-retention spoken/visual hook in first sentence, short punchy caption under 350 chars, 4–6 discovery hashtags, video title under 80 chars.';
+  }
 }
 
 export async function pingGeminiConnection(overrideApiKey?: string): Promise<{
@@ -61,6 +78,73 @@ export async function pingGeminiConnection(overrideApiKey?: string): Promise<{
   };
 }
 
+export async function generatePlatformDraftFromArticle(input: {
+  platform: SocialPlatform;
+  title: string;
+  summary: string;
+  articleUrl: string;
+  category?: string;
+  region?: string;
+  publisherName?: string;
+  tone?: string;
+}): Promise<{ title: string; content: string; hashtags: string[] }> {
+  const ai = getAiClient();
+  const spec = getPlatformSpec(input.platform);
+  const prompt = [
+    `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
+    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
+    `Tone: ${input.tone || 'editorial executive insight'}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || 'No summary provided.'}`,
+    `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`,
+  ].join('\n');
+
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction:
+        'You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.',
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: {
+            type: Type.STRING,
+            description: 'Short headline or video title suitable for this platform.',
+          },
+          content: {
+            type: Type.STRING,
+            description: 'Platform-formatted post body / caption.',
+          },
+          hashtags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Relevant hashtags without spaces.',
+          },
+        },
+        required: ['title', 'content', 'hashtags'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    title?: string;
+    content?: string;
+    hashtags?: string[];
+  };
+  if (!parsed.content) {
+    throw new Error(`Gemini returned an empty ${spec.label} draft.`);
+  }
+  return {
+    title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
+    content: parsed.content.trim(),
+    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
+  };
+}
+
 export async function generateLinkedInDraftFromArticle(input: {
   title: string;
   summary: string;
@@ -70,19 +154,35 @@ export async function generateLinkedInDraftFromArticle(input: {
   publisherName?: string;
   tone?: string;
 }): Promise<{ content: string; hashtags: string[] }> {
+  const res = await generatePlatformDraftFromArticle({ ...input, platform: 'linkedin' });
+  return { content: res.content, hashtags: res.hashtags };
+}
+
+export async function generateMultiPlatformArticleDrafts(input: {
+  platforms: SocialPlatform[];
+  title: string;
+  summary: string;
+  articleUrl: string;
+  category?: string;
+  region?: string;
+  publisherName?: string;
+  tone?: string;
+}): Promise<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> {
   const ai = getAiClient();
+  const uniquePlatforms = Array.from(new Set(input.platforms));
+  const platformRules = uniquePlatforms
+    .map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`)
+    .join('\n');
+
   const prompt = [
-    `Write an authoritative, engaging LinkedIn post for Julius Musoni / News+ based on this news article.`,
-    `Tone: ${input.tone || 'editorial executive insight'}.`,
+    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(', ')}.`,
+    `Tone: ${input.tone || 'editorial insight'}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || 'No summary provided.'}`,
     `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
-    `Canonical News+ Link (MUST include in the post text): ${input.articleUrl}`,
-    `Requirements:`,
-    `- Strong opening hook (1-2 lines, no emojis overload, zero clickbait).`,
-    `- Concise analytical takeaway in 2 short paragraphs.`,
-    `- Clear call-to-action with the News+ article URL included verbatim.`,
-    `- Provide 3-5 relevant LinkedIn hashtags separately in the hashtags array.`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Per-Platform Formatting Rules:`,
+    platformRules,
   ].join('\n');
 
   const response = await ai.models.generateContent({
@@ -90,34 +190,111 @@ export async function generateLinkedInDraftFromArticle(input: {
     contents: prompt,
     config: {
       systemInstruction:
-        'You are a senior digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write crisp, factual, high-signal LinkedIn posts without hype or hallucinated claims.',
+        'You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
         properties: {
-          content: {
-            type: Type.STRING,
-            description: 'The LinkedIn post body text including the News+ URL.',
-          },
-          hashtags: {
+          drafts: {
             type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '3 to 5 relevant hashtags without spaces.',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                platform: { type: Type.STRING },
+                title: { type: Type.STRING },
+                content: { type: Type.STRING },
+                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['platform', 'title', 'content', 'hashtags'],
+            },
           },
         },
-        required: ['content', 'hashtags'],
+        required: ['drafts'],
       },
     },
   });
 
   const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    drafts?: Array<{
+      platform?: string;
+      title?: string;
+      content?: string;
+      hashtags?: string[];
+    }>;
+  };
+
+  const out = {} as Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>;
+  for (const item of parsed.drafts || []) {
+    const p = item.platform as SocialPlatform;
+    if (uniquePlatforms.includes(p) && item.content) {
+      const spec = getPlatformSpec(p);
+      out[p] = {
+        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
+        content: item.content.trim(),
+        hashtags: Array.isArray(item.hashtags) ? item.hashtags : [],
+      };
+    }
+  }
+
+  for (const p of uniquePlatforms) {
+    if (!out[p]) {
+      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
+    }
+  }
+  return out;
+}
+
+export async function generatePlatformTopicPost(input: {
+  topic: string;
+  platform: SocialPlatform;
+  tone?: string;
+  audience?: string;
+  includeUrl?: string;
+}): Promise<{ title: string; content: string; hashtags: string[] }> {
+  const ai = getAiClient();
+  const spec = getPlatformSpec(input.platform);
+  const prompt = [
+    `Create a ${spec.label} post on the following topic:`,
+    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
+    `Topic / Brief: ${input.topic}`,
+    `Tone: ${input.tone || 'Executive & analytical'}`,
+    `Target Audience: ${input.audience || 'Media leaders, founders, and East African professionals'}`,
+    input.includeUrl ? `Reference Link: ${input.includeUrl}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: `You are a senior ${spec.label} editorial strategist for Rebero Incorporated Tech Ltd. Produce authentic, high-signal copy under ${spec.maxCaptionLength} characters.`,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: { type: Type.STRING },
+          content: { type: Type.STRING },
+          hashtags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+        required: ['title', 'content', 'hashtags'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+    title?: string;
     content?: string;
     hashtags?: string[];
   };
   if (!parsed.content) {
-    throw new Error('Gemini returned an empty post draft.');
+    throw new Error('Gemini returned an empty post.');
   }
   return {
+    title: (parsed.title || input.topic.slice(0, spec.maxTitleLength)).trim(),
     content: parsed.content.trim(),
     hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
   };
@@ -129,70 +306,32 @@ export async function generateTopicLinkedInPost(input: {
   audience?: string;
   includeUrl?: string;
 }): Promise<{ content: string; hashtags: string[] }> {
-  const ai = getAiClient();
-  const prompt = [
-    `Create a LinkedIn post on the following topic:`,
-    `Topic / Brief: ${input.topic}`,
-    `Tone: ${input.tone || 'Executive & analytical'}`,
-    `Target Audience: ${input.audience || 'Media leaders, founders, and East African professionals'}`,
-    input.includeUrl ? `Include this link naturally: ${input.includeUrl}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are a senior LinkedIn editorial writer for Rebero Incorporated Tech Ltd. Produce clear, scannable, human-sounding posts under 1,800 characters.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          content: { type: Type.STRING },
-          hashtags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-        },
-        required: ['content', 'hashtags'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    content?: string;
-    hashtags?: string[];
-  };
-  if (!parsed.content) {
-    throw new Error('Gemini returned an empty post.');
-  }
-  return {
-    content: parsed.content.trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
-  };
+  const res = await generatePlatformTopicPost({ ...input, platform: 'linkedin' });
+  return { content: res.content, hashtags: res.hashtags };
 }
 
 export async function transformPostContent(input: {
   content: string;
   mode: 'rewrite' | 'shorten' | 'improve' | 'hashtags';
   tone?: string;
+  platform?: SocialPlatform;
 }): Promise<{ content: string; hashtags: string[] }> {
   const ai = getAiClient();
+  const platform = input.platform || 'linkedin';
+  const spec = getPlatformSpec(platform);
   const instructionMap: Record<typeof input.mode, string> = {
-    rewrite: `Rewrite this LinkedIn post with fresh phrasing and sharper structure while preserving all facts and URLs. Tone: ${input.tone || 'editorial'}.`,
-    shorten: 'Condense this LinkedIn post to under 650 characters while keeping the core insight and any URLs intact.',
-    improve: 'Improve clarity, opening hook strength, paragraph rhythm, and executive polish without inventing facts.',
-    hashtags: 'Keep the post text unchanged and generate 4 to 6 high-signal, relevant LinkedIn hashtags.',
+    rewrite: `Rewrite this ${spec.label} post with fresh phrasing tailored to ${spec.label} while preserving all facts and URLs. Tone: ${input.tone || 'editorial'}.`,
+    shorten: `Condense this ${spec.label} post cleanly (well within ${Math.min(650, spec.maxCaptionLength)} chars) while keeping the core insight and any URLs intact.`,
+    improve: `Improve clarity, opening hook strength, and ${spec.label} readability without inventing facts.`,
+    hashtags: `Keep the post text unchanged and generate ${spec.recommendedHashtags} high-signal, relevant ${spec.label} hashtags.`,
   };
 
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
-    contents: `${instructionMap[input.mode]}\n\nOriginal Post:\n${input.content}`,
+    contents: `${instructionMap[input.mode]}\n\nPlatform Rules: ${getPlatformPromptGuidelines(platform)}\n\nOriginal Post:\n${input.content}`,
     config: {
       systemInstruction:
-        'You are a precise LinkedIn copy editor. Preserve all URLs and factual claims. Return valid JSON only.',
+        `You are a precise ${spec.label} copy editor. Preserve all URLs and factual claims. Return valid JSON only.`,
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,

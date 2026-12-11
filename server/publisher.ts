@@ -2,16 +2,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AppSettingsMap, PostStatus } from '../shared/types.ts';
+import { getPlatformSpec, isValidSocialPlatform } from '../shared/platforms.ts';
+import type {
+  AppSettingsMap,
+  PlatformPostConfig,
+  PostMediaItem,
+  PostStatus,
+  SocialPlatform,
+} from '../shared/types.ts';
 import { getDb } from './db.ts';
+import { buildSignedMediaUrl } from './oauthHelpers.ts';
+import { getPlatformAdapter } from './platforms/registry.ts';
+import { PlatformApiError, type MediaAssetPayload } from './platforms/types.ts';
 import {
-  LinkedInApiError,
-  fetchExternalImageBuffer,
-  publishToLinkedInPostsApi,
-  refreshLinkedInToken,
-} from './linkedin.ts';
-import { buildLinkedInCommentary, validateApprovalForPublish } from './rules.ts';
-import { decryptSecret, encryptSecret, recordAuditLog } from './security.ts';
+  formatPlatformContent,
+  inferMediaKind,
+  normalizeMediaItems,
+  validateApprovalForPublish,
+  validatePostForPlatform,
+} from './rules.ts';
+import { decryptSecret, encryptSecret, recordAuditLog, validateExternalHttpUrl } from './security.ts';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 
@@ -43,7 +53,30 @@ export async function loadAppSettings(): Promise<AppSettingsMap> {
   };
 }
 
-function loadLocalUploadBuffer(mediaUrl: string): { buffer: Buffer; mimeType: string } | null {
+function extensionToMimeType(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case '.png':
+      return 'image/png';
+    case '.gif':
+      return 'image/gif';
+    case '.webp':
+      return 'image/webp';
+    case '.mp4':
+      return 'video/mp4';
+    case '.mov':
+      return 'video/quicktime';
+    case '.webm':
+      return 'video/webm';
+    case '.m4v':
+      return 'video/mp4';
+    default:
+      return 'image/jpeg';
+  }
+}
+
+export function loadLocalUploadBuffer(
+  mediaUrl: string,
+): { buffer: Buffer; mimeType: string; fileName: string; kind: 'image' | 'video' } | null {
   const prefix = '/api/uploads/';
   if (!mediaUrl.startsWith(prefix)) return null;
   const filename = mediaUrl.slice(prefix.length);
@@ -54,16 +87,36 @@ function loadLocalUploadBuffer(mediaUrl: string): { buffer: Buffer; mimeType: st
     return null;
   }
   const buffer = fs.readFileSync(resolved);
-  const ext = path.extname(filename).toLowerCase();
-  const mimeType =
-    ext === '.png' ? 'image/png' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
-  return { buffer, mimeType };
+  const mimeType = extensionToMimeType(path.extname(filename));
+  const kind = inferMediaKind(filename, mimeType);
+  return { buffer, mimeType, fileName: filename, kind };
+}
+
+async function fetchExternalMediaBuffer(
+  url: string,
+  maxBytes = 100 * 1024 * 1024,
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  try {
+    validateExternalHttpUrl(url);
+    const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    if (!resp.ok) return null;
+    const contentLength = Number(resp.headers.get('content-length') || '0');
+    if (contentLength > maxBytes) return null;
+    const arrayBuf = await resp.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > maxBytes) return null;
+    const contentType = resp.headers.get('content-type') || 'application/octet-stream';
+    const mimeType = contentType.split(';')[0].trim();
+    return { buffer: Buffer.from(arrayBuf), mimeType };
+  } catch {
+    return null;
+  }
 }
 
 export interface PublishResult {
   ok: boolean;
   postId: string;
   platformPostId?: string;
+  platformUrl?: string;
   error?: string;
 }
 
@@ -91,6 +144,8 @@ export async function executePublishPost(
     content: string;
     hashtags_json: string;
     media_urls_json: string;
+    media_items_json: string | null;
+    platform_config_json: string | null;
     article_url: string;
     article_title: string;
     article_summary: string;
@@ -109,6 +164,10 @@ export async function executePublishPost(
     return { ok: false, postId, error: 'Post not found.' };
   }
 
+  const platform: SocialPlatform = isValidSocialPlatform(post.platform) ? post.platform : 'linkedin';
+  const spec = getPlatformSpec(platform);
+  const adapter = getPlatformAdapter(platform);
+
   const approvalCheck = validateApprovalForPublish(
     {
       aiGenerated: Boolean(post.ai_generated),
@@ -123,42 +182,53 @@ export async function executePublishPost(
     return { ok: false, postId, error: approvalCheck.reason };
   }
 
-  // Resolve connected LinkedIn account
+  // Resolve target connected social account for this platform
   const account = post.account_id
     ? await db.get<{
         id: string;
+        platform: string;
         platform_account_id: string;
         display_name: string;
         encrypted_access_token: string;
         encrypted_refresh_token: string;
         token_expires_at: string | null;
+        metadata_json: string | null;
         status: string;
       }>('SELECT * FROM social_accounts WHERE id = ?', [post.account_id])
     : await db.get<{
         id: string;
+        platform: string;
         platform_account_id: string;
         display_name: string;
         encrypted_access_token: string;
         encrypted_refresh_token: string;
         token_expires_at: string | null;
+        metadata_json: string | null;
         status: string;
       }>(
-        `SELECT * FROM social_accounts WHERE platform = 'linkedin' AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+        `SELECT * FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+        [platform],
       );
 
   if (!account || account.status === 'disconnected') {
     return {
       ok: false,
       postId,
-      error:
-        'No connected LinkedIn account. Connect your LinkedIn profile in Accounts before publishing.',
+      error: `No connected ${spec.label} account. Connect ${spec.label} in Accounts & Setup before publishing.`,
+    };
+  }
+  if (account.platform !== platform) {
+    return {
+      ok: false,
+      postId,
+      error: `Selected account belongs to ${account.platform}, but this post targets ${spec.label}.`,
     };
   }
   if (account.status === 'expired') {
     return {
       ok: false,
       postId,
-      error: 'LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing.',
+      error: `${spec.label} access token has expired. Reconnect your ${spec.label} account to resume publishing.`,
     };
   }
 
@@ -225,7 +295,7 @@ export async function executePublishPost(
     } catch {
       await markPublishFailure(
         db,
-        post,
+        { ...post, platform },
         account,
         actor,
         lockToken,
@@ -239,20 +309,22 @@ export async function executePublishPost(
       account.token_expires_at &&
       new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1000
     ) {
-      if (account.encrypted_refresh_token) {
+      if (account.encrypted_refresh_token && adapter.refreshAccessToken) {
         try {
           const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-          const refreshed = await refreshLinkedInToken(refreshPlain);
-          accessToken = refreshed.access_token;
-          const newExpires = new Date(Date.now() + refreshed.expires_in * 1000).toISOString();
+          const refreshed = await adapter.refreshAccessToken(refreshPlain);
+          accessToken = refreshed.accessToken;
+          const newExpires = refreshed.expiresInSec
+            ? new Date(Date.now() + refreshed.expiresInSec * 1000).toISOString()
+            : null;
           await db.run(
             `UPDATE social_accounts
              SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
              WHERE id = ?`,
             [
-              encryptSecret(refreshed.access_token),
-              refreshed.refresh_token
-                ? encryptSecret(refreshed.refresh_token)
+              encryptSecret(refreshed.accessToken),
+              refreshed.refreshToken
+                ? encryptSecret(refreshed.refreshToken)
                 : account.encrypted_refresh_token,
               newExpires,
               new Date().toISOString(),
@@ -264,8 +336,8 @@ export async function executePublishPost(
             new Date().toISOString(),
             account.id,
           ]);
-          const msg = 'LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.';
-          await markPublishFailure(db, post, account, actor, lockToken, msg);
+          const msg = `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`;
+          await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
           return { ok: false, postId, error: msg };
         }
       } else {
@@ -273,85 +345,162 @@ export async function executePublishPost(
           new Date().toISOString(),
           account.id,
         ]);
-        const msg = 'LinkedIn access token expired. Please reconnect your LinkedIn account.';
-        await markPublishFailure(db, post, account, actor, lockToken, msg);
+        const msg = `${spec.label} access token expired. Please reconnect your ${spec.label} account.`;
+        await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
         return { ok: false, postId, error: msg };
       }
     }
 
-    const hashtags = JSON.parse(post.hashtags_json || '[]') as string[];
-    const mediaUrls = JSON.parse(post.media_urls_json || '[]') as string[];
-    const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
+    let hashtags: string[] = [];
+    let mediaUrls: string[] = [];
+    let rawMediaItems: PostMediaItem[] = [];
+    let platformConfig: PlatformPostConfig = {};
+    let accountMetadata: Record<string, unknown> = {};
 
-    const images: Array<{ buffer: Buffer; mimeType: string; altText?: string }> = [];
-    for (const url of mediaUrls.slice(0, 20)) {
-      const local = loadLocalUploadBuffer(url);
+    try {
+      hashtags = JSON.parse(post.hashtags_json || '[]') as string[];
+    } catch {
+      hashtags = [];
+    }
+    try {
+      mediaUrls = JSON.parse(post.media_urls_json || '[]') as string[];
+    } catch {
+      mediaUrls = [];
+    }
+    try {
+      rawMediaItems = JSON.parse(post.media_items_json || '[]') as PostMediaItem[];
+    } catch {
+      rawMediaItems = [];
+    }
+    try {
+      platformConfig = JSON.parse(post.platform_config_json || '{}') as PlatformPostConfig;
+    } catch {
+      platformConfig = {};
+    }
+    try {
+      accountMetadata = JSON.parse(account.metadata_json || '{}') as Record<string, unknown>;
+    } catch {
+      accountMetadata = {};
+    }
+
+    const mediaItems = normalizeMediaItems(mediaUrls, rawMediaItems);
+    const platformCheck = validatePostForPlatform({
+      platform,
+      title: post.title,
+      content: post.content,
+      hashtags,
+      mediaItems,
+      articleUrl: post.article_url,
+      platformConfig,
+    });
+    if (!platformCheck.ok) {
+      await markPublishFailure(
+        db,
+        { ...post, platform },
+        account,
+        actor,
+        lockToken,
+        platformCheck.reason,
+      );
+      return { ok: false, postId, error: platformCheck.reason };
+    }
+
+    const formatted = formatPlatformContent(platform, {
+      content: post.content,
+      hashtags,
+      articleUrl: post.article_url,
+      title: platformConfig.youtubeTitle || post.title,
+    });
+
+    const mediaPayloads: MediaAssetPayload[] = [];
+    for (const item of mediaItems.slice(0, 35)) {
+      const local = loadLocalUploadBuffer(item.url);
       if (local) {
-        images.push({ ...local, altText: post.title || 'LinkedIn image attachment' });
+        mediaPayloads.push({
+          url: item.url,
+          kind: item.kind || local.kind,
+          mimeType: item.mimeType || local.mimeType,
+          buffer: local.buffer,
+          fileName: item.fileName || local.fileName,
+          publicFetchUrl: buildSignedMediaUrl(local.fileName, 1800),
+          altText: post.title || `${spec.label} attachment`,
+        });
         continue;
       }
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        const fetched = await fetchExternalImageBuffer(url);
-        if (fetched) {
-          images.push({ ...fetched, altText: post.title || 'LinkedIn image attachment' });
-        }
+
+      if (item.url.startsWith('http://') || item.url.startsWith('https://')) {
+        const fetched = await fetchExternalMediaBuffer(
+          item.url,
+          Math.max(spec.mediaLimits.maxVideoSizeMb, spec.mediaLimits.maxImageSizeMb) * 1024 * 1024,
+        );
+        const resolvedMime =
+          item.mimeType || fetched?.mimeType || (item.kind === 'video' ? 'video/mp4' : 'image/jpeg');
+        const resolvedKind = inferMediaKind(item.url, resolvedMime);
+        mediaPayloads.push({
+          url: item.url,
+          kind: item.kind || resolvedKind,
+          mimeType: resolvedMime,
+          buffer: fetched?.buffer,
+          fileName: item.fileName,
+          publicFetchUrl: item.url,
+          altText: post.title || `${spec.label} attachment`,
+        });
       }
     }
 
-    let articlePayload:
-      | {
-          source: string;
-          title: string;
-          description: string;
-          thumbnailImage?: { buffer: Buffer; mimeType: string };
-        }
-      | undefined;
-
-    if (images.length === 0 && post.article_url) {
-      let thumb: { buffer: Buffer; mimeType: string } | undefined;
-      if (post.article_image_url) {
-        const fetchedThumb = await fetchExternalImageBuffer(post.article_image_url);
-        if (fetchedThumb) thumb = fetchedThumb;
+    let articleThumbnail: { buffer: Buffer; mimeType: string } | undefined;
+    if (mediaPayloads.length === 0 && post.article_url && post.article_image_url) {
+      const fetchedThumb = await fetchExternalMediaBuffer(post.article_image_url, 8 * 1024 * 1024);
+      if (fetchedThumb && fetchedThumb.mimeType.startsWith('image/')) {
+        articleThumbnail = fetchedThumb;
       }
-      articlePayload = {
-        source: post.article_url,
-        title: post.article_title || post.title || 'News+ Story',
-        description: post.article_summary || '',
-        thumbnailImage: thumb,
-      };
     }
 
-    // Fenced pre-send lease verification before mutating external LinkedIn state
+    // Fenced pre-send lease verification before mutating external platform state
     const lockActive = await renewLease();
     if (!lockActive) {
       return {
         ok: false,
         postId,
-        error: 'Publishing lease expired or was reclaimed before LinkedIn request was sent.',
+        error: `Publishing lease expired or was reclaimed before ${spec.label} request was sent.`,
       };
     }
 
-    const result = await publishToLinkedInPostsApi({
+    const result = await adapter.publish({
       accessToken,
-      personId: account.platform_account_id,
-      commentary,
-      images: images.length > 0 ? images : undefined,
-      article: articlePayload,
+      account: {
+        id: account.id,
+        platformAccountId: account.platform_account_id,
+        displayName: account.display_name,
+        metadata: accountMetadata,
+      },
+      title: formatted.title || post.title || post.article_title || 'News+ Update',
+      formattedText: formatted.text,
+      hashtags: formatted.hashtags,
+      articleUrl: post.article_url || '',
+      articleTitle: post.article_title || post.title || 'News+ Story',
+      articleSummary: post.article_summary || '',
+      articleThumbnail,
+      media: mediaPayloads,
+      platformConfig,
     });
 
     const finalizeOutcome = await finalizePublishedPost(db, {
       postId: post.id,
+      platform,
       accountId: account.id,
       accountDisplayName: account.display_name,
-      commentary,
+      commentary: formatted.text,
       articleUrl: post.article_url || '',
       articleTitle: post.article_title || '',
       approvedBy: post.approved_by || actor.email,
       platformPostId: result.platformPostId,
+      platformUrl: result.platformUrl || '',
+      metadata: result.metadata,
       lockToken,
     }).catch(async (txErr: unknown) => {
       const txMsg = txErr instanceof Error ? txErr.message : 'Database transaction rolled back';
-      const rollbackMsg = `External LinkedIn post succeeded (${result.platformPostId}), but atomic database finalization rolled back (${txMsg}). Automatic retry is disabled; reconcile status before any manual action.`;
+      const rollbackMsg = `External ${spec.label} post succeeded (${result.platformPostId}), but atomic database finalization rolled back (${txMsg}). Automatic retry is disabled; reconcile status before any manual action.`;
       await recordAuditLog({
         actorId: actor.id,
         actorEmail: actor.email,
@@ -371,7 +520,7 @@ export async function executePublishPost(
           action: 'post.publish_lock_lost',
           resourceType: 'post',
           resourceId: post.id,
-          details: `${finalizeOutcome.error} (LinkedIn returned ${result.platformPostId})`,
+          details: `${finalizeOutcome.error} (${spec.label} returned ${result.platformPostId})`,
         });
       }
       return { ok: false, postId: post.id, error: finalizeOutcome.error };
@@ -383,19 +532,24 @@ export async function executePublishPost(
       action: 'post.published',
       resourceType: 'post',
       resourceId: post.id,
-      details: `Published to LinkedIn (${account.display_name}) -> ${result.platformPostId}`,
+      details: `Published to ${spec.label} (${account.display_name}) -> ${result.platformPostId}`,
     });
 
-    return { ok: true, postId: post.id, platformPostId: result.platformPostId };
+    return {
+      ok: true,
+      postId: post.id,
+      platformPostId: result.platformPostId,
+      platformUrl: result.platformUrl,
+    };
   } catch (err) {
-    const rawMessage = err instanceof Error ? err.message : 'Unknown LinkedIn publishing error';
-    const isUncertainOutcome =
-      !(err instanceof LinkedInApiError) || err.isUncertain;
+    const rawMessage = err instanceof Error ? err.message : `Unknown ${spec.label} publishing error`;
+    const isPlatformErr = err instanceof PlatformApiError;
+    const isUncertainOutcome = !isPlatformErr || err.isUncertain;
     const message = isUncertainOutcome
-      ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.`
+      ? `Uncertain ${spec.label} API outcome (${rawMessage}). Automatic retry is disabled; verify on ${spec.label} before retrying manually.`
       : rawMessage;
-    await markPublishFailure(db, post, account, actor, lockToken, message, {
-      markAccountExpired: err instanceof LinkedInApiError && err.isTokenExpired,
+    await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, message, {
+      markAccountExpired: isPlatformErr && err.isTokenExpired,
     });
     return { ok: false, postId: post.id, error: message };
   } finally {
@@ -405,6 +559,7 @@ export async function executePublishPost(
 
 export interface FinalizePublishedPostInput {
   postId: string;
+  platform?: SocialPlatform;
   accountId: string;
   accountDisplayName: string;
   commentary: string;
@@ -412,6 +567,8 @@ export interface FinalizePublishedPostInput {
   articleTitle: string;
   approvedBy: string;
   platformPostId: string;
+  platformUrl?: string;
+  metadata?: Record<string, unknown>;
   lockToken: string;
 }
 
@@ -423,14 +580,26 @@ export async function finalizePublishedPost(
   | { ok: false; reason: 'lock_lost'; error: string }
 > {
   const now = new Date().toISOString();
+  const platform = input.platform || 'linkedin';
+  const platformUrl = input.platformUrl || '';
+  const metadataJson = JSON.stringify(input.metadata || {});
+
   return db.transaction(async (tx) => {
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
-      [input.accountId, now, input.platformPostId, now, input.postId, input.lockToken],
+      [
+        input.accountId,
+        now,
+        input.platformPostId,
+        platformUrl,
+        now,
+        input.postId,
+        input.lockToken,
+      ],
     );
 
     if (finalizeRes.changes !== 1) {
@@ -438,26 +607,29 @@ export async function finalizePublishedPost(
         ok: false as const,
         reason: 'lock_lost' as const,
         error:
-          'Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.',
+          'Publishing lock was lost before finalization; verify on the target platform whether the post was published before retrying.',
       };
     }
 
     await tx.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
-         article_url, article_title, status, platform_post_id, error_details,
-         approved_by, published_at, created_at
-       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
+         article_url, article_title, status, platform_post_id, platform_url, error_details,
+         approved_by, metadata_json, published_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, '', ?, ?, ?, ?)`,
       [
         crypto.randomUUID(),
         input.postId,
         input.accountId,
+        platform,
         input.accountDisplayName,
         input.commentary,
         input.articleUrl,
         input.articleTitle,
         input.platformPostId,
+        platformUrl,
         input.approvedBy,
+        metadataJson,
         now,
         now,
       ],
@@ -471,6 +643,7 @@ async function markPublishFailure(
   db: Awaited<ReturnType<typeof getDb>>,
   post: {
     id: string;
+    platform: SocialPlatform;
     content: string;
     article_url: string;
     article_title: string;
@@ -508,13 +681,14 @@ async function markPublishFailure(
     await tx.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
-         article_url, article_title, status, platform_post_id, error_details,
-         approved_by, published_at, created_at
-       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
+         article_url, article_title, status, platform_post_id, platform_url, error_details,
+         approved_by, metadata_json, published_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', '', '', ?, ?, '{}', ?, ?)`,
       [
         crypto.randomUUID(),
         post.id,
         account.id,
+        post.platform || 'linkedin',
         account.display_name,
         post.content,
         post.article_url || '',

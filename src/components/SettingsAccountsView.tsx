@@ -1,23 +1,37 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Copy, ExternalLink, Linkedin, RefreshCw, ShieldCheck, Unplug, UserPlus } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ExternalLink,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Unplug,
+  UserPlus,
+} from 'lucide-react';
+import { getPlatformSpec, isValidSocialPlatform, type PlatformSpec } from '../../shared/platforms';
 import type {
   AppSettingsMap,
   ServiceConnectionDiagnostic,
   SocialAccountSummary,
+  SocialPlatform,
   UserRole,
   WorkspaceUser,
 } from '../../shared/types';
 import { apiFetch, isTrustedOAuthOrigin } from '../lib/api';
 import { formatKigaliDateTime } from '../utils/timezone';
 import { AdminSettingsSection } from './AdminSettingsSection';
+import { PlatformIcon } from './PlatformBadge';
 import { AccountStatusText } from './StatusText';
 
-interface LinkedInConfigInfo {
+interface PlatformInfoPayload {
+  spec: PlatformSpec;
   configured: boolean;
   redirectUri: string;
-  apiVersion: string;
-  scopes: string[];
-  targetProfileUrl: string;
+  accountsCount: number;
+  connectedCount: number;
 }
 
 interface SettingsAccountsViewProps {
@@ -34,14 +48,17 @@ export function SettingsAccountsView({
   onRefreshAll,
 }: SettingsAccountsViewProps) {
   const isAdmin = user.role === 'admin';
-  const [config, setConfig] = useState<LinkedInConfigInfo | null>(null);
+  const [platformsInfo, setPlatformsInfo] = useState<PlatformInfoPayload[]>([]);
   const [teamUsers, setTeamUsers] = useState<WorkspaceUser[]>([]);
   const [localSettings, setLocalSettings] = useState<AppSettingsMap | null>(settings);
 
-  const [connecting, setConnecting] = useState(false);
-  const [testingLinkedIn, setTestingLinkedIn] = useState(false);
-  const [copiedUri, setCopiedUri] = useState(false);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [connectingPlatform, setConnectingPlatform] = useState<SocialPlatform | null>(null);
+  const [testingPlatform, setTestingPlatform] = useState<SocialPlatform | null>(null);
+  const [copiedPlatformUri, setCopiedPlatformUri] = useState<SocialPlatform | null>(null);
+  const [expandedGuides, setExpandedGuides] = useState<Record<string, boolean>>({});
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(
+    null,
+  );
 
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
@@ -63,8 +80,8 @@ export function SettingsAccountsView({
   }, [settings]);
 
   const loadConfigAndUsers = useCallback(() => {
-    apiFetch<LinkedInConfigInfo>('/api/linkedin/config')
-      .then(setConfig)
+    apiFetch<{ platforms: PlatformInfoPayload[] }>('/api/platforms')
+      .then((res) => setPlatformsInfo(res.platforms))
       .catch(() => {});
     if (isAdmin) {
       apiFetch<{ users: WorkspaceUser[] }>('/api/users')
@@ -81,19 +98,25 @@ export function SettingsAccountsView({
     const handleMessage = (event: MessageEvent) => {
       if (!isTrustedOAuthOrigin(event.origin)) return;
       if (!popupRef.current || event.source !== popupRef.current) return;
+      const msgPlatform: SocialPlatform = isValidSocialPlatform(event.data?.platform)
+        ? event.data.platform
+        : 'linkedin';
+      const label = getPlatformSpec(msgPlatform).label;
+
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         stopPolling();
         popupRef.current = null;
-        setConnecting(false);
-        setFeedback({ type: 'success', message: 'LinkedIn account connected securely.' });
+        setConnectingPlatform(null);
+        setFeedback({ type: 'success', message: `${label} account(s) connected securely.` });
+        loadConfigAndUsers();
         void onRefreshAll();
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
-        setConnecting(false);
+        setConnectingPlatform(null);
         setFeedback({
           type: 'error',
-          message: String(event.data?.error || 'LinkedIn authorization failed.'),
+          message: String(event.data?.error || `${label} authorization failed.`),
         });
       }
     };
@@ -103,16 +126,17 @@ export function SettingsAccountsView({
       window.removeEventListener('message', handleMessage);
       stopPolling();
     };
-  }, [onRefreshAll]);
+  }, [onRefreshAll, loadConfigAndUsers]);
 
-  const handleConnectLinkedIn = async () => {
+  const handleConnectPlatform = async (platform: SocialPlatform) => {
+    const spec = getPlatformSpec(platform);
     setFeedback(null);
-    setConnecting(true);
+    setConnectingPlatform(platform);
     try {
-      const { url } = await apiFetch<{ url: string }>('/api/linkedin/auth-url');
-      const popup = window.open(url, 'linkedin_oauth_popup', 'width=620,height=720');
+      const { url } = await apiFetch<{ url: string }>(`/api/oauth/${platform}/auth-url`);
+      const popup = window.open(url, `${platform}_oauth_popup`, 'width=640,height=740');
       if (!popup) {
-        setConnecting(false);
+        setConnectingPlatform(null);
         setFeedback({
           type: 'error',
           message: 'Popup was blocked by your browser. Please allow popups for this site and retry.',
@@ -125,35 +149,41 @@ export function SettingsAccountsView({
         if (!popup.closed) return;
         stopPolling();
         popupRef.current = null;
-        setConnecting(false);
+        setConnectingPlatform(null);
+        loadConfigAndUsers();
         await onRefreshAll();
       }, 500);
     } catch (err) {
-      setConnecting(false);
+      setConnectingPlatform(null);
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Unable to start LinkedIn OAuth.',
+        message: err instanceof Error ? err.message : `Unable to start ${spec.label} OAuth.`,
       });
     }
   };
 
-  const handleDisconnect = async (accountId: string) => {
+  const handleDisconnect = async (account: SocialAccountSummary) => {
     setFeedback(null);
     try {
-      await apiFetch(`/api/accounts/${accountId}/disconnect`, { method: 'POST' });
+      await apiFetch(`/api/accounts/${account.id}/disconnect`, { method: 'POST' });
+      loadConfigAndUsers();
       await onRefreshAll();
-      setFeedback({ type: 'success', message: 'LinkedIn account disconnected and tokens cleared.' });
+      setFeedback({
+        type: 'success',
+        message: `${account.displayName} (${getPlatformSpec(account.platform).label}) disconnected and tokens cleared.`,
+      });
     } catch (err) {
       setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Disconnect failed' });
     }
   };
 
-  const handleTestLinkedIn = async () => {
+  const handleTestPlatform = async (platform: SocialPlatform) => {
+    const spec = getPlatformSpec(platform);
     setFeedback(null);
-    setTestingLinkedIn(true);
+    setTestingPlatform(platform);
     try {
       const res = await apiFetch<{ diagnostic: ServiceConnectionDiagnostic }>(
-        '/api/admin/test/linkedin',
+        `/api/admin/test/${platform}`,
         { method: 'POST' },
       );
       const okDiag =
@@ -166,10 +196,10 @@ export function SettingsAccountsView({
     } catch (err) {
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'LinkedIn connection test failed',
+        message: err instanceof Error ? err.message : `${spec.label} connection test failed`,
       });
     } finally {
-      setTestingLinkedIn(false);
+      setTestingPlatform(null);
     }
   };
 
@@ -237,8 +267,6 @@ export function SettingsAccountsView({
     }
   };
 
-  const effectiveCallbackUri = config?.redirectUri || `${window.location.origin}/auth/callback`;
-
   return (
     <div className="space-y-6">
       {feedback && (
@@ -254,145 +282,201 @@ export function SettingsAccountsView({
         </div>
       )}
 
-      {/* LinkedIn OAuth Connection & Setup */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-4 sm:p-6 space-y-5 min-w-0">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-lg bg-[#0A66C2]/15 border border-[#0A66C2]/30 flex items-center justify-center shrink-0">
-                <Linkedin className="w-5 h-5 text-[#388bfd]" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold text-white">Direct LinkedIn OAuth 2.0</h2>
-                <p className="text-xs text-slate-400 break-all">
-                  Target Profile: https://www.linkedin.com/in/musonijulius/
-                </p>
-              </div>
-            </div>
-            {isAdmin && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={testingLinkedIn}
-                  onClick={() => void handleTestLinkedIn()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${testingLinkedIn ? 'animate-spin' : ''}`} />
-                  {testingLinkedIn ? 'Testing...' : 'Test Connection'}
-                </button>
-                <button
-                  type="button"
-                  disabled={connecting}
-                  onClick={handleConnectLinkedIn}
-                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
-                >
-                  {connecting ? 'Waiting for LinkedIn...' : accounts.some((a) => a.status === 'connected') ? 'Reconnect LinkedIn' : 'Connect LinkedIn'}
-                </button>
-              </div>
-            )}
+      {/* Multi-Platform OAuth Channels & Setup Guides */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-white">
+              Multi-Platform OAuth Channels &amp; Official API Compliance
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Connect and manage official OAuth 2.0 accounts for LinkedIn, Facebook Pages, Instagram Business, YouTube, and TikTok.
+            </p>
           </div>
+        </div>
 
-          {!config?.configured && (
-            <div className="p-3.5 rounded-lg bg-amber-950/30 border border-amber-500/25 text-xs text-amber-200 leading-relaxed">
-              Server credentials <span className="font-mono">LINKEDIN_CLIENT_ID</span> and{' '}
-              <span className="font-mono">LINKEDIN_CLIENT_SECRET</span> are not set yet. Enter and save
-              them in <span className="font-medium text-amber-100">Admin Runtime &amp; Secrets Configuration</span> below before clicking Connect LinkedIn.
-            </div>
-          )}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+          {platformsInfo.map((info) => {
+            const p = info.spec.id;
+            const pAccounts = accounts.filter((a) => a.platform === p);
+            const hasConnected = pAccounts.some((a) => a.status === 'connected');
+            const guideOpen = Boolean(expandedGuides[p]);
 
-          {accounts.length > 0 && (
-            <div className="divide-y divide-white/10 border-t border-white/10">
-              {accounts.map((acc) => (
-                <div key={acc.id} className="py-4 flex items-center justify-between gap-4">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <p className="text-sm font-medium text-white truncate">{acc.displayName}</p>
-                      <AccountStatusText status={acc.status} />
+            return (
+              <div
+                key={p}
+                className="bg-[#111827] border border-white/10 rounded-xl p-5 space-y-4 min-w-0"
+              >
+                {/* Header */}
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-lg bg-[#090d16] border border-white/10 flex items-center justify-center shrink-0">
+                      <PlatformIcon platform={p} className="w-5 h-5" />
                     </div>
-                    <p className="mt-1 text-xs text-slate-400 font-mono truncate">
-                      Member ID: {acc.platformAccountId} · Expires:{' '}
-                      {acc.tokenExpiresAt ? formatKigaliDateTime(acc.tokenExpiresAt) : 'Unknown'}
-                    </p>
-                    <p className="mt-0.5 text-[11px] text-slate-500">
-                      Scopes: {acc.scopes} · AES-256-GCM Encrypted
-                    </p>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-white">{info.spec.label}</h3>
+                        {info.configured ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
+                            <CheckCircle2 className="w-3 h-3" /> OAuth Ready
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-400">
+                            <ShieldAlert className="w-3 h-3" /> Credentials Needed
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                        {info.spec.officialApiName}
+                      </p>
+                    </div>
                   </div>
-                  {isAdmin && acc.status !== 'disconnected' && (
-                    <button
-                      type="button"
-                      onClick={() => handleDisconnect(acc.id)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-300 bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 rounded-md shrink-0 cursor-pointer"
-                    >
-                      <Unplug className="w-3.5 h-3.5" />
-                      Disconnect
-                    </button>
+
+                  {isAdmin && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={testingPlatform === p}
+                        onClick={() => void handleTestPlatform(p)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${testingPlatform === p ? 'animate-spin' : ''}`}
+                        />
+                        Test
+                      </button>
+                      <button
+                        type="button"
+                        disabled={connectingPlatform === p}
+                        onClick={() => void handleConnectPlatform(p)}
+                        className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md cursor-pointer"
+                      >
+                        {connectingPlatform === p
+                          ? 'Authorizing...'
+                          : hasConnected
+                            ? 'Reconnect / Add'
+                            : `Connect ${info.spec.shortLabel}`}
+                      </button>
+                    </div>
                   )}
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
 
-        {/* LinkedIn Developer Requirements */}
-        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-4 sm:p-6 space-y-4 min-w-0">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-white">LinkedIn Developer Portal Setup</h2>
-            <a
-              href="https://www.linkedin.com/developers/apps"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 shrink-0"
-            >
-              Developer Portal <ExternalLink className="w-3 h-3" />
-            </a>
-          </div>
+                {/* Connected Accounts List */}
+                {pAccounts.length > 0 ? (
+                  <div className="divide-y divide-white/10 border-t border-white/10">
+                    {pAccounts.map((acc) => (
+                      <div key={acc.id} className="py-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <p className="text-xs font-medium text-white truncate">
+                              {acc.displayName}
+                            </p>
+                            <AccountStatusText status={acc.status} />
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-400 font-mono truncate">
+                            {acc.accountType} · {acc.platformAccountId}
+                            {acc.tokenExpiresAt
+                              ? ` · Exp: ${formatKigaliDateTime(acc.tokenExpiresAt)}`
+                              : ''}
+                          </p>
+                        </div>
+                        {isAdmin && acc.status !== 'disconnected' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDisconnect(acc)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-red-300 bg-red-500/10 hover:bg-red-500/20 border border-red-500/25 rounded-md shrink-0 cursor-pointer"
+                          >
+                            <Unplug className="w-3 h-3" />
+                            Disconnect
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg bg-[#090d16] border border-white/10 text-xs text-slate-400">
+                    {info.configured
+                      ? `OAuth credentials configured. Click Connect ${info.spec.shortLabel} to authorize.`
+                      : `Set ${info.spec.label} client credentials in Admin Runtime & Secrets Configuration below before connecting.`}
+                  </div>
+                )}
 
-          <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
-            <div>
-              <p className="font-medium text-white">1. Authorized Redirect URL</p>
-              <div className="mt-1.5 flex items-center gap-2 min-w-0">
-                <code className="flex-1 min-w-0 px-3 py-2 bg-[#090d16] border border-white/10 rounded-md font-mono text-[11px] text-blue-300 truncate">
-                  {effectiveCallbackUri}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(effectiveCallbackUri);
-                    setCopiedUri(true);
-                    setTimeout(() => setCopiedUri(false), 2000);
-                  }}
-                  className="inline-flex items-center gap-1 px-2.5 py-2 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md text-slate-200 cursor-pointer shrink-0"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  {copiedUri ? 'Copied' : 'Copy'}
-                </button>
+                {/* OAuth Redirect URI + Collapsible Permissions/App Review */}
+                <div className="pt-2 border-t border-white/10 space-y-2.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[11px] text-slate-400 shrink-0">Redirect URI:</span>
+                    <code className="flex-1 min-w-0 px-2.5 py-1 bg-[#090d16] border border-white/10 rounded font-mono text-[11px] text-blue-300 truncate">
+                      {info.redirectUri}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(info.redirectUri);
+                        setCopiedPlatformUri(p);
+                        setTimeout(() => setCopiedPlatformUri(null), 2000);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 bg-white/5 hover:bg-white/10 border border-white/10 rounded text-[11px] text-slate-200 cursor-pointer shrink-0"
+                    >
+                      <Copy className="w-3 h-3" />
+                      {copiedPlatformUri === p ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedGuides((prev) => ({ ...prev, [p]: !prev[p] }))
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      {guideOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                      {guideOpen
+                        ? 'Hide App Review, Scopes & Restrictions'
+                        : 'Show App Review, Scopes & Restrictions'}
+                    </button>
+                    <a
+                      href={info.spec.developerPortalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:text-blue-300"
+                    >
+                      Developer Portal <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+
+                  {guideOpen && (
+                    <div className="p-3 rounded-lg bg-[#090d16] border border-white/10 space-y-2 text-[11px] text-slate-300 leading-relaxed">
+                      <div>
+                        <span className="font-semibold text-white">Required Scopes: </span>
+                        <code className="font-mono text-blue-300 break-all">
+                          {info.spec.requiredScopes.join(', ')}
+                        </code>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-amber-300">App Review &amp; Audit: </span>
+                        <span className="text-slate-300">{info.spec.appReviewNotes}</span>
+                      </div>
+                      <div>
+                        <span className="font-semibold text-white">API Restrictions:</span>
+                        <ul className="mt-1 space-y-1 text-slate-400 list-disc list-inside">
+                          {info.spec.publishingRestrictions.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-
-            <div>
-              <p className="font-medium text-white">2. Required Self-Serve Products</p>
-              <ul className="mt-1 space-y-1 text-slate-400 list-disc list-inside">
-                <li>
-                  <span className="text-slate-200">Share on LinkedIn</span> — grants{' '}
-                  <code className="font-mono text-slate-200">w_member_social</code> for personal profile publishing via <code className="font-mono">/rest/posts</code> &amp; <code className="font-mono">/rest/images</code>.
-                </li>
-                <li>
-                  <span className="text-slate-200">Sign In with LinkedIn using OpenID Connect</span> — grants{' '}
-                  <code className="font-mono text-slate-200">openid profile email</code> for <code className="font-mono">/v2/userinfo</code>.
-                </li>
-              </ul>
-            </div>
-
-            <div>
-              <p className="font-medium text-white">3. Future Company Pages (Phase 2)</p>
-              <p className="mt-1 text-slate-400">
-                Publishing to a LinkedIn Organization Page requires applying for LinkedIn&apos;s{' '}
-                <span className="text-slate-200">Community Management API</span> (<code className="font-mono">w_organization_social</code>) with business verification.
-              </p>
-            </div>
-          </div>
-        </section>
-      </div>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Editorial Governance & Automation Policy */}
       {isAdmin && localSettings && (
@@ -424,7 +508,7 @@ export function SettingsAccountsView({
               <div>
                 <p className="font-medium text-white">Require Admin approval for all posts</p>
                 <p className="text-slate-400 mt-0.5">
-                  Blocks publishing or scheduling until an Admin explicitly approves the draft.
+                  Blocks publishing or scheduling on any platform until an Admin approves the draft.
                 </p>
               </div>
             </label>

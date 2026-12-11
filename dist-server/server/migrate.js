@@ -314,12 +314,27 @@ async function runMigrations(db) {
     );
     if (existing) continue;
     const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
+    const needsForeignKeyOff = db.dialect === "sqlite" && sql.includes("-- @disable_foreign_keys");
     try {
+      if (needsForeignKeyOff) {
+        await db.exec("PRAGMA foreign_keys = OFF;");
+      }
       await db.transaction(async (tx) => {
         await tx.exec(sql);
         await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
+      if (needsForeignKeyOff) {
+        const fkViolations = await db.query("PRAGMA foreign_key_check;");
+        await db.exec("PRAGMA foreign_keys = ON;");
+        if (fkViolations.length > 0) {
+          throw new Error(`Foreign key integrity check failed after ${file}`);
+        }
+      }
     } catch (err) {
+      if (needsForeignKeyOff) {
+        await db.exec("PRAGMA foreign_keys = ON;").catch(() => {
+        });
+      }
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

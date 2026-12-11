@@ -8,8 +8,11 @@ import {
   getEffectiveAdminPasscodeStatus,
   getEffectiveAppUrl,
   getEffectiveGeminiApiKey,
+  getEffectiveGoogleCredentials,
   getEffectiveLinkedInCredentials,
+  getEffectiveMetaCredentials,
   getEffectiveNewsPlusBaseUrl,
+  getEffectiveTikTokCredentials,
   isStrongEncryptionKeyFormat,
   resolveSettingValue,
 } from './runtimeConfig.ts';
@@ -64,6 +67,26 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     );
   }
 
+  const { appId: fbAppId, appSecret: fbAppSecret, graphVersion: metaGraphApiVersion } =
+    getEffectiveMetaCredentials();
+  const fbAppIdResolved = resolveSettingValue('FACEBOOK_APP_ID');
+  const fbAppSecretResolved = resolveSettingValue('FACEBOOK_APP_SECRET');
+  const metaVersionResolved = resolveSettingValue('META_GRAPH_API_VERSION', [], 'v22.0');
+  const facebookConfigured = Boolean(fbAppId && fbAppSecret);
+  const instagramConfigured = facebookConfigured;
+
+  const { clientId: googleClientId, clientSecret: googleClientSecret } =
+    getEffectiveGoogleCredentials();
+  const googleIdResolved = resolveSettingValue('GOOGLE_CLIENT_ID');
+  const googleSecretResolved = resolveSettingValue('GOOGLE_CLIENT_SECRET');
+  const youtubeConfigured = Boolean(googleClientId && googleClientSecret);
+
+  const { clientKey: tiktokClientKey, clientSecret: tiktokClientSecret } =
+    getEffectiveTikTokCredentials();
+  const tiktokKeyResolved = resolveSettingValue('TIKTOK_CLIENT_KEY');
+  const tiktokSecretResolved = resolveSettingValue('TIKTOK_CLIENT_SECRET');
+  const tiktokConfigured = Boolean(tiktokClientKey && tiktokClientSecret);
+
   const dbUrl = process.env['DATABASE_URL']?.trim();
   const sqliteMeta = getConfiguredSqlitePath();
   const configuredSqlitePath = path.resolve(process.cwd(), sqliteMeta.value);
@@ -116,7 +139,7 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
   const checks: EnvCheckItem[] = [
     {
       key: 'APP_URL',
-      requiredFor: 'OAuth callbacks & origin verification',
+      requiredFor: 'OAuth callbacks, signed media URLs & origin checks',
       configured: appUrlConfigured,
       valid: appUrlValid,
       source: appUrlResolved.source,
@@ -146,11 +169,77 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     },
     {
       key: 'LINKEDIN_API_VERSION',
-      requiredFor: 'Versioned /rest/posts header',
+      requiredFor: 'Versioned /rest/posts & /rest/videos header',
       configured: true,
       valid: liVersionValid,
       source: liVerResolved.source,
       note: liVersionCheck.note,
+    },
+    {
+      key: 'FACEBOOK_APP_ID',
+      requiredFor: 'Facebook Pages & Instagram Graph OAuth App ID',
+      configured: Boolean(fbAppId),
+      valid: Boolean(fbAppId),
+      source: fbAppIdResolved.source,
+      note: fbAppId ? `Configured (${fbAppIdResolved.source})` : 'Pending Meta Developer App ID',
+    },
+    {
+      key: 'FACEBOOK_APP_SECRET',
+      requiredFor: 'Meta Graph OAuth token exchange',
+      configured: Boolean(fbAppSecret),
+      valid: Boolean(fbAppSecret),
+      source: fbAppSecretResolved.source,
+      note: fbAppSecret
+        ? `Configured & encrypted (${fbAppSecretResolved.source})`
+        : 'Pending Meta Developer App Secret',
+    },
+    {
+      key: 'META_GRAPH_API_VERSION',
+      requiredFor: 'Meta Graph API version (Facebook & Instagram)',
+      configured: true,
+      valid: /^v\d+\.\d+$/.test(metaGraphApiVersion),
+      source: metaVersionResolved.source,
+      note: `Graph ${metaGraphApiVersion} (${metaVersionResolved.source})`,
+    },
+    {
+      key: 'GOOGLE_CLIENT_ID',
+      requiredFor: 'YouTube Data API v3 OAuth client',
+      configured: Boolean(googleClientId),
+      valid: Boolean(googleClientId),
+      source: googleIdResolved.source,
+      note: googleClientId
+        ? `Configured (${googleIdResolved.source})`
+        : 'Pending Google Cloud OAuth Client ID',
+    },
+    {
+      key: 'GOOGLE_CLIENT_SECRET',
+      requiredFor: 'YouTube Data API v3 OAuth token exchange',
+      configured: Boolean(googleClientSecret),
+      valid: Boolean(googleClientSecret),
+      source: googleSecretResolved.source,
+      note: googleClientSecret
+        ? `Configured & encrypted (${googleSecretResolved.source})`
+        : 'Pending Google Cloud OAuth Secret',
+    },
+    {
+      key: 'TIKTOK_CLIENT_KEY',
+      requiredFor: 'TikTok Login Kit & Content Posting API v2',
+      configured: Boolean(tiktokClientKey),
+      valid: Boolean(tiktokClientKey),
+      source: tiktokKeyResolved.source,
+      note: tiktokClientKey
+        ? `Configured (${tiktokKeyResolved.source})`
+        : 'Pending TikTok Developer Client Key',
+    },
+    {
+      key: 'TIKTOK_CLIENT_SECRET',
+      requiredFor: 'TikTok OAuth 2.0 PKCE token exchange',
+      configured: Boolean(tiktokClientSecret),
+      valid: Boolean(tiktokClientSecret),
+      source: tiktokSecretResolved.source,
+      note: tiktokClientSecret
+        ? `Configured & encrypted (${tiktokSecretResolved.source})`
+        : 'Pending TikTok Developer Client Secret',
     },
     {
       key: databaseDialect === 'postgres' ? 'DATABASE_URL' : 'SQLITE_PATH',
@@ -168,7 +257,7 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     },
     {
       key: 'SESSION_SECRET',
-      requiredFor: 'Cookie & token HMAC signing',
+      requiredFor: 'Cookie & signed media URL HMAC signing',
       configured: Boolean(sessionSecret),
       valid: !isProd || sessionSecretValid,
       source: sessionResolved.source,
@@ -196,7 +285,7 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     },
     {
       key: 'GEMINI_API_KEY',
-      requiredFor: 'AI Content Studio & article drafting',
+      requiredFor: 'AI Content Studio & multi-platform drafting',
       configured: geminiConfigured,
       valid: true,
       source: geminiResolved.source,
@@ -241,9 +330,14 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     configuredSqlitePath,
     sqliteRestartRequired,
     linkedinConfigured,
+    facebookConfigured,
+    instagramConfigured,
+    youtubeConfigured,
+    tiktokConfigured,
     geminiConfigured,
     appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,
+    metaGraphApiVersion,
     newsplusApiBase: newsplusBase,
     warnings,
     checks,

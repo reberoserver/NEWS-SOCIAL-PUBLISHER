@@ -1,5 +1,48 @@
 export type UserRole = 'admin' | 'editor' | 'viewer';
 
+export type SocialPlatform = 'linkedin' | 'facebook' | 'instagram' | 'youtube' | 'tiktok';
+
+export type SocialAccountType =
+  | 'personal'
+  | 'organization'
+  | 'page'
+  | 'business'
+  | 'creator'
+  | 'channel';
+
+export type MediaKind = 'image' | 'video';
+
+export interface PostMediaItem {
+  url: string;
+  kind: MediaKind;
+  mimeType?: string;
+  fileName?: string;
+  sizeBytes?: number;
+}
+
+export interface PlatformPostConfig {
+  // YouTube specific
+  youtubeTitle?: string;
+  youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+  youtubeCategoryId?: string;
+  youtubeMadeForKids?: boolean;
+  // Instagram specific
+  instagramMediaType?: 'IMAGE' | 'REELS' | 'CAROUSEL';
+  instagramShareToFeed?: boolean;
+  // Facebook Pages specific
+  facebookPostType?: 'auto' | 'text' | 'link' | 'photo' | 'video';
+  // TikTok specific
+  tiktokPrivacyLevel?:
+    | 'PUBLIC_TO_EVERYONE'
+    | 'MUTUAL_FOLLOW_FRIENDS'
+    | 'FOLLOWER_OF_CREATOR'
+    | 'SELF_ONLY';
+  tiktokDisableComment?: boolean;
+  tiktokDisableDuet?: boolean;
+  tiktokDisableStitch?: boolean;
+  tiktokPostMode?: 'DIRECT_POST' | 'MEDIA_UPLOAD';
+}
+
 export type PostStatus =
   | 'draft'
   | 'pending_approval'
@@ -27,6 +70,13 @@ export type AdminSettingKey =
   | 'LINKEDIN_CLIENT_ID'
   | 'LINKEDIN_CLIENT_SECRET'
   | 'LINKEDIN_API_VERSION'
+  | 'FACEBOOK_APP_ID'
+  | 'FACEBOOK_APP_SECRET'
+  | 'META_GRAPH_API_VERSION'
+  | 'GOOGLE_CLIENT_ID'
+  | 'GOOGLE_CLIENT_SECRET'
+  | 'TIKTOK_CLIENT_KEY'
+  | 'TIKTOK_CLIENT_SECRET'
   | 'SQLITE_PATH'
   | 'SESSION_SECRET'
   | 'TOKEN_ENCRYPTION_KEY'
@@ -38,6 +88,9 @@ export type AdminSettingKey =
 export type AdminSettingGroup =
   | 'runtime'
   | 'linkedin'
+  | 'meta'
+  | 'youtube'
+  | 'tiktok'
   | 'security'
   | 'services'
   | 'admin_access';
@@ -65,8 +118,18 @@ export interface AdminSettingSummary {
   updatedBy: string;
 }
 
+export type DiagnosticServiceId =
+  | 'linkedin'
+  | 'facebook'
+  | 'instagram'
+  | 'youtube'
+  | 'tiktok'
+  | 'gemini'
+  | 'newsplus'
+  | 'database';
+
 export interface ServiceConnectionDiagnostic {
-  service: 'linkedin' | 'gemini' | 'newsplus' | 'database';
+  service: DiagnosticServiceId;
   label: string;
   status: SettingHealthStatus;
   statusLabel: string;
@@ -115,9 +178,14 @@ export interface EnvironmentStatusReport {
   configuredSqlitePath: string;
   sqliteRestartRequired: boolean;
   linkedinConfigured: boolean;
+  facebookConfigured: boolean;
+  instagramConfigured: boolean;
+  youtubeConfigured: boolean;
+  tiktokConfigured: boolean;
   geminiConfigured: boolean;
   appUrl: string;
   linkedinApiVersion: string;
+  metaGraphApiVersion: string;
   newsplusApiBase: string;
   warnings: string[];
   checks: EnvCheckItem[];
@@ -142,8 +210,8 @@ export interface WorkspaceUser {
 
 export interface SocialAccountSummary {
   id: string;
-  platform: 'linkedin';
-  accountType: 'personal' | 'organization';
+  platform: SocialPlatform;
+  accountType: SocialAccountType;
   platformAccountId: string;
   profileUrl: string;
   displayName: string;
@@ -151,10 +219,19 @@ export interface SocialAccountSummary {
   avatarUrl: string;
   scopes: string;
   status: AccountStatus;
+  metadata?: Record<string, unknown>;
+  parentAccountId?: string | null;
   tokenExpiresAt: string | null;
   hasRefreshToken: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ArticleLinkedPostRef {
+  postId: string;
+  platform: SocialPlatform;
+  status: PostStatus;
+  platformUrl?: string;
 }
 
 export interface NewsArticleItem {
@@ -172,6 +249,7 @@ export interface NewsArticleItem {
   fetchedAt: string;
   status: 'new' | 'drafted' | 'ignored';
   linkedPostId: string | null;
+  linkedPosts: ArticleLinkedPostRef[];
 }
 
 export interface PostRecord {
@@ -180,6 +258,7 @@ export interface PostRecord {
   content: string;
   hashtags: string[];
   mediaUrls: string[];
+  mediaItems: PostMediaItem[];
   articleId: string | null;
   articleUrl: string;
   articleTitle: string;
@@ -187,7 +266,10 @@ export interface PostRecord {
   articleImageUrl: string;
   accountId: string | null;
   accountName?: string;
-  platform: 'linkedin';
+  platform: SocialPlatform;
+  distributionGroupId: string;
+  platformConfig: PlatformPostConfig;
+  platformUrl: string;
   status: PostStatus;
   aiGenerated: boolean;
   approvalRequired: boolean;
@@ -208,13 +290,14 @@ export interface PublishingHistoryItem {
   id: string;
   postId: string;
   accountId: string | null;
-  platform: string;
+  platform: SocialPlatform | string;
   accountName: string;
   postContent: string;
   articleUrl: string;
   articleTitle: string;
   status: 'published' | 'failed';
   platformPostId: string;
+  platformUrl: string;
   errorDetails: string;
   approvedBy: string;
   publishedAt: string;
@@ -242,6 +325,16 @@ export interface AppSettingsMap {
   target_linkedin_profile_url: string;
 }
 
+export interface PlatformBreakdownItem {
+  platform: SocialPlatform;
+  connectedAccounts: number;
+  totalAccounts?: number;
+  published: number;
+  scheduled: number;
+  drafts: number;
+  failed: number;
+}
+
 export interface DashboardSummary {
   counts: {
     total: number;
@@ -251,6 +344,7 @@ export interface DashboardSummary {
     pendingApproval: number;
     failed: number;
   };
+  platformBreakdown: PlatformBreakdownItem[];
   connectedAccounts: SocialAccountSummary[];
   recentActivity: PublishingHistoryItem[];
   upcomingScheduled: PostRecord[];

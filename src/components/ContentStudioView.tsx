@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import {
+  AlertTriangle,
   Calendar,
   Check,
+  ExternalLink,
+  Film,
   ImagePlus,
   Link2,
   Plus,
@@ -11,14 +14,19 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { ALL_SOCIAL_PLATFORMS, getPlatformSpec, isValidSocialPlatform } from '../../shared/platforms';
 import type {
   AppSettingsMap,
+  PlatformPostConfig,
+  PostMediaItem,
   PostRecord,
   SocialAccountSummary,
+  SocialPlatform,
   WorkspaceUser,
 } from '../../shared/types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, uploadMediaFile } from '../lib/api';
 import { formatKigaliDateTime, getKigaliDateAndTimeParts, kigaliLocalToUtcIso } from '../utils/timezone';
+import { PlatformBadge, PlatformIcon } from './PlatformBadge';
 import { PostStatusText } from './StatusText';
 
 interface ContentStudioViewProps {
@@ -43,34 +51,54 @@ export function ContentStudioView({
   const canEdit = user.role === 'admin' || user.role === 'editor';
   const isAdmin = user.role === 'admin';
 
+  const [queueFilter, setQueueFilter] = useState<'all' | SocialPlatform>('all');
   const selectedPost = useMemo(
     () => posts.find((p) => p.id === selectedPostId) ?? null,
     [posts, selectedPostId],
   );
 
+  const [platform, setPlatform] = useState<SocialPlatform>('linkedin');
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
   const [hashtagInput, setHashtagInput] = useState('');
   const [hashtags, setHashtags] = useState<string[]>([]);
-  const [mediaUrls, setMediaUrls] = useState<string[]>([]);
+  const [mediaItems, setMediaItems] = useState<PostMediaItem[]>([]);
   const [articleUrl, setArticleUrl] = useState('');
   const [articleTitle, setArticleTitle] = useState('');
   const [articleImageUrl, setArticleImageUrl] = useState('');
   const [accountId, setAccountId] = useState<string>('');
+  const [platformConfig, setPlatformConfig] = useState<PlatformPostConfig>({});
   const [aiGenerated, setAiGenerated] = useState(false);
 
   const [aiTopic, setAiTopic] = useState('');
   const [aiTone, setAiTone] = useState('Executive & Analytical');
+  const [aiMultiPlatforms, setAiMultiPlatforms] = useState<SocialPlatform[]>([]);
   const [showAiBrief, setShowAiBrief] = useState(false);
 
-  const [scheduleDate, setScheduleDate] = useState(() => getKigaliDateAndTimeParts(new Date(Date.now() + 3600_000)).date);
-  const [scheduleTime, setScheduleTime] = useState(() => getKigaliDateAndTimeParts(new Date(Date.now() + 3600_000)).time);
+  const [scheduleDate, setScheduleDate] = useState(
+    () => getKigaliDateAndTimeParts(new Date(Date.now() + 3600_000)).date,
+  );
+  const [scheduleTime, setScheduleTime] = useState(
+    () => getKigaliDateAndTimeParts(new Date(Date.now() + 3600_000)).time,
+  );
   const [showScheduleBox, setShowScheduleBox] = useState(false);
 
   const [busy, setBusy] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+    url?: string;
+  } | null>(null);
 
-  const defaultConnectedAccount = accounts.find((a) => a.status === 'connected');
+  const platformAccounts = useMemo(
+    () => accounts.filter((a) => a.platform === platform),
+    [accounts, platform],
+  );
+  const defaultConnectedForPlatform = useMemo(
+    () => platformAccounts.find((a) => a.status === 'connected') ?? null,
+    [platformAccounts],
+  );
+
   const lastPostIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -79,14 +107,29 @@ export function ContentStudioView({
     lastPostIdRef.current = nextId;
 
     if (selectedPost) {
+      const nextPlatform = isValidSocialPlatform(selectedPost.platform)
+        ? selectedPost.platform
+        : 'linkedin';
+      setPlatform(nextPlatform);
       setTitle(selectedPost.title);
       setContent(selectedPost.content);
       setHashtags(selectedPost.hashtags);
-      setMediaUrls(selectedPost.mediaUrls);
+      const normalizedMedia: PostMediaItem[] =
+        selectedPost.mediaItems && selectedPost.mediaItems.length > 0
+          ? selectedPost.mediaItems
+          : selectedPost.mediaUrls.map((url) => ({
+              url,
+              kind: /\.(mp4|mov|webm|m4v)(\?|$)/i.test(url) ? 'video' : 'image',
+            }));
+      setMediaItems(normalizedMedia);
       setArticleUrl(selectedPost.articleUrl);
       setArticleTitle(selectedPost.articleTitle);
       setArticleImageUrl(selectedPost.articleImageUrl);
-      setAccountId(selectedPost.accountId || defaultConnectedAccount?.id || '');
+      setPlatformConfig(selectedPost.platformConfig ?? {});
+      const matchingConnected = accounts.find(
+        (a) => a.platform === nextPlatform && a.status === 'connected',
+      );
+      setAccountId(selectedPost.accountId || matchingConnected?.id || '');
       setAiGenerated(selectedPost.aiGenerated);
       if (selectedPost.scheduledAt) {
         const parts = getKigaliDateAndTimeParts(selectedPost.scheduledAt);
@@ -100,14 +143,24 @@ export function ContentStudioView({
       setTitle('');
       setContent('');
       setHashtags([]);
-      setMediaUrls([]);
+      setMediaItems([]);
       setArticleUrl('');
       setArticleTitle('');
       setArticleImageUrl('');
-      setAccountId(defaultConnectedAccount?.id || '');
+      setPlatformConfig({});
+      const matchingConnected = accounts.find(
+        (a) => a.platform === platform && a.status === 'connected',
+      );
+      setAccountId(matchingConnected?.id || '');
       setAiGenerated(false);
     }
-  }, [selectedPost, defaultConnectedAccount?.id]);
+  }, [selectedPost, accounts]);
+
+  const handlePlatformChange = (nextPlatform: SocialPlatform) => {
+    setPlatform(nextPlatform);
+    const matching = accounts.find((a) => a.platform === nextPlatform && a.status === 'connected');
+    setAccountId(matching?.id || '');
+  };
 
   const handleNewBlank = () => {
     onSelectPost(null);
@@ -125,28 +178,24 @@ export function ContentStudioView({
     setHashtagInput('');
   };
 
-  const handleImageUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+  const handleMediaUpload = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    setBusy('Uploading image...');
+    setBusy('Uploading media...');
     setFeedback(null);
     try {
-      const uploaded: string[] = [];
+      const uploaded: PostMediaItem[] = [];
       for (const file of Array.from(files).slice(0, 10)) {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result));
-          reader.onerror = () => reject(new Error('Failed to read image file'));
-          reader.readAsDataURL(file);
-        });
-        const res = await apiFetch<{ url: string }>('/api/uploads', {
-          method: 'POST',
-          body: JSON.stringify({ dataUrl }),
-        });
-        uploaded.push(res.url);
+        const item = await uploadMediaFile(file);
+        uploaded.push(item);
       }
-      setMediaUrls((prev) => [...prev, ...uploaded].slice(0, 20));
-      setFeedback({ type: 'success', message: `${uploaded.length} image(s) attached.` });
+      setMediaItems((prev) => [...prev, ...uploaded].slice(0, 20));
+      const videoCount = uploaded.filter((u) => u.kind === 'video').length;
+      const imgCount = uploaded.length - videoCount;
+      setFeedback({
+        type: 'success',
+        message: `Attached ${imgCount > 0 ? `${imgCount} image(s)` : ''}${imgCount > 0 && videoCount > 0 ? ' & ' : ''}${videoCount > 0 ? `${videoCount} video(s)` : ''}.`,
+      });
     } catch (err) {
       setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Upload failed' });
     } finally {
@@ -157,21 +206,25 @@ export function ContentStudioView({
 
   const savePost = async (submitForApproval = false): Promise<PostRecord | null> => {
     if (!content.trim()) {
-      setFeedback({ type: 'error', message: 'Post content cannot be empty.' });
+      setFeedback({ type: 'error', message: 'Post content / caption cannot be empty.' });
       return null;
     }
     setBusy(submitForApproval ? 'Submitting...' : 'Saving...');
     setFeedback(null);
+    const mediaUrls = mediaItems.map((m) => m.url);
     try {
       let saved: PostRecord;
       if (selectedPost) {
         const res = await apiFetch<{ post: PostRecord }>(`/api/posts/${selectedPost.id}`, {
           method: 'PATCH',
           body: JSON.stringify({
+            platform,
             title,
             content,
             hashtags,
             mediaUrls,
+            mediaItems,
+            platformConfig,
             articleUrl,
             accountId: accountId || null,
             aiGenerated,
@@ -185,10 +238,13 @@ export function ContentStudioView({
         const res = await apiFetch<{ post: PostRecord }>('/api/posts', {
           method: 'POST',
           body: JSON.stringify({
+            platform,
             title,
             content,
             hashtags,
             mediaUrls,
+            mediaItems,
+            platformConfig,
             articleUrl,
             articleTitle,
             articleImageUrl,
@@ -219,21 +275,81 @@ export function ContentStudioView({
       setFeedback({ type: 'error', message: 'Enter a topic or brief for AI generation.' });
       return;
     }
-    setBusy('Generating post with Gemini...');
+    setBusy('Generating with Gemini...');
     setFeedback(null);
     try {
-      const res = await apiFetch<{ content: string; hashtags: string[] }>('/api/ai/generate', {
-        method: 'POST',
-        body: JSON.stringify({ topic: aiTopic, tone: aiTone, includeUrl: articleUrl || undefined }),
-      });
-      setContent(res.content);
-      setHashtags(res.hashtags);
-      setAiGenerated(true);
-      setShowAiBrief(false);
-      setFeedback({
-        type: 'success',
-        message: 'AI draft generated. Review carefully and obtain Admin approval before publishing.',
-      });
+      if (aiMultiPlatforms.length > 0 && !selectedPost) {
+        const targets = Array.from(new Set<SocialPlatform>([platform, ...aiMultiPlatforms]));
+        const res = await apiFetch<{
+          drafts: Record<string, { title: string; content: string; hashtags: string[] }>;
+        }>('/api/ai/generate-multi', {
+          method: 'POST',
+          body: JSON.stringify({
+            topic: aiTopic,
+            platforms: targets,
+            tone: aiTone,
+            includeUrl: articleUrl || undefined,
+          }),
+        });
+
+        const groupId = crypto.randomUUID();
+        let primaryPostId: string | null = null;
+        for (const targetPlatform of targets) {
+          const d = res.drafts[targetPlatform];
+          if (!d) continue;
+          const acc = accounts.find((a) => a.platform === targetPlatform && a.status === 'connected');
+          const created = await apiFetch<{ post: PostRecord }>('/api/posts', {
+            method: 'POST',
+            body: JSON.stringify({
+              platform: targetPlatform,
+              title: d.title,
+              content: d.content,
+              hashtags: d.hashtags,
+              mediaUrls: mediaItems.map((m) => m.url),
+              mediaItems,
+              platformConfig: targetPlatform === 'youtube' ? { youtubeTitle: d.title.slice(0, 100) } : {},
+              articleUrl,
+              accountId: acc?.id || null,
+              distributionGroupId: groupId,
+              aiGenerated: true,
+            }),
+          });
+          if (targetPlatform === platform) primaryPostId = created.post.id;
+        }
+        await onRefreshAll();
+        if (primaryPostId) onSelectPost(primaryPostId);
+        setShowAiBrief(false);
+        setAiMultiPlatforms([]);
+        setFeedback({
+          type: 'success',
+          message: `Created ${targets.length} platform-tailored AI drafts (${targets.map((p) => getPlatformSpec(p).shortLabel).join(', ')}).`,
+        });
+      } else {
+        const res = await apiFetch<{ title?: string; content: string; hashtags: string[] }>(
+          '/api/ai/generate',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              topic: aiTopic,
+              platform,
+              tone: aiTone,
+              includeUrl: articleUrl || undefined,
+            }),
+          },
+        );
+        if (res.title && !title) setTitle(res.title);
+        if (platform === 'youtube' && res.title) {
+          setPlatformConfig((prev) => ({ ...prev, youtubeTitle: res.title!.slice(0, 100) }));
+        }
+        setContent(res.content);
+        setHashtags(res.hashtags);
+        setAiGenerated(true);
+        setShowAiBrief(false);
+        setFeedback({
+          type: 'success',
+          message: `AI draft generated for ${getPlatformSpec(platform).label}. Review carefully before publishing.`,
+        });
+      }
     } catch (err) {
       setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'AI error' });
     } finally {
@@ -251,7 +367,7 @@ export function ContentStudioView({
     try {
       const res = await apiFetch<{ content: string; hashtags: string[] }>('/api/ai/transform', {
         method: 'POST',
-        body: JSON.stringify({ content, mode, tone: aiTone }),
+        body: JSON.stringify({ content, mode, platform, tone: aiTone }),
       });
       if (mode !== 'hashtags') {
         setContent(res.content);
@@ -323,23 +439,27 @@ export function ContentStudioView({
   const handlePublishNow = async () => {
     const saved = await savePost(false);
     if (!saved) return;
-    setBusy('Publishing to LinkedIn...');
+    const spec = getPlatformSpec(platform);
+    setBusy(`Publishing to ${spec.label}...`);
     setFeedback(null);
     try {
-      const res = await apiFetch<{ ok: boolean; platformPostId?: string; error?: string }>(
-        `/api/posts/${saved.id}/publish`,
-        { method: 'POST' },
-      );
+      const res = await apiFetch<{
+        ok: boolean;
+        platformPostId?: string;
+        platformUrl?: string;
+        error?: string;
+      }>(`/api/posts/${saved.id}/publish`, { method: 'POST' });
       await onRefreshAll();
       setFeedback({
         type: 'success',
-        message: `Published to LinkedIn! Post ID: ${res.platformPostId}`,
+        message: `Published to ${spec.label}! Post ID: ${res.platformPostId}`,
+        url: res.platformUrl,
       });
     } catch (err) {
       await onRefreshAll();
       setFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'LinkedIn publication failed',
+        message: err instanceof Error ? err.message : `${spec.label} publication failed`,
       });
     } finally {
       setBusy(null);
@@ -361,31 +481,77 @@ export function ContentStudioView({
     }
   };
 
-  const previewAuthor =
-    accounts.find((a) => a.id === accountId)?.displayName ||
-    defaultConnectedAccount?.displayName ||
-    'Julius Musoni';
+  const spec = getPlatformSpec(platform);
 
-  const previewAvatar =
-    accounts.find((a) => a.id === accountId)?.avatarUrl || defaultConnectedAccount?.avatarUrl || '';
+  const filteredQueuePosts = useMemo(
+    () =>
+      queueFilter === 'all' ? posts : posts.filter((p) => p.platform === queueFilter),
+    [posts, queueFilter],
+  );
+
+  const selectedAccount =
+    accounts.find((a) => a.id === accountId) || defaultConnectedForPlatform;
+  const previewAuthor = selectedAccount?.displayName || `News+ ${spec.label}`;
+  const previewAvatar = selectedAccount?.avatarUrl || '';
+  const previewInitials =
+    previewAuthor
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0]?.toUpperCase())
+      .join('') || spec.shortLabel;
 
   const previewCombinedText = useMemo(() => {
     const parts = [content.trim()];
-    if (articleUrl.trim() && !content.includes(articleUrl.trim())) {
-      parts.push(`Read full story on News+: ${articleUrl.trim()}`);
+    if (
+      (platform === 'linkedin' || platform === 'facebook' || platform === 'youtube') &&
+      articleUrl.trim() &&
+      !content.includes(articleUrl.trim())
+    ) {
+      parts.push(`Full story on News+: ${articleUrl.trim()}`);
+    } else if (
+      platform === 'instagram' &&
+      articleUrl.trim() &&
+      !content.toLowerCase().includes('newsplus.ink')
+    ) {
+      parts.push('Full coverage on News+ (newsplus.ink)');
     }
     if (hashtags.length > 0) {
       const missing = hashtags.filter((t) => !content.toLowerCase().includes(t.toLowerCase()));
       if (missing.length > 0) parts.push(missing.join(' '));
     }
     return parts.filter(Boolean).join('\n\n');
-  }, [content, articleUrl, hashtags]);
+  }, [content, articleUrl, hashtags, platform]);
+
+  const platformRequirementWarning = useMemo(() => {
+    const images = mediaItems.filter((m) => m.kind === 'image');
+    const videos = mediaItems.filter((m) => m.kind === 'video');
+    if (platform === 'instagram' && images.length === 0 && videos.length === 0) {
+      return 'Instagram Graph API requires at least 1 image or Reels video (text-only posts are not permitted).';
+    }
+    if (platform === 'youtube') {
+      if (videos.length === 0) {
+        return 'YouTube Data API v3 requires a video upload (MP4, MOV, or WebM).';
+      }
+      if (!(platformConfig.youtubeTitle || title).trim()) {
+        return 'YouTube requires a Video Title (max 100 characters).';
+      }
+    }
+    if (platform === 'tiktok' && videos.length === 0 && images.length === 0) {
+      return 'TikTok Content Posting API v2 requires a video upload or photo carousel images.';
+    }
+    if (previewCombinedText.length > spec.maxCaptionLength) {
+      return `Caption exceeds ${spec.label} limit (${previewCombinedText.length} / ${spec.maxCaptionLength} chars).`;
+    }
+    return null;
+  }, [platform, mediaItems, platformConfig.youtubeTitle, title, previewCombinedText.length, spec]);
 
   const mustApproveBeforePublish =
     Boolean(settings?.require_approval_for_all ?? true) ||
     (aiGenerated && Boolean(settings?.require_approval_for_ai ?? true));
   const isApproved = Boolean(selectedPost?.approvedBy && selectedPost?.approvedAt);
-  const isLockedPublished = selectedPost?.status === 'published' || selectedPost?.status === 'publishing';
+  const isLockedPublished =
+    selectedPost?.status === 'published' || selectedPost?.status === 'publishing';
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -405,13 +571,45 @@ export function ContentStudioView({
           )}
         </div>
 
+        <div className="mt-3 flex flex-wrap gap-1">
+          <button
+            type="button"
+            onClick={() => setQueueFilter('all')}
+            className={`px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+              queueFilter === 'all'
+                ? 'bg-blue-600 text-white'
+                : 'bg-[#090d16] text-slate-400 hover:text-white'
+            }`}
+          >
+            All ({posts.length})
+          </button>
+          {ALL_SOCIAL_PLATFORMS.map((p) => {
+            const pSpec = getPlatformSpec(p);
+            const cnt = posts.filter((item) => item.platform === p).length;
+            return (
+              <button
+                key={p}
+                type="button"
+                onClick={() => setQueueFilter(p)}
+                className={`px-2 py-1 text-[11px] font-medium rounded-md cursor-pointer ${
+                  queueFilter === p
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-[#090d16] text-slate-400 hover:text-white'
+                }`}
+              >
+                {pSpec.shortLabel} {cnt > 0 ? `(${cnt})` : ''}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="mt-3 space-y-1 max-h-[540px] overflow-y-auto pr-1">
-          {posts.length === 0 ? (
+          {filteredQueuePosts.length === 0 ? (
             <p className="py-6 text-center text-xs text-slate-400">
-              No drafts yet. Compose a post or import from News+ Feed.
+              No drafts match this filter.
             </p>
           ) : (
-            posts.map((post) => {
+            filteredQueuePosts.map((post) => {
               const active = post.id === selectedPostId;
               return (
                 <button
@@ -425,14 +623,22 @@ export function ContentStudioView({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <PostStatusText status={post.status} />
+                    <PlatformBadge platform={post.platform} compact />
                     <span className="text-[11px] text-slate-500 font-mono tabular-nums">
                       {post.scheduledAt
                         ? getKigaliDateAndTimeParts(post.scheduledAt).date
                         : post.createdAt.slice(0, 10)}
                     </span>
                   </div>
-                  <p className="mt-1.5 text-xs font-medium text-slate-200 line-clamp-2">
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <PostStatusText status={post.status} />
+                    {post.mediaUrls.length > 0 && (
+                      <span className="text-[10px] font-mono text-slate-400">
+                        {post.mediaUrls.length} media
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs font-medium text-slate-200 line-clamp-2">
                     {post.title || post.content}
                   </p>
                 </button>
@@ -447,10 +653,10 @@ export function ContentStudioView({
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/10">
           <div>
             <h2 className="text-base font-semibold text-white">
-              {selectedPost ? 'Edit LinkedIn Post' : 'Compose New LinkedIn Post'}
+              {selectedPost ? `Edit ${spec.label} Post` : `Compose New ${spec.label} Post`}
             </h2>
             {selectedPost && (
-              <div className="mt-1 flex items-center gap-2 text-xs text-slate-400">
+              <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
                 <PostStatusText status={selectedPost.status} />
                 {selectedPost.approvedBy && (
                   <>
@@ -474,22 +680,69 @@ export function ContentStudioView({
           )}
         </div>
 
+        {/* Platform Selector */}
+        <div className="space-y-2">
+          <span className="block text-xs font-medium text-slate-300">Target Social Platform</span>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {ALL_SOCIAL_PLATFORMS.map((p) => {
+              const pSpec = getPlatformSpec(p);
+              const active = platform === p;
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  disabled={!canEdit || isLockedPublished}
+                  onClick={() => handlePlatformChange(p)}
+                  className={`flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer disabled:opacity-60 ${
+                    active
+                      ? 'bg-[#161f30] border-blue-500 text-white'
+                      : 'bg-[#090d16] border-white/10 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <PlatformIcon platform={p} className="w-3.5 h-3.5" />
+                  <span className="truncate">{pSpec.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-slate-400">
+            <span className="text-slate-200 font-medium">{spec.label}</span> · {spec.officialApiName} · Max {spec.maxCaptionLength.toLocaleString()} chars
+          </p>
+        </div>
+
         {feedback && (
           <div
             role="alert"
-            className={`text-xs px-3.5 py-2.5 rounded-lg border ${
+            className={`text-xs px-3.5 py-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
               feedback.type === 'success'
                 ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
                 : 'bg-red-950/40 border-red-500/30 text-red-300'
             }`}
           >
-            {feedback.message}
+            <span>{feedback.message}</span>
+            {feedback.url && (
+              <a
+                href={feedback.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-blue-300 hover:underline font-medium"
+              >
+                View Live Post <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
           </div>
         )}
 
         {selectedPost?.status === 'failed' && selectedPost.errorMessage && (
           <div className="text-xs px-3.5 py-2.5 rounded-lg border bg-red-950/30 border-red-500/25 text-red-300">
             Last error: {selectedPost.errorMessage}
+          </div>
+        )}
+
+        {platformRequirementWarning && (
+          <div className="text-xs px-3.5 py-2.5 rounded-lg border bg-amber-950/30 border-amber-500/25 text-amber-300 flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{platformRequirementWarning}</span>
           </div>
         )}
 
@@ -506,6 +759,37 @@ export function ContentStudioView({
               placeholder="e.g., Why independent African business journalism matters for cross-border capital allocation..."
               className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500"
             />
+            {!selectedPost && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-slate-400">
+                  Optionally cross-generate linked drafts for additional channels:
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {ALL_SOCIAL_PLATFORMS.filter((p) => p !== platform).map((p) => {
+                    const checked = aiMultiPlatforms.includes(p);
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() =>
+                          setAiMultiPlatforms((prev) =>
+                            checked ? prev.filter((item) => item !== p) : [...prev, p],
+                          )
+                        }
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] rounded-md border cursor-pointer ${
+                          checked
+                            ? 'bg-blue-600/20 border-blue-500/50 text-white'
+                            : 'bg-[#111827] border-white/10 text-slate-400'
+                        }`}
+                      >
+                        <PlatformIcon platform={p} className="w-3 h-3" />
+                        {getPlatformSpec(p).shortLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <select
                 aria-label="AI Tone"
@@ -524,7 +808,9 @@ export function ContentStudioView({
                 onClick={handleAiGenerate}
                 className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-md disabled:opacity-50 cursor-pointer"
               >
-                Generate Draft
+                {aiMultiPlatforms.length > 0 && !selectedPost
+                  ? `Generate ${aiMultiPlatforms.length + 1} Platform Drafts`
+                  : `Generate for ${spec.label}`}
               </button>
             </div>
           </div>
@@ -548,7 +834,7 @@ export function ContentStudioView({
 
           <div>
             <label htmlFor="post-account" className="block text-xs font-medium text-slate-300 mb-1">
-              Target Account
+              Target {spec.label} Account
             </label>
             <select
               id="post-account"
@@ -558,35 +844,167 @@ export function ContentStudioView({
               className="w-full px-3 py-2 text-xs bg-[#090d16] border border-white/10 rounded-lg text-white focus:outline-none focus:border-blue-500 disabled:opacity-60"
             >
               <option value="">
-                {defaultConnectedAccount
-                  ? `${defaultConnectedAccount.displayName} (Default)`
-                  : 'Julius Musoni (Connect LinkedIn in Settings)'}
+                {defaultConnectedForPlatform
+                  ? `${defaultConnectedForPlatform.displayName} (Default)`
+                  : `Connect ${spec.label} in Accounts & Setup`}
               </option>
-              {accounts.map((acc) => (
+              {platformAccounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  {acc.displayName} ({acc.status})
+                  {acc.displayName} ({acc.accountType} · {acc.status})
                 </option>
               ))}
             </select>
           </div>
         </div>
 
+        {/* Platform-Specific Controls */}
+        {platform === 'youtube' && (
+          <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label htmlFor="yt-title" className="block text-xs font-medium text-slate-300 mb-1">
+                YouTube Video Title (Required · max 100 chars)
+              </label>
+              <input
+                id="yt-title"
+                type="text"
+                maxLength={100}
+                disabled={!canEdit || isLockedPublished}
+                value={platformConfig.youtubeTitle ?? title}
+                onChange={(e) =>
+                  setPlatformConfig((prev) => ({ ...prev, youtubeTitle: e.target.value }))
+                }
+                placeholder="Compelling YouTube headline..."
+                className="w-full px-3 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+              />
+            </div>
+            <div>
+              <label htmlFor="yt-privacy" className="block text-xs font-medium text-slate-300 mb-1">
+                Visibility
+              </label>
+              <select
+                id="yt-privacy"
+                disabled={!canEdit || isLockedPublished}
+                value={platformConfig.youtubePrivacyStatus ?? 'public'}
+                onChange={(e) =>
+                  setPlatformConfig((prev) => ({
+                    ...prev,
+                    youtubePrivacyStatus: e.target.value as 'public' | 'unlisted' | 'private',
+                  }))
+                }
+                className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+              >
+                <option value="public">Public</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="private">Private</option>
+              </select>
+            </div>
+          </div>
+        )}
+
+        {platform === 'tiktok' && (
+          <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10 space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="tt-privacy" className="block text-xs font-medium text-slate-300 mb-1">
+                  TikTok Privacy Level
+                </label>
+                <select
+                  id="tt-privacy"
+                  disabled={!canEdit || isLockedPublished}
+                  value={platformConfig.tiktokPrivacyLevel ?? 'PUBLIC_TO_EVERYONE'}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({
+                      ...prev,
+                      tiktokPrivacyLevel: e.target.value as PlatformPostConfig['tiktokPrivacyLevel'],
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+                >
+                  <option value="PUBLIC_TO_EVERYONE">Everyone (Public)</option>
+                  <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
+                  <option value="FOLLOWER_OF_CREATOR">Followers</option>
+                  <option value="SELF_ONLY">Only Me (Private / Sandbox)</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="tt-mode" className="block text-xs font-medium text-slate-300 mb-1">
+                  Posting Mode
+                </label>
+                <select
+                  id="tt-mode"
+                  disabled={!canEdit || isLockedPublished}
+                  value={platformConfig.tiktokPostMode ?? 'DIRECT_POST'}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({
+                      ...prev,
+                      tiktokPostMode: e.target.value as 'DIRECT_POST' | 'MEDIA_UPLOAD',
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+                >
+                  <option value="DIRECT_POST">Direct Publish</option>
+                  <option value="MEDIA_UPLOAD">Send to TikTok Draft Inbox</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-4 text-slate-300">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEdit || isLockedPublished}
+                  checked={Boolean(platformConfig.tiktokDisableComment)}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({ ...prev, tiktokDisableComment: e.target.checked }))
+                  }
+                />
+                Disable comments
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEdit || isLockedPublished}
+                  checked={Boolean(platformConfig.tiktokDisableDuet)}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({ ...prev, tiktokDisableDuet: e.target.checked }))
+                  }
+                />
+                Disable duet
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  disabled={!canEdit || isLockedPublished}
+                  checked={Boolean(platformConfig.tiktokDisableStitch)}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({ ...prev, tiktokDisableStitch: e.target.checked }))
+                  }
+                />
+                Disable stitch
+              </label>
+            </div>
+          </div>
+        )}
+
         <div>
           <div className="flex items-center justify-between mb-1.5">
             <label htmlFor="post-content" className="text-xs font-medium text-slate-300">
-              LinkedIn Post Commentary
+              {platform === 'youtube' ? 'YouTube Video Description' : `${spec.label} Caption / Commentary`}
             </label>
-            <span className="text-xs text-slate-400 font-mono tabular-nums">
-              {previewCombinedText.length} / 3,000
+            <span
+              className={`text-xs font-mono tabular-nums ${
+                previewCombinedText.length > spec.maxCaptionLength ? 'text-red-400' : 'text-slate-400'
+              }`}
+            >
+              {previewCombinedText.length.toLocaleString()} / {spec.maxCaptionLength.toLocaleString()}
             </span>
           </div>
           <textarea
             id="post-content"
-            rows={8}
+            rows={7}
             disabled={!canEdit || isLockedPublished}
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="Write your LinkedIn post commentary here..."
+            placeholder={`Write your ${spec.label} copy here...`}
             className="w-full px-3.5 py-2.5 text-sm leading-relaxed bg-[#090d16] border border-white/10 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 disabled:opacity-60"
           />
 
@@ -631,7 +1049,7 @@ export function ContentStudioView({
         {/* Hashtags */}
         <div>
           <label htmlFor="hashtag-input" className="block text-xs font-medium text-slate-300 mb-1.5">
-            Hashtags
+            Hashtags (recommended {spec.recommendedHashtags}, max {spec.maxHashtags})
           </label>
           <div className="flex gap-2">
             <input
@@ -677,7 +1095,7 @@ export function ContentStudioView({
           )}
         </div>
 
-        {/* Article Link & Image Uploads */}
+        {/* Article Link & Image/Video Uploads */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/10">
           <div>
             <label htmlFor="article-url" className="block text-xs font-medium text-slate-300 mb-1">
@@ -698,33 +1116,54 @@ export function ContentStudioView({
 
           <div>
             <span className="block text-xs font-medium text-slate-300 mb-1">
-              Image Attachments (1–20)
+              Images &amp; Video Upload (up to 250 MB)
             </span>
             <label className="inline-flex items-center gap-2 px-3 py-2 text-xs font-medium text-slate-200 bg-[#090d16] hover:bg-white/5 border border-white/10 rounded-lg cursor-pointer w-full">
-              <ImagePlus className="w-4 h-4 text-blue-400 shrink-0" />
-              <span className="whitespace-nowrap">Upload Images</span>
+              {spec.mediaLimits.requiresVideo ? (
+                <Film className="w-4 h-4 text-red-400 shrink-0" />
+              ) : (
+                <ImagePlus className="w-4 h-4 text-blue-400 shrink-0" />
+              )}
+              <span className="whitespace-nowrap truncate">
+                {spec.mediaLimits.requiresVideo ? 'Upload Video (MP4/MOV/WebM)' : 'Upload Image or Video'}
+              </span>
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/gif"
+                accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/quicktime,video/webm"
                 multiple
                 disabled={!canEdit || isLockedPublished}
-                onChange={handleImageUpload}
+                onChange={handleMediaUpload}
                 className="sr-only"
               />
             </label>
           </div>
         </div>
 
-        {mediaUrls.length > 0 && (
-          <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-            {mediaUrls.map((url, idx) => (
-              <div key={`${url}-${idx}`} className="relative group rounded-lg overflow-hidden border border-white/10 bg-[#090d16] aspect-square">
-                <img src={url} alt={`Attachment ${idx + 1}`} className="w-full h-full object-cover" />
+        {mediaItems.length > 0 && (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {mediaItems.map((item, idx) => (
+              <div
+                key={`${item.url}-${idx}`}
+                className="relative group rounded-lg overflow-hidden border border-white/10 bg-[#090d16] aspect-video"
+              >
+                {item.kind === 'video' ? (
+                  <video src={item.url} controls className="w-full h-full object-cover" />
+                ) : (
+                  <img
+                    src={item.url}
+                    alt={`Attachment ${idx + 1}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                )}
+                <span className="absolute bottom-1 left-1 px-1.5 py-0.5 text-[10px] font-mono bg-black/75 text-white rounded">
+                  {item.kind === 'video' ? 'VIDEO' : 'IMG'}
+                </span>
                 {canEdit && !isLockedPublished && (
                   <button
                     type="button"
-                    aria-label={`Remove image ${idx + 1}`}
-                    onClick={() => setMediaUrls(mediaUrls.filter((_, i) => i !== idx))}
+                    aria-label={`Remove media ${idx + 1}`}
+                    onClick={() => setMediaItems(mediaItems.filter((_, i) => i !== idx))}
                     className="absolute top-1 right-1 p-1 bg-black/70 text-white rounded-md hover:bg-red-600 cursor-pointer"
                   >
                     <X className="w-3 h-3" />
@@ -854,7 +1293,7 @@ export function ContentStudioView({
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  {busy === 'Publishing to LinkedIn...' ? 'Publishing...' : 'Publish Now'}
+                  {busy?.startsWith('Publishing to ') ? 'Publishing...' : `Publish to ${spec.shortLabel}`}
                 </button>
               )}
 
@@ -874,12 +1313,12 @@ export function ContentStudioView({
         )}
       </section>
 
-      {/* Right: Real-Time LinkedIn Preview */}
+      {/* Right: Real-Time Platform Preview */}
       <aside className="lg:col-span-4 space-y-4">
         <div className="bg-[#111827] border border-white/10 rounded-xl p-5">
           <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10">
-            <h2 className="text-sm font-semibold text-white">LinkedIn Post Preview</h2>
-            <span className="text-xs text-slate-400">Personal Feed</span>
+            <h2 className="text-sm font-semibold text-white">{spec.label} Preview</h2>
+            <PlatformBadge platform={platform} />
           </div>
 
           {mustApproveBeforePublish && !isApproved && (
@@ -890,69 +1329,147 @@ export function ContentStudioView({
             </div>
           )}
 
-          {/* Simulated LinkedIn Card */}
-          <div className="mt-4 bg-[#1b1f23] border border-white/10 rounded-lg p-4 text-slate-100">
+          {/* Simulated Platform Card */}
+          <div className="mt-4 bg-[#1b1f23] border border-white/10 rounded-lg p-4 text-slate-100 space-y-3">
             <div className="flex items-center gap-3">
               {previewAvatar ? (
                 <img
                   src={previewAvatar}
                   alt={previewAuthor}
                   referrerPolicy="no-referrer"
-                  className="w-11 h-11 rounded-full object-cover"
+                  className="w-10 h-10 rounded-full object-cover"
                 />
               ) : (
-                <div className="w-11 h-11 rounded-full bg-[#0A66C2]/30 flex items-center justify-center text-sm font-semibold text-blue-200">
-                  JM
+                <div className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center text-xs font-semibold text-white">
+                  {previewInitials}
                 </div>
               )}
-              <div>
-                <p className="text-sm font-semibold text-white">{previewAuthor}</p>
-                <p className="text-xs text-slate-400">News+ · Rebero Incorporated Tech Ltd</p>
-                <p className="text-[11px] text-slate-500">Just now · Public</p>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-white truncate">{previewAuthor}</p>
+                <p className="text-[11px] text-slate-400">
+                  {spec.label} · News+ · Just now
+                </p>
               </div>
             </div>
 
-            <div className="mt-3 text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
+            {platform === 'youtube' && (
+              <div className="space-y-1.5">
+                {mediaItems.find((m) => m.kind === 'video') ? (
+                  <video
+                    src={mediaItems.find((m) => m.kind === 'video')!.url}
+                    controls
+                    className="w-full aspect-video rounded-md bg-black object-cover"
+                  />
+                ) : (
+                  <div className="w-full aspect-video rounded-md bg-[#090d16] border border-dashed border-white/15 flex items-center justify-center text-xs text-slate-500">
+                    YouTube 16:9 video preview (upload MP4/MOV/WebM)
+                  </div>
+                )}
+                <p className="text-sm font-semibold text-white">
+                  {(platformConfig.youtubeTitle || title).trim() || 'Untitled YouTube Video'}
+                </p>
+              </div>
+            )}
+
+            {platform === 'tiktok' && (
+              <div>
+                {mediaItems.length > 0 ? (
+                  mediaItems[0].kind === 'video' ? (
+                    <video
+                      src={mediaItems[0].url}
+                      controls
+                      className="w-full max-h-72 rounded-md bg-black object-contain"
+                    />
+                  ) : (
+                    <img
+                      src={mediaItems[0].url}
+                      alt="TikTok preview"
+                      className="w-full h-56 rounded-md object-cover bg-black"
+                    />
+                  )
+                ) : (
+                  <div className="w-full h-44 rounded-md bg-[#090d16] border border-dashed border-white/15 flex items-center justify-center text-xs text-slate-500">
+                    TikTok video or photo carousel required
+                  </div>
+                )}
+              </div>
+            )}
+
+            {platform === 'instagram' && (
+              <div>
+                {mediaItems.length > 0 ? (
+                  mediaItems[0].kind === 'video' ? (
+                    <video
+                      src={mediaItems[0].url}
+                      controls
+                      className="w-full max-h-72 rounded-md bg-black object-cover"
+                    />
+                  ) : (
+                    <img
+                      src={mediaItems[0].url}
+                      alt="Instagram preview"
+                      className="w-full h-52 rounded-md object-cover bg-slate-900"
+                    />
+                  )
+                ) : (
+                  <div className="w-full h-44 rounded-md bg-[#090d16] border border-dashed border-white/15 flex items-center justify-center text-xs text-slate-500">
+                    Instagram requires an image or Reels video
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="text-sm text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
               {previewCombinedText || (
                 <span className="text-slate-500">
-                  Your formatted LinkedIn commentary, article link, and hashtags will appear here.
+                  Your formatted {spec.label} caption and hashtags will appear here.
                 </span>
               )}
             </div>
 
-            {mediaUrls.length > 0 ? (
-              <div
-                className={`mt-3 grid gap-1 rounded-lg overflow-hidden ${
-                  mediaUrls.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
-                }`}
-              >
-                {mediaUrls.slice(0, 4).map((url, idx) => (
-                  <img
-                    key={`prev-${idx}`}
-                    src={url}
-                    alt={`Preview attachment ${idx + 1}`}
-                    className="w-full h-44 object-cover bg-slate-900"
-                  />
-                ))}
-              </div>
-            ) : articleUrl ? (
-              <div className="mt-3 rounded-lg overflow-hidden border border-white/10 bg-[#111827]">
-                {articleImageUrl && (
-                  <img
-                    src={articleImageUrl}
-                    alt={articleTitle || 'Article preview'}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-40 object-cover"
-                  />
-                )}
-                <div className="p-3">
-                  <p className="text-xs font-semibold text-white line-clamp-2">
-                    {articleTitle || 'News+ Article'}
-                  </p>
-                  <p className="mt-1 text-[11px] text-slate-400 truncate">{articleUrl}</p>
+            {(platform === 'linkedin' || platform === 'facebook') &&
+              (mediaItems.length > 0 ? (
+                <div
+                  className={`grid gap-1.5 rounded-lg overflow-hidden ${
+                    mediaItems.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                  }`}
+                >
+                  {mediaItems.slice(0, 4).map((item, idx) =>
+                    item.kind === 'video' ? (
+                      <video
+                        key={`prev-${idx}`}
+                        src={item.url}
+                        controls
+                        className="w-full h-44 object-cover bg-black"
+                      />
+                    ) : (
+                      <img
+                        key={`prev-${idx}`}
+                        src={item.url}
+                        alt={`Preview attachment ${idx + 1}`}
+                        className="w-full h-44 object-cover bg-slate-900"
+                      />
+                    ),
+                  )}
                 </div>
-              </div>
-            ) : null}
+              ) : articleUrl ? (
+                <div className="rounded-lg overflow-hidden border border-white/10 bg-[#111827]">
+                  {articleImageUrl && (
+                    <img
+                      src={articleImageUrl}
+                      alt={articleTitle || 'Article preview'}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-40 object-cover"
+                    />
+                  )}
+                  <div className="p-3">
+                    <p className="text-xs font-semibold text-white line-clamp-2">
+                      {articleTitle || 'News+ Article'}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-400 truncate">{articleUrl}</p>
+                  </div>
+                </div>
+              ) : null)}
           </div>
         </div>
       </aside>
