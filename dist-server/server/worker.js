@@ -574,39 +574,105 @@ async function runMigrations(db) {
     }
   }
 }
-async function getDb() {
+var POSTGRES_FATAL_PREFIX = "[DATABASE-FATAL] PostgreSQL is configured but initialization failed. SQLite fallback is disabled to protect production data.";
+function sanitizeDbErrorMessage(err, connectionString) {
+  const parts = [];
+  if (err instanceof Error) {
+    if (err.message) parts.push(err.message);
+    const code = err.code;
+    if (typeof code === "string" && code && !parts.some((p) => p.includes(code))) {
+      parts.push(`code=${code}`);
+    }
+    const aggregate = err.errors;
+    if (Array.isArray(aggregate)) {
+      for (const sub of aggregate) {
+        if (sub instanceof Error && sub.message) parts.push(sub.message);
+        else if (sub) parts.push(String(sub));
+      }
+    }
+  } else if (err !== void 0 && err !== null) {
+    parts.push(String(err));
+  }
+  let msg = parts.filter(Boolean).join("; ") || "Unknown database error";
+  if (connectionString) {
+    const trimmed = connectionString.trim();
+    if (trimmed) {
+      msg = msg.split(trimmed).join("[REDACTED_DATABASE_URL]");
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.password) {
+        msg = msg.split(parsed.password).join("[REDACTED]");
+        try {
+          const decoded = decodeURIComponent(parsed.password);
+          if (decoded) msg = msg.split(decoded).join("[REDACTED]");
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
+  msg = msg.replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, "$1[REDACTED]$3");
+  msg = msg.replace(/(postgres(?:ql)?:\/\/)([^/\s@]+@)/gi, "$1[REDACTED]@");
+  msg = msg.replace(/(password\s*=\s*)([^\s;&'"]+)/gi, "$1[REDACTED]");
+  return msg;
+}
+async function getDb(factories) {
   if (globalDb.__newsplusDb) return globalDb.__newsplusDb;
   if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
-  globalDb.__newsplusDbInit = (async () => {
+  const initPromise = (async () => {
     const pgUrl = process.env["DATABASE_URL"]?.trim();
+    const runMigrate = factories?.runMigrationsFn ?? runMigrations;
     let client;
     if (pgUrl) {
       try {
-        client = new PostgresDbClient(pgUrl);
         setActiveSqlitePath(void 0);
-        await runMigrations(client);
+        client = factories?.createPostgresClient ? await factories.createPostgresClient(pgUrl) : new PostgresDbClient(pgUrl);
+        await client.get("SELECT 1 AS ok");
+        await runMigrate(client);
+        globalDb.__newsplusDb = client;
+        return client;
       } catch (err) {
-        console.warn(
-          "[AI Studio] PostgreSQL unavailable \u2014 falling back to local SQLite:",
-          err instanceof Error ? err.message : err
-        );
-        const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
-        const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
-        client = await SqliteDbClient.open(resolvedSqlitePath);
-        setActiveSqlitePath(resolvedSqlitePath);
-        await runMigrations(client);
+        if (client) {
+          await client.close().catch(() => {
+          });
+        }
+        globalDb.__newsplusDb = void 0;
+        globalDb.__newsplusDbInit = void 0;
+        setActiveSqlitePath(void 0);
+        const safeDetail = sanitizeDbErrorMessage(err, pgUrl);
+        console.error(`${POSTGRES_FATAL_PREFIX} ${safeDetail}`);
+        const fatalError = new Error(`${POSTGRES_FATAL_PREFIX} Cause: ${safeDetail}`, {
+          cause: new Error(safeDetail)
+        });
+        const code = err instanceof Error ? err.code : void 0;
+        if (typeof code === "string" && code) {
+          fatalError.code = code;
+        }
+        throw fatalError;
       }
-    } else {
+    }
+    try {
       const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
       const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
-      client = await SqliteDbClient.open(resolvedSqlitePath);
+      client = factories?.openSqliteClient ? await factories.openSqliteClient(resolvedSqlitePath) : await SqliteDbClient.open(resolvedSqlitePath);
       setActiveSqlitePath(resolvedSqlitePath);
-      await runMigrations(client);
+      await runMigrate(client);
+      globalDb.__newsplusDb = client;
+      return client;
+    } catch (err) {
+      if (client) {
+        await client.close().catch(() => {
+        });
+      }
+      globalDb.__newsplusDb = void 0;
+      globalDb.__newsplusDbInit = void 0;
+      setActiveSqlitePath(void 0);
+      throw err;
     }
-    globalDb.__newsplusDb = client;
-    return client;
   })();
-  return globalDb.__newsplusDbInit;
+  globalDb.__newsplusDbInit = initPromise;
+  return initPromise;
 }
 async function closeDb() {
   if (globalDb.__newsplusDb) {
@@ -1462,7 +1528,7 @@ Read full coverage on News+: ${article.article_url}`;
        article_url, article_title, article_summary, article_image_url,
        account_id, platform, status, ai_generated, approval_required,
        idempotency_key, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
     [
       postId,
       title,
@@ -1479,7 +1545,8 @@ Read full coverage on News+: ${article.article_url}`;
       article.image_url,
       targetAccountId,
       platform,
-      params.useAi ? 1 : 0,
+      Boolean(params.useAi),
+      true,
       idempotencyKey,
       params.actorEmail,
       now,
@@ -3674,8 +3741,8 @@ async function ensureDefaultAutoConfig(db) {
          id, enabled, paused, daily_target, timezone, schedule_times_json,
          selected_account_ids_json, approval_mode, use_ai, tone,
          last_planned_date, last_error, updated_by, updated_at
-       ) VALUES ('default', 0, 0, 10, 'Africa/Kigali', ?, '[]', 'approval_required', 0, 'editorial', '', '', 'system', ?)`,
-      [JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), (/* @__PURE__ */ new Date()).toISOString()]
+       ) VALUES ('default', ?, ?, 10, 'Africa/Kigali', ?, '[]', 'approval_required', ?, 'editorial', '', '', 'system', ?)`,
+      [false, false, JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), false, (/* @__PURE__ */ new Date()).toISOString()]
     );
   }
 }
@@ -4163,7 +4230,7 @@ Read full coverage on News+: ${chosenArticle.article_url}`;
              approved_by, approved_at, scheduled_at,
              auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
              idempotency_key, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             postId,
             copy.title || chosenArticle.title,
@@ -4181,13 +4248,15 @@ Read full coverage on News+: ${chosenArticle.article_url}`;
             target.account.id,
             target.platform,
             postStatus,
-            aiCopies[target.platform] ? 1 : 0,
-            isAutoApproved ? 0 : 1,
+            Boolean(aiCopies[target.platform]),
+            !isAutoApproved,
             isAutoApproved ? approvalByPolicy : null,
             isAutoApproved ? nowIso : null,
             scheduledAt,
+            true,
             targetDate,
             slotTime,
+            false,
             idempotencyKey,
             actorEmail,
             nowIso,
@@ -4877,7 +4946,7 @@ async function finalizePublishedPost(db, input) {
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           platform_url = ?, error_message = '', is_paused = 0, publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', is_paused = ?, publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [
@@ -4885,6 +4954,7 @@ async function finalizePublishedPost(db, input) {
         now,
         input.platformPostId,
         platformUrl,
+        false,
         now,
         input.postId,
         input.lockToken
@@ -5364,18 +5434,18 @@ async function runWorkerTick() {
              AND scheduled_at IS NOT NULL
              AND scheduled_at <= ?
              AND publish_lock_token = ''
-             AND is_paused = 0
-             AND auto_scheduled = 0
+             AND is_paused = ?
+             AND auto_scheduled = ?
            ORDER BY scheduled_at ASC
            LIMIT 10` : `SELECT id FROM posts
            WHERE status = 'scheduled'
              AND scheduled_at IS NOT NULL
              AND scheduled_at <= ?
              AND publish_lock_token = ''
-             AND is_paused = 0
+             AND is_paused = ?
            ORDER BY scheduled_at ASC
            LIMIT 10`,
-      [nowIso]
+      autoConfig.paused ? [nowIso, false, false] : [nowIso, false]
     );
     for (const row of duePosts) {
       processed += 1;

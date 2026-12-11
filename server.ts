@@ -508,8 +508,8 @@ export async function createApp(): Promise<express.Express> {
     const userId = crypto.randomUUID();
     const passwordHash = await hashPassword(password);
     await db.run(
-      `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, 'admin', ?, 1)`,
-      [userId, email, name, passwordHash],
+      `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, 'admin', ?, ?)`,
+      [userId, email, name, passwordHash, true],
     );
 
     const sessionToken = await createSessionForUser(userId);
@@ -581,8 +581,8 @@ export async function createApp(): Promise<express.Express> {
         const adminId = crypto.randomUUID();
         const pwHash = await hashPassword(password);
         await db.run(
-          `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, 'Julius Musoni', 'admin', ?, 1)`,
-          [adminId, email, pwHash],
+          `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, 'Julius Musoni', 'admin', ?, ?)`,
+          [adminId, email, pwHash, true],
         );
         user = await db.get('SELECT * FROM users WHERE id = ?', [adminId]);
       } else if (!user.active) {
@@ -685,8 +685,8 @@ export async function createApp(): Promise<express.Express> {
     const id = crypto.randomUUID();
     const passwordHash = await hashPassword(password);
     await db.run(
-      'INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, ?, ?, 1)',
-      [id, email, name, role, passwordHash],
+      'INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, ?, ?, ?)',
+      [id, email, name, role, passwordHash, true],
     );
     await recordAuditLog({
       actorId: req.authUser?.id,
@@ -723,7 +723,7 @@ export async function createApp(): Promise<express.Express> {
     const nextActive = typeof active === 'boolean' ? active : Boolean(target.active);
     await db.run('UPDATE users SET role = ?, active = ?, updated_at = ? WHERE id = ?', [
       nextRole,
-      nextActive ? 1 : 0,
+      Boolean(nextActive),
       new Date().toISOString(),
       targetId,
     ]);
@@ -1851,8 +1851,8 @@ export async function createApp(): Promise<express.Express> {
         accountId,
         platform,
         status,
-        aiGenerated ? 1 : 0,
-        approvalRequired ? 1 : 0,
+        Boolean(aiGenerated),
+        Boolean(approvalRequired),
         `post-${crypto.randomUUID()}`,
         req.authUser!.email,
         now,
@@ -2006,7 +2006,7 @@ export async function createApp(): Promise<express.Express> {
         JSON.stringify(nextPlatformConfig),
         nextArticleUrl,
         nextAccountId,
-        nextAi ? 1 : 0,
+        Boolean(nextAi),
         transition.status,
         transition.clearApproval ? null : (existing['approved_by'] ?? null),
         transition.clearApproval ? null : (existing['approved_at'] ?? null),
@@ -2241,7 +2241,8 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: `Cannot pause a ${status} post.` });
       return;
     }
-    await db.run(`UPDATE posts SET is_paused = 1, updated_at = ? WHERE id = ?`, [
+    await db.run(`UPDATE posts SET is_paused = ?, updated_at = ? WHERE id = ?`, [
+      true,
       new Date().toISOString(),
       postId,
     ]);
@@ -2274,7 +2275,8 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: `Cannot resume a ${status} post.` });
       return;
     }
-    await db.run(`UPDATE posts SET is_paused = 0, updated_at = ? WHERE id = ?`, [
+    await db.run(`UPDATE posts SET is_paused = ?, updated_at = ? WHERE id = ?`, [
+      false,
       new Date().toISOString(),
       postId,
     ]);
@@ -2298,8 +2300,8 @@ export async function createApp(): Promise<express.Express> {
     const postId = String(req.params['id'] || '');
     const db = await getDb();
     await db.run(
-      `UPDATE posts SET status = 'cancelled', is_paused = 0, scheduled_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'publishing')`,
-      [new Date().toISOString(), postId],
+      `UPDATE posts SET status = 'cancelled', is_paused = ?, scheduled_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'publishing')`,
+      [false, new Date().toISOString(), postId],
     );
     await syncAutoPublishSlotForPost(postId).catch(() => {});
     await recordAuditLog({

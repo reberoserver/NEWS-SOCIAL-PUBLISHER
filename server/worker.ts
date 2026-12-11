@@ -118,8 +118,8 @@ export async function runWorkerTick(): Promise<{
              AND scheduled_at IS NOT NULL
              AND scheduled_at <= ?
              AND publish_lock_token = ''
-             AND is_paused = 0
-             AND auto_scheduled = 0
+             AND is_paused = ?
+             AND auto_scheduled = ?
            ORDER BY scheduled_at ASC
            LIMIT 10`
         : `SELECT id FROM posts
@@ -127,10 +127,10 @@ export async function runWorkerTick(): Promise<{
              AND scheduled_at IS NOT NULL
              AND scheduled_at <= ?
              AND publish_lock_token = ''
-             AND is_paused = 0
+             AND is_paused = ?
            ORDER BY scheduled_at ASC
            LIMIT 10`,
-      [nowIso],
+      autoConfig.paused ? [nowIso, false, false] : [nowIso, false],
     );
 
     for (const row of duePosts) {

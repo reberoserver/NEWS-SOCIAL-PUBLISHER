@@ -851,7 +851,7 @@ export async function finalizePublishedPost(
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           platform_url = ?, error_message = '', is_paused = 0, publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', is_paused = ?, publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [
@@ -859,6 +859,7 @@ export async function finalizePublishedPost(
         now,
         input.platformPostId,
         platformUrl,
+        false,
         now,
         input.postId,
         input.lockToken,

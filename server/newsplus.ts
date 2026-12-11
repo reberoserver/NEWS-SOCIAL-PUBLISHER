@@ -289,7 +289,7 @@ export async function createDraftFromNewsArticle(params: {
        article_url, article_title, article_summary, article_image_url,
        account_id, platform, status, ai_generated, approval_required,
        idempotency_key, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, 1, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
     [
       postId,
       title,
@@ -306,7 +306,8 @@ export async function createDraftFromNewsArticle(params: {
       article.image_url,
       targetAccountId,
       platform,
-      params.useAi ? 1 : 0,
+      Boolean(params.useAi),
+      true,
       idempotencyKey,
       params.actorEmail,
       now,

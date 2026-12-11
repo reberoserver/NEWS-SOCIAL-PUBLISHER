@@ -374,42 +374,128 @@ export async function runMigrations(db: DbClient): Promise<void> {
   }
 }
 
-export async function getDb(): Promise<DbClient> {
+export const POSTGRES_FATAL_PREFIX =
+  '[DATABASE-FATAL] PostgreSQL is configured but initialization failed. SQLite fallback is disabled to protect production data.';
+
+export interface DbInitFactories {
+  createPostgresClient?: (connectionString: string) => DbClient | Promise<DbClient>;
+  openSqliteClient?: (sqlitePath: string) => Promise<DbClient>;
+  runMigrationsFn?: (db: DbClient) => Promise<void>;
+}
+
+export function sanitizeDbErrorMessage(err: unknown, connectionString?: string): string {
+  const parts: string[] = [];
+  if (err instanceof Error) {
+    if (err.message) parts.push(err.message);
+    const code = (err as Error & { code?: unknown }).code;
+    if (typeof code === 'string' && code && !parts.some((p) => p.includes(code))) {
+      parts.push(`code=${code}`);
+    }
+    const aggregate = (err as Error & { errors?: unknown[] }).errors;
+    if (Array.isArray(aggregate)) {
+      for (const sub of aggregate) {
+        if (sub instanceof Error && sub.message) parts.push(sub.message);
+        else if (sub) parts.push(String(sub));
+      }
+    }
+  } else if (err !== undefined && err !== null) {
+    parts.push(String(err));
+  }
+
+  let msg = parts.filter(Boolean).join('; ') || 'Unknown database error';
+
+  // Redact exact connection string and parsed password/userinfo if present
+  if (connectionString) {
+    const trimmed = connectionString.trim();
+    if (trimmed) {
+      msg = msg.split(trimmed).join('[REDACTED_DATABASE_URL]');
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.password) {
+        msg = msg.split(parsed.password).join('[REDACTED]');
+        try {
+          const decoded = decodeURIComponent(parsed.password);
+          if (decoded) msg = msg.split(decoded).join('[REDACTED]');
+        } catch {
+          // Ignore malformed percent-encoding
+        }
+      }
+    } catch {
+      // Ignore unparseable URI; regex passes below still redact userinfo
+    }
+  }
+
+  // Redact any embedded postgres(ql)://user:pass@ URIs or keyword password= parameters
+  msg = msg.replace(/(postgres(?:ql)?:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3');
+  msg = msg.replace(/(postgres(?:ql)?:\/\/)([^/\s@]+@)/gi, '$1[REDACTED]@');
+  msg = msg.replace(/(password\s*=\s*)([^\s;&'"]+)/gi, '$1[REDACTED]');
+  return msg;
+}
+
+export async function getDb(factories?: DbInitFactories): Promise<DbClient> {
   if (globalDb.__newsplusDb) return globalDb.__newsplusDb;
   if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
 
-  globalDb.__newsplusDbInit = (async () => {
+  const initPromise = (async () => {
     const pgUrl = process.env['DATABASE_URL']?.trim();
-    let client: DbClient;
+    const runMigrate = factories?.runMigrationsFn ?? runMigrations;
+    let client: DbClient | undefined;
+
     if (pgUrl) {
       try {
-        client = new PostgresDbClient(pgUrl);
         setActiveSqlitePath(undefined);
-        await runMigrations(client);
+        client = factories?.createPostgresClient
+          ? await factories.createPostgresClient(pgUrl)
+          : new PostgresDbClient(pgUrl);
+        await client.get('SELECT 1 AS ok');
+        await runMigrate(client);
+        globalDb.__newsplusDb = client;
+        return client;
       } catch (err) {
-        console.warn(
-          '[AI Studio] PostgreSQL unavailable — falling back to local SQLite:',
-          err instanceof Error ? err.message : err,
-        );
-        const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
-        const resolvedSqlitePath = path.resolve(process.cwd(), configured);
-        client = await SqliteDbClient.open(resolvedSqlitePath);
-        setActiveSqlitePath(resolvedSqlitePath);
-        await runMigrations(client);
+        if (client) {
+          await client.close().catch(() => {});
+        }
+        globalDb.__newsplusDb = undefined;
+        globalDb.__newsplusDbInit = undefined;
+        setActiveSqlitePath(undefined);
+
+        const safeDetail = sanitizeDbErrorMessage(err, pgUrl);
+        console.error(`${POSTGRES_FATAL_PREFIX} ${safeDetail}`);
+        const fatalError = new Error(`${POSTGRES_FATAL_PREFIX} Cause: ${safeDetail}`, {
+          cause: new Error(safeDetail),
+        }) as Error & { code?: string };
+        const code = err instanceof Error ? (err as Error & { code?: unknown }).code : undefined;
+        if (typeof code === 'string' && code) {
+          fatalError.code = code;
+        }
+        throw fatalError;
       }
-    } else {
-      const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
-      const resolvedSqlitePath = path.resolve(process.cwd(), configured);
-      client = await SqliteDbClient.open(resolvedSqlitePath);
-      setActiveSqlitePath(resolvedSqlitePath);
-      await runMigrations(client);
     }
 
-    globalDb.__newsplusDb = client;
-    return client;
+    try {
+      const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
+      const resolvedSqlitePath = path.resolve(process.cwd(), configured);
+      client = factories?.openSqliteClient
+        ? await factories.openSqliteClient(resolvedSqlitePath)
+        : await SqliteDbClient.open(resolvedSqlitePath);
+      setActiveSqlitePath(resolvedSqlitePath);
+      await runMigrate(client);
+      globalDb.__newsplusDb = client;
+      return client;
+    } catch (err) {
+      if (client) {
+        await client.close().catch(() => {});
+      }
+      globalDb.__newsplusDb = undefined;
+      globalDb.__newsplusDbInit = undefined;
+      setActiveSqlitePath(undefined);
+      throw err;
+    }
   })();
 
-  return globalDb.__newsplusDbInit;
+  globalDb.__newsplusDbInit = initPromise;
+  return initPromise;
 }
 
 export async function closeDb(): Promise<void> {

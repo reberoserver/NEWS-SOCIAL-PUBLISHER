@@ -763,13 +763,13 @@ async function upsertDbSetting(
   if (existing) {
     await db.run(
       `UPDATE system_settings SET value = ?, is_secret = ?, source = 'admin', updated_by = ?, updated_at = ? WHERE key = ?`,
-      [value, isSecret ? 1 : 0, actorEmail, now, key],
+      [value, Boolean(isSecret), actorEmail, now, key],
     );
   } else {
     await db.run(
       `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at)
        VALUES (?, ?, ?, 'admin', ?, ?)`,
-      [key, value, isSecret ? 1 : 0, actorEmail, now],
+      [key, value, Boolean(isSecret), actorEmail, now],
     );
   }
   return now;
@@ -828,7 +828,8 @@ export async function rotateTokenEncryptionKey(
   }
 
   const secretRows = await db.query<{ key: string; value: string }>(
-    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`,
+    `SELECT key, value FROM system_settings WHERE is_secret = ? AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`,
+    [true],
   );
 
   const reEncryptedSettingRows: Array<{ key: string; value: string }> = [];
@@ -872,13 +873,13 @@ export async function rotateTokenEncryptionKey(
     const metaPayload = `kek-wrapped:${keyId}`;
     if (existingMeta) {
       await tx.run(
-        `UPDATE system_settings SET value = ?, is_secret = 1, source = 'admin', updated_by = ?, updated_at = ? WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
-        [metaPayload, actor.email, now],
+        `UPDATE system_settings SET value = ?, is_secret = ?, source = 'admin', updated_by = ?, updated_at = ? WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
+        [metaPayload, true, actor.email, now],
       );
     } else {
       await tx.run(
-        `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at) VALUES ('TOKEN_ENCRYPTION_KEY', ?, 1, 'admin', ?, ?)`,
-        [metaPayload, actor.email, now],
+        `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at) VALUES ('TOKEN_ENCRYPTION_KEY', ?, ?, 'admin', ?, ?)`,
+        [metaPayload, true, actor.email, now],
       );
     }
   });
@@ -1389,10 +1390,10 @@ async function saveServiceDiagnostic(diag: ServiceConnectionDiagnostic): Promise
        WHERE service = ?`,
       [
         diag.status,
-        diag.configSaved ? 1 : 0,
-        diag.configValid ? 1 : 0,
-        diag.serviceReachable === null ? null : diag.serviceReachable ? 1 : 0,
-        diag.accountConnected === null ? null : diag.accountConnected ? 1 : 0,
+        Boolean(diag.configSaved),
+        Boolean(diag.configValid),
+        diag.serviceReachable === null ? null : Boolean(diag.serviceReachable),
+        diag.accountConnected === null ? null : Boolean(diag.accountConnected),
         diag.message,
         diag.latencyMs,
         detailsJson,
@@ -1410,10 +1411,10 @@ async function saveServiceDiagnostic(diag: ServiceConnectionDiagnostic): Promise
       [
         diag.service,
         diag.status,
-        diag.configSaved ? 1 : 0,
-        diag.configValid ? 1 : 0,
-        diag.serviceReachable === null ? null : diag.serviceReachable ? 1 : 0,
-        diag.accountConnected === null ? null : diag.accountConnected ? 1 : 0,
+        Boolean(diag.configSaved),
+        Boolean(diag.configValid),
+        diag.serviceReachable === null ? null : Boolean(diag.serviceReachable),
+        diag.accountConnected === null ? null : Boolean(diag.accountConnected),
         diag.message,
         diag.latencyMs,
         detailsJson,

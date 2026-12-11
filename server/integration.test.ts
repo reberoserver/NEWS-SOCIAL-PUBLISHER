@@ -1064,7 +1064,11 @@ test('atomic publishing finalization: transaction commit, history insert rollbac
   assert.equal(pgOk.ok, true);
   assert.equal(releaseCalls, 1);
   assert.equal(executedPgQueries[0]?.sql, 'BEGIN');
-  assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts[\s\S]*WHERE id = \$6 AND status = 'publishing' AND publish_lock_token = \$7/);
+  assert.match(
+    executedPgQueries[1]?.sql || '',
+    /UPDATE posts[\s\S]*is_paused = \$5[\s\S]*WHERE id = \$7 AND status = 'publishing' AND publish_lock_token = \$8/,
+  );
+  assert.equal(executedPgQueries[1]?.params?.[4], false);
   assert.match(executedPgQueries[2]?.sql || '', /INSERT INTO publishing_history[\s\S]*VALUES \(\$1, \$2/);
   assert.equal(executedPgQueries[3]?.sql, 'COMMIT');
 

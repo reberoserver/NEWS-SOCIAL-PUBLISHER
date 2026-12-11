@@ -140,8 +140,8 @@ export async function ensureDefaultAutoConfig(db: DbClient): Promise<void> {
          id, enabled, paused, daily_target, timezone, schedule_times_json,
          selected_account_ids_json, approval_mode, use_ai, tone,
          last_planned_date, last_error, updated_by, updated_at
-       ) VALUES ('default', 0, 0, 10, 'Africa/Kigali', ?, '[]', 'approval_required', 0, 'editorial', '', '', 'system', ?)`,
-      [JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), new Date().toISOString()],
+       ) VALUES ('default', ?, ?, 10, 'Africa/Kigali', ?, '[]', 'approval_required', ?, 'editorial', '', '', 'system', ?)`,
+      [false, false, JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), false, new Date().toISOString()],
     );
   }
 }
@@ -449,14 +449,14 @@ export async function updateAutoPublishConfig(
            last_error = '', updated_by = ?, updated_at = ?
        WHERE id = 'default'`,
       [
-        nextEnabled ? 1 : 0,
-        nextPaused ? 1 : 0,
+        nextEnabled,
+        nextPaused,
         nextDailyTarget,
         nextTimezone,
         JSON.stringify(nextScheduleTimes),
         JSON.stringify(nextSelectedAccountIds),
         nextApprovalMode,
-        nextUseAi ? 1 : 0,
+        nextUseAi,
         nextTone,
         actor.email,
         now,
@@ -468,22 +468,22 @@ export async function updateAutoPublishConfig(
       await tx.run(
         `UPDATE posts
          SET status = 'pending_approval',
-             approval_required = 1,
+             approval_required = ?,
              approved_by = NULL,
              approved_at = NULL,
              updated_at = ?
-         WHERE auto_scheduled = 1
+         WHERE auto_scheduled = ?
            AND status = 'scheduled'
            AND approved_by LIKE 'auto-policy:%'`,
-        [now],
+        [true, now, true],
       );
       await tx.run(
         `UPDATE auto_publish_slots
          SET status = 'pending_approval', updated_at = ?
          WHERE post_id IN (
-           SELECT id FROM posts WHERE auto_scheduled = 1 AND status = 'pending_approval'
+           SELECT id FROM posts WHERE auto_scheduled = ? AND status = 'pending_approval'
          ) AND status = 'scheduled'`,
-        [now],
+        [now, true],
       );
     }
 
@@ -500,12 +500,12 @@ export async function updateAutoPublishConfig(
         await tx.run(
           `UPDATE auto_publish_slots
            SET status = COALESCE(
-             (SELECT CASE WHEN posts.is_paused = 1 THEN 'paused' ELSE posts.status END FROM posts WHERE posts.id = auto_publish_slots.post_id),
+             (SELECT CASE WHEN posts.is_paused = ? THEN 'paused' ELSE posts.status END FROM posts WHERE posts.id = auto_publish_slots.post_id),
              'pending_approval'
            ),
            updated_at = ?
            WHERE status = 'paused'`,
-          [now],
+          [true, now],
         );
       }
     }
@@ -950,7 +950,7 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
              approved_by, approved_at, scheduled_at,
              auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
              idempotency_key, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             postId,
             copy.title || chosenArticle!.title,
@@ -968,13 +968,15 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
             target.account.id,
             target.platform,
             postStatus,
-            aiCopies[target.platform] ? 1 : 0,
-            isAutoApproved ? 0 : 1,
+            Boolean(aiCopies[target.platform]),
+            !isAutoApproved,
             isAutoApproved ? approvalByPolicy : null,
             isAutoApproved ? nowIso : null,
             scheduledAt,
+            true,
             targetDate,
             slotTime,
+            false,
             idempotencyKey,
             actorEmail,
             nowIso,
@@ -1191,9 +1193,10 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
     `SELECT ph.*
      FROM publishing_history ph
      JOIN posts p ON p.id = ph.post_id
-     WHERE p.auto_scheduled = 1
+     WHERE p.auto_scheduled = ?
      ORDER BY ph.published_at DESC
      LIMIT 12`,
+    [true],
   );
 
   const recentHistory: PublishingHistoryItem[] = historyRows.map((r) => ({

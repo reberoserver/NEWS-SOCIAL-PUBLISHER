@@ -1,11 +1,13 @@
 # Security Summary
 
-**Reviewed Files**: 22
-**Issues Resolved**: 4
+**Reviewed Files**: 26
+**Issues Resolved**: 6
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
+| Unsafe PostgreSQL-to-SQLite Fallback | `server/db.ts` | 436 | When `DATABASE_URL` was set and PostgreSQL connection or migration failed, `getDb()` silently fell back to opening an empty local SQLite database and retained stale initialization state. | High | Fixed | Made PostgreSQL strictly mandatory whenever `DATABASE_URL` is non-empty: closes the failed pool, resets cached promises/clients, redacts credentials/URIs from diagnostics, and throws `[DATABASE-FATAL]`. |
+| PostgreSQL Boolean/Integer Type Mismatch | `server/scheduler.ts` | 143 | Scheduler, worker, settings, and post routes used SQLite integer literals (`= 1`, `= 0`) against PostgreSQL `BOOLEAN` columns (`is_paused`, `auto_scheduled`, `approval_required`, `is_secret`). | High | Fixed | Replaced integer literals/params on boolean columns with bound JS booleans across `server.ts`, `server/scheduler.ts`, `server/worker.ts`, `server/publisher.ts`, `server/newsplus.ts`, and `server/settingsStore.ts`. |
 | Concurrent Token Refresh Race | `server/publisher.ts` | 35 | Parallel publishes targeting the same social account could simultaneously send a single-use rotating refresh token to OAuth providers, revoking the session for concurrent jobs. | High | Fixed | Added a per-account async mutex (`withAccountRefreshLock`) wrapping token refresh and added an inside-lock database re-read so subsequent jobs reuse the newly stored access token. |
 | Cross-Process Worker Overlap | `server/scheduler.ts` | 91 | Multiple Node processes or overlapping cron invocations could plan duplicate daily auto-publish slots or evaluate due posts simultaneously. | Medium | Fixed | Added transactional database lease locking (`worker_locks` table via `acquireWorkerLock` / `releaseWorkerLock`) protecting `runWorkerTick` and `planDailyAutoPublish`. |
 | Unassigned Article Destination Collision | `server/publisher.ts` | 347 | Auto-resolving an unassigned account for an article post could pick an account that already held a non-cancelled post for that article, failing on the destination unique index after external publishing. | Medium | Fixed | Added a `NOT EXISTS` filter excluding social accounts that already hold a non-cancelled post for the same `article_id` before acquiring the publish lock. |
@@ -22,6 +24,29 @@
 | SQL Parameterization | `server/db.ts` | Database queries across both SQLite and PostgreSQL use bound parameters (`?` / `$n`) rather than string interpolation. |
 
 ## PoC Verification
+
+### PostgreSQL Fail-Closed Initialization & Secret Redaction
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Silent Database Fallback & Connection Secret Exposure |
+| Impact | High |
+| Affected File | `server/db.ts:436` |
+| Test Scenario | Call `getDb()` with `DATABASE_URL` set to a PostgreSQL URI whose connection (`ECONNREFUSED`) or migration (`006_multi_account_uniqueness.sql`) fails while an `openSqliteClient` spy and `SQLITE_PATH` are present. |
+
+#### How It Was Fixed
+`getDb()` in `server/db.ts` executes `SELECT 1` and `runMigrations(client)` inside a dedicated PostgreSQL branch; on failure it closes the pool, clears `__newsplusDb` and `__newsplusDbInit`, strips credentials via `sanitizeDbErrorMessage`, and throws `[DATABASE-FATAL]` without invoking SQLite.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | `getDb()` detects non-empty `DATABASE_URL` at `server/db.ts:440` | Enters mandatory PostgreSQL path (`setActiveSqlitePath(undefined)`) |
+| 2 | `client.get('SELECT 1 AS ok')` or `runMigrate(client)` throws | Catch block closes pool (`client.close()`), resets `__newsplusDbInit = undefined`, and redacts URI/password |
+| 3 | Throws `Error` prefixed with `[DATABASE-FATAL]` | **Handled Safely** (SQLite never opened; next `getDb()` call retries cleanly) |
+
+#### Conclusion
+**Fix Verified** - Verified by 6 automated regression tests in `server/db.test.ts` covering missing `DATABASE_URL`, valid PostgreSQL, connection failure, migration failure, promise reset, and secret redaction.
 
 ### Concurrent Single-Use Refresh Token Protection
 
