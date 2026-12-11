@@ -337,6 +337,16 @@ export function getEffectiveTikTokCredentials(): {
   };
 }
 
+export function isYouTubeAppAudited(): boolean {
+  const val = resolveSettingValue('YOUTUBE_APP_AUDITED', [], 'false').value.toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
+export function isTikTokAppAudited(): boolean {
+  const val = resolveSettingValue('TIKTOK_APP_AUDITED', [], 'false').value.toLowerCase();
+  return val === 'true' || val === '1' || val === 'yes';
+}
+
 export function getEffectiveSessionSecret(): string {
   const res = resolveSettingValue('SESSION_SECRET');
   if (res.value && res.value.length >= 16) return res.value;

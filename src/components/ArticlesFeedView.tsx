@@ -1,7 +1,12 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, Newspaper, RefreshCw, Send, Sparkles } from 'lucide-react';
 import { ALL_SOCIAL_PLATFORMS, getPlatformSpec } from '../../shared/platforms';
-import type { NewsArticleItem, SocialPlatform, WorkspaceUser } from '../../shared/types';
+import type {
+  NewsArticleItem,
+  SocialAccountSummary,
+  SocialPlatform,
+  WorkspaceUser,
+} from '../../shared/types';
 import { apiFetch } from '../lib/api';
 import { formatKigaliDateTime } from '../utils/timezone';
 import { PlatformBadge, PlatformIcon } from './PlatformBadge';
@@ -9,6 +14,7 @@ import { PlatformBadge, PlatformIcon } from './PlatformBadge';
 interface ArticlesFeedViewProps {
   user: WorkspaceUser;
   articles: NewsArticleItem[];
+  accounts: SocialAccountSummary[];
   onRefreshAll: () => Promise<void>;
   onOpenPostInStudio: (postId: string) => void;
 }
@@ -16,6 +22,7 @@ interface ArticlesFeedViewProps {
 export function ArticlesFeedView({
   user,
   articles,
+  accounts,
   onRefreshAll,
   onOpenPostInStudio,
 }: ArticlesFeedViewProps) {
@@ -24,10 +31,16 @@ export function ArticlesFeedView({
   const [regionFilter, setRegionFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState<'all' | 'new' | 'drafted'>('all');
   const [targetPlatforms, setTargetPlatforms] = useState<SocialPlatform[]>(['linkedin', 'facebook']);
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [syncing, setSyncing] = useState(false);
   const [draftingId, setDraftingId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+
+  const connectedAccounts = useMemo(
+    () => accounts.filter((a) => a.status === 'connected'),
+    [accounts],
+  );
 
   const regions = useMemo(() => {
     const set = new Set<string>(['All']);
@@ -57,10 +70,18 @@ export function ArticlesFeedView({
   const toggleTargetPlatform = (platform: SocialPlatform) => {
     setTargetPlatforms((prev) => {
       if (prev.includes(platform)) {
-        return prev.length > 1 ? prev.filter((p) => p !== platform) : prev;
+        return prev.length > 1 || selectedAccountIds.length > 0
+          ? prev.filter((p) => p !== platform)
+          : prev;
       }
       return [...prev, platform];
     });
+  };
+
+  const toggleTargetAccount = (accId: string) => {
+    setSelectedAccountIds((prev) =>
+      prev.includes(accId) ? prev.filter((id) => id !== accId) : [...prev, accId],
+    );
   };
 
   const handleSync = async () => {
@@ -84,20 +105,26 @@ export function ArticlesFeedView({
   };
 
   const handleDistribute = async (articleId: string, useAi: boolean) => {
-    if (targetPlatforms.length === 0) {
-      setBanner({ type: 'error', message: 'Select at least one target platform first.' });
+    if (targetPlatforms.length === 0 && selectedAccountIds.length === 0) {
+      setBanner({ type: 'error', message: 'Select at least one target account or platform first.' });
       return;
     }
     setDraftingId(articleId);
     setBanner(null);
     try {
       const res = await apiFetch<{
-        groupId: string;
-        results: Array<{ platform: SocialPlatform; postId: string; duplicate: boolean }>;
+        distributionGroupId: string;
+        results: Array<{
+          platform: SocialPlatform;
+          accountId: string | null;
+          postId: string;
+          duplicate: boolean;
+        }>;
       }>(`/api/articles/${articleId}/distribute`, {
         method: 'POST',
         body: JSON.stringify({
           platforms: targetPlatforms,
+          accountIds: selectedAccountIds,
           useAi,
         }),
       });
@@ -117,7 +144,7 @@ export function ArticlesFeedView({
       } else {
         setBanner({
           type: 'success',
-          message: `Distributed story across ${res.results.length} platform(s): ${createdCount} new draft(s) created${dupCount > 0 ? `, ${dupCount} existing draft(s) reused` : ''}. Click any platform draft below to review or edit in Studio.`,
+          message: `Distributed story across ${res.results.length} target(s): ${createdCount} new draft(s) created${dupCount > 0 ? `, ${dupCount} existing draft(s) reused` : ''}. Click any draft badge below to review or edit in Studio.`,
         });
       }
     } catch (err) {
@@ -164,36 +191,64 @@ export function ArticlesFeedView({
           )}
         </div>
 
-        {/* Multi-Platform Target Selector Bar */}
+        {/* Multi-Platform & Multi-Account Target Selector Bar */}
         {canSync && (
-          <div className="pt-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-medium text-slate-300 mr-1">
-                Distribute to platforms:
-              </span>
-              {ALL_SOCIAL_PLATFORMS.map((p) => {
-                const active = targetPlatforms.includes(p);
-                const spec = getPlatformSpec(p);
-                return (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => toggleTargetPlatform(p)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-600/20 border-blue-500/50 text-white'
-                        : 'bg-[#090d16] border-white/10 text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <PlatformIcon platform={p} className="w-3.5 h-3.5" />
-                    <span>{spec.label}</span>
-                  </button>
-                );
-              })}
+          <div className="pt-3 border-t border-white/10 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-300 mr-1">
+                  Target platforms:
+                </span>
+                {ALL_SOCIAL_PLATFORMS.map((p) => {
+                  const active = targetPlatforms.includes(p);
+                  const spec = getPlatformSpec(p);
+                  return (
+                    <button
+                      key={p}
+                      type="button"
+                      onClick={() => toggleTargetPlatform(p)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-blue-600/20 border-blue-500/50 text-white'
+                          : 'bg-[#090d16] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <PlatformIcon platform={p} className="w-3.5 h-3.5" />
+                      <span>{spec.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-400">
+                YouTube &amp; TikTok drafts require a video in Studio; Instagram requires a JPEG image or Reels video.
+              </p>
             </div>
-            <p className="text-[11px] text-slate-400">
-              Note: YouTube &amp; TikTok drafts still require attaching a video in Studio before publish.
-            </p>
+
+            {connectedAccounts.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-medium text-slate-400 mr-1">
+                  Specific Pages / Accounts (supports multiple per platform):
+                </span>
+                {connectedAccounts.map((acc) => {
+                  const checked = selectedAccountIds.includes(acc.id);
+                  return (
+                    <button
+                      key={acc.id}
+                      type="button"
+                      onClick={() => toggleTargetAccount(acc.id)}
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 text-[11px] rounded-md border cursor-pointer ${
+                        checked
+                          ? 'bg-emerald-600/20 border-emerald-500/50 text-emerald-200'
+                          : 'bg-[#090d16] border-white/10 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <PlatformIcon platform={acc.platform} className="w-3 h-3" />
+                      <span className="truncate max-w-[160px]">{acc.displayName}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -327,6 +382,11 @@ export function ArticlesFeedView({
                           className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] bg-[#090d16] hover:bg-white/5 border border-white/10 rounded-md text-slate-200 cursor-pointer"
                         >
                           <PlatformBadge platform={ref.platform} compact />
+                          {ref.accountName && (
+                            <span className="text-slate-300 truncate max-w-[110px]">
+                              {ref.accountName}
+                            </span>
+                          )}
                           <span className="capitalize text-slate-400">{ref.status.replace('_', ' ')}</span>
                         </button>
                       ))}

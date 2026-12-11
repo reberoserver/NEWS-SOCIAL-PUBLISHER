@@ -1,6 +1,7 @@
 import { getPlatformRedirectUri } from '../oauthHelpers.ts';
 import { getEffectiveMetaCredentials } from '../runtimeConfig.ts';
-import { PlatformApiError, type OAuthAccountUpsertItem, type PlatformAdapter } from './types.ts';
+import { validateExternalHttpUrl } from '../security.ts';
+import { PlatformApiError, type MediaAssetPayload, type OAuthAccountUpsertItem, type PlatformAdapter } from './types.ts';
 
 export const INSTAGRAM_OAUTH_SCOPES = [
   'instagram_basic',
@@ -25,6 +26,49 @@ function classifyInstagramError(status: number, body: MetaErrorPayload, fallback
     isPermanent: status >= 400 && status < 500 && status !== 429,
     isUncertain: status >= 500,
   });
+}
+
+function assertInstagramJpeg(img: MediaAssetPayload): void {
+  const mime = (img.mimeType || '').toLowerCase();
+  const target = (img.fileName || img.url || '').toLowerCase();
+  if (mime && mime !== 'image/jpeg' && mime !== 'image/jpg') {
+    throw new PlatformApiError(
+      'instagram',
+      `Instagram Content Publishing API only supports JPEG images (received "${img.mimeType}"). Convert the image to .jpg/.jpeg before publishing.`,
+      400,
+      { isPermanent: true, isUncertain: false },
+    );
+  }
+  if (!mime && /\.(png|gif|webp|bmp|svg)(?:$|\?)/i.test(target)) {
+    throw new PlatformApiError(
+      'instagram',
+      'Instagram Content Publishing API only supports JPEG (.jpg/.jpeg) image URLs.',
+      400,
+      { isPermanent: true, isUncertain: false },
+    );
+  }
+}
+
+function assertPublicHttpsMediaUrl(url: string, label: string): void {
+  let parsed: URL;
+  try {
+    parsed = validateExternalHttpUrl(url);
+  } catch (err) {
+    throw new PlatformApiError(
+      'instagram',
+      `Instagram ${label} must be hosted on a publicly reachable HTTPS APP_URL (rejected "${url}": ${err instanceof Error ? err.message : 'invalid URL'}).`,
+      400,
+      { isPermanent: true, isUncertain: false },
+    );
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new PlatformApiError(
+      'instagram',
+      `Instagram ${label} requires an https:// URL (got ${parsed.protocol}). Configure a public HTTPS APP_URL.`,
+      400,
+      { isPermanent: true, isUncertain: false },
+    );
+  }
 }
 
 async function pollInstagramContainerStatus(
@@ -112,66 +156,78 @@ export const instagramAdapter: PlatformAdapter = {
         ? ((await longResp.json()) as { access_token?: string }).access_token || tokenData.access_token
         : tokenData.access_token;
 
-    // Discover Instagram Professional accounts linked to managed Facebook Pages
+    // Discover Instagram Professional (Business or Creator) accounts linked to managed Facebook Pages
     const accountsUrl = new URL(`https://graph.facebook.com/${graphVersion}/me/accounts`);
     accountsUrl.searchParams.set(
       'fields',
       'id,name,access_token,instagram_business_account{id,username,name,profile_picture_url}',
     );
+    accountsUrl.searchParams.set('limit', '100');
     accountsUrl.searchParams.set('access_token', longUserToken);
 
-    const pagesResp = await fetch(accountsUrl.toString(), { signal: AbortSignal.timeout(15_000) });
-    const pagesData = (await pagesResp.json()) as {
-      data?: Array<{
+    interface IgPageRow {
+      id: string;
+      name?: string;
+      access_token?: string;
+      instagram_business_account?: {
         id: string;
+        username?: string;
         name?: string;
-        access_token?: string;
-        instagram_business_account?: {
-          id: string;
-          username?: string;
-          name?: string;
-          profile_picture_url?: string;
-        };
-      }>;
-    } & MetaErrorPayload;
-
-    if (!pagesResp.ok) {
-      throw classifyInstagramError(
-        pagesResp.status,
-        pagesData,
-        `Failed to query Instagram Business accounts (${pagesResp.status})`,
-      );
+        profile_picture_url?: string;
+      };
     }
 
     const found: OAuthAccountUpsertItem[] = [];
-    for (const page of pagesData.data || []) {
-      const ig = page.instagram_business_account;
-      if (!ig?.id || !page.access_token) continue;
-      found.push({
-        platform: 'instagram',
-        accountType: 'business',
-        platformAccountId: ig.id,
-        profileUrl: ig.username ? `https://www.instagram.com/${ig.username}/` : 'https://www.instagram.com/',
-        displayName: ig.name || (ig.username ? `@${ig.username}` : `Instagram ${ig.id}`),
-        email: '',
-        avatarUrl: ig.profile_picture_url || '',
-        accessToken: page.access_token,
-        refreshToken: '',
-        expiresInSec: null,
-        scopes: INSTAGRAM_OAUTH_SCOPES.join(' '),
-        metadata: {
-          igUserId: ig.id,
-          username: ig.username || '',
-          linkedPageId: page.id,
-          linkedPageName: page.name || '',
-          graphVersion,
-        },
-      });
+    const seenIgIds = new Set<string>();
+    let nextUrl: string | undefined = accountsUrl.toString();
+
+    for (let pageIndex = 0; pageIndex < 5 && nextUrl; pageIndex++) {
+      const pagesResp = await fetch(nextUrl, { signal: AbortSignal.timeout(15_000) });
+      const pagesData = (await pagesResp.json()) as {
+        data?: IgPageRow[];
+        paging?: { next?: string };
+      } & MetaErrorPayload;
+
+      if (!pagesResp.ok) {
+        throw classifyInstagramError(
+          pagesResp.status,
+          pagesData,
+          `Failed to query Instagram Professional accounts (${pagesResp.status})`,
+        );
+      }
+
+      for (const page of pagesData.data || []) {
+        const ig = page.instagram_business_account;
+        if (!ig?.id || !page.access_token || seenIgIds.has(ig.id)) continue;
+        seenIgIds.add(ig.id);
+        found.push({
+          platform: 'instagram',
+          accountType: 'business',
+          platformAccountId: ig.id,
+          profileUrl: ig.username ? `https://www.instagram.com/${ig.username}/` : 'https://www.instagram.com/',
+          displayName: ig.name || (ig.username ? `@${ig.username}` : `Instagram ${ig.id}`),
+          email: '',
+          avatarUrl: ig.profile_picture_url || '',
+          accessToken: page.access_token,
+          refreshToken: '',
+          expiresInSec: null,
+          scopes: INSTAGRAM_OAUTH_SCOPES.join(' '),
+          metadata: {
+            igUserId: ig.id,
+            username: ig.username || '',
+            linkedPageId: page.id,
+            linkedPageName: page.name || '',
+            accountCategory: 'professional',
+            graphVersion,
+          },
+        });
+      }
+      nextUrl = pagesData.paging?.next;
     }
 
     if (found.length === 0) {
       throw new Error(
-        'No Instagram Business/Creator account linked to a managed Facebook Page was found. Convert your Instagram account to Professional and link it to your Facebook Page.',
+        'No Instagram Business/Creator Professional account linked to a managed Facebook Page was found. Convert your Instagram account to Professional and link it to your Facebook Page.',
       );
     }
 
@@ -233,7 +289,9 @@ export const instagramAdapter: PlatformAdapter = {
       if (video.buffer) {
         initParams.set('upload_type', 'resumable');
       } else {
-        initParams.set('video_url', video.publicFetchUrl || video.url);
+        const videoUrl = video.publicFetchUrl || video.url;
+        assertPublicHttpsMediaUrl(videoUrl, 'video_url');
+        initParams.set('video_url', videoUrl);
       }
 
       const initResp = await fetch(
@@ -277,7 +335,9 @@ export const instagramAdapter: PlatformAdapter = {
       await pollInstagramContainerStatus(graphVersion, creationId, input.accessToken);
     } else if (images.length === 1) {
       // 2. Single Image Container
+      assertInstagramJpeg(images[0]);
       const imgUrl = images[0].publicFetchUrl || images[0].url;
+      assertPublicHttpsMediaUrl(imgUrl, 'image_url');
       const containerResp = await fetch(
         `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
         {
@@ -301,9 +361,14 @@ export const instagramAdapter: PlatformAdapter = {
       creationId = containerBody.id;
       await pollInstagramContainerStatus(graphVersion, creationId, input.accessToken);
     } else {
-      // 3. Carousel Container (2–10 images)
+      // 3. Carousel Container (2–10 JPEG images)
+      const selectedImages = images.slice(0, 10);
+      for (const img of selectedImages) {
+        assertInstagramJpeg(img);
+        assertPublicHttpsMediaUrl(img.publicFetchUrl || img.url, 'carousel image_url');
+      }
       const childIds: string[] = [];
-      for (const img of images.slice(0, 10)) {
+      for (const img of selectedImages) {
         const childResp = await fetch(
           `https://graph.facebook.com/${graphVersion}/${encodeURIComponent(igUserId)}/media`,
           {

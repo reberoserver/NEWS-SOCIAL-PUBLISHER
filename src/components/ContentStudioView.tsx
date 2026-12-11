@@ -99,6 +99,36 @@ export function ContentStudioView({
     [platformAccounts],
   );
 
+  const [platformAudit, setPlatformAudit] = useState<
+    Partial<Record<SocialPlatform, { publicPublishingAllowed: boolean; auditStatusNote: string }>>
+  >({});
+
+  useEffect(() => {
+    apiFetch<{
+      platforms: Array<{
+        spec: { id: SocialPlatform };
+        publicPublishingAllowed?: boolean;
+        auditStatusNote?: string;
+      }>;
+    }>('/api/platforms')
+      .then((res) => {
+        const map: Partial<
+          Record<SocialPlatform, { publicPublishingAllowed: boolean; auditStatusNote: string }>
+        > = {};
+        for (const item of res.platforms || []) {
+          map[item.spec.id] = {
+            publicPublishingAllowed: item.publicPublishingAllowed !== false,
+            auditStatusNote: item.auditStatusNote || '',
+          };
+        }
+        setPlatformAudit(map);
+      })
+      .catch(() => {});
+  }, []);
+
+  const youtubePublicAllowed = platformAudit.youtube?.publicPublishingAllowed ?? false;
+  const tiktokPublicAllowed = platformAudit.tiktok?.publicPublishingAllowed ?? false;
+
   const lastPostIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -307,7 +337,12 @@ export function ContentStudioView({
               hashtags: d.hashtags,
               mediaUrls: mediaItems.map((m) => m.url),
               mediaItems,
-              platformConfig: targetPlatform === 'youtube' ? { youtubeTitle: d.title.slice(0, 100) } : {},
+              platformConfig:
+                targetPlatform === 'youtube'
+                  ? { youtubeTitle: d.title.slice(0, 100), youtubePrivacyStatus: 'private' }
+                  : targetPlatform === 'tiktok'
+                    ? { tiktokPrivacyLevel: 'SELF_ONLY' }
+                    : {},
               articleUrl,
               accountId: acc?.id || null,
               distributionGroupId: groupId,
@@ -526,8 +561,18 @@ export function ContentStudioView({
   const platformRequirementWarning = useMemo(() => {
     const images = mediaItems.filter((m) => m.kind === 'image');
     const videos = mediaItems.filter((m) => m.kind === 'video');
-    if (platform === 'instagram' && images.length === 0 && videos.length === 0) {
-      return 'Instagram Graph API requires at least 1 image or Reels video (text-only posts are not permitted).';
+    if (platform === 'instagram') {
+      if (images.length === 0 && videos.length === 0) {
+        return 'Instagram Graph API requires at least 1 JPEG image or Reels video (text-only posts are not permitted).';
+      }
+      const nonJpeg = images.find((img) => {
+        const mime = (img.mimeType || '').toLowerCase();
+        if (mime && mime !== 'image/jpeg' && mime !== 'image/jpg') return true;
+        return !mime && /\.(png|gif|webp|bmp|svg)(?:$|\?)/i.test(img.url);
+      });
+      if (nonJpeg) {
+        return 'Instagram Graph API only accepts JPEG (.jpg/.jpeg) images. Convert PNG/WebP images to JPEG or upload a Reels video.';
+      }
     }
     if (platform === 'youtube') {
       if (videos.length === 0) {
@@ -536,15 +581,39 @@ export function ContentStudioView({
       if (!(platformConfig.youtubeTitle || title).trim()) {
         return 'YouTube requires a Video Title (max 100 characters).';
       }
+      if (!youtubePublicAllowed && (platformConfig.youtubePrivacyStatus || 'private') !== 'private') {
+        return 'YouTube app is unaudited (YOUTUBE_APP_AUDITED=false): switch Visibility to Private to publish.';
+      }
     }
-    if (platform === 'tiktok' && videos.length === 0 && images.length === 0) {
-      return 'TikTok Content Posting API v2 requires a video upload or photo carousel images.';
+    if (platform === 'tiktok') {
+      if (videos.length === 0 && images.length === 0) {
+        return 'TikTok Content Posting API v2 requires a video upload or photo carousel images.';
+      }
+      if (
+        !tiktokPublicAllowed &&
+        (platformConfig.tiktokPostMode || 'DIRECT_POST') === 'DIRECT_POST' &&
+        (platformConfig.tiktokPrivacyLevel || 'SELF_ONLY') !== 'SELF_ONLY'
+      ) {
+        return 'TikTok app is unaudited (TIKTOK_APP_AUDITED=false): switch Privacy to Only Me (SELF_ONLY) or use Draft Inbox.';
+      }
     }
     if (previewCombinedText.length > spec.maxCaptionLength) {
       return `Caption exceeds ${spec.label} limit (${previewCombinedText.length} / ${spec.maxCaptionLength} chars).`;
     }
     return null;
-  }, [platform, mediaItems, platformConfig.youtubeTitle, title, previewCombinedText.length, spec]);
+  }, [
+    platform,
+    mediaItems,
+    platformConfig.youtubeTitle,
+    platformConfig.youtubePrivacyStatus,
+    platformConfig.tiktokPrivacyLevel,
+    platformConfig.tiktokPostMode,
+    youtubePublicAllowed,
+    tiktokPublicAllowed,
+    title,
+    previewCombinedText.length,
+    spec,
+  ]);
 
   const mustApproveBeforePublish =
     Boolean(settings?.require_approval_for_all ?? true) ||
@@ -859,45 +928,56 @@ export function ContentStudioView({
 
         {/* Platform-Specific Controls */}
         {platform === 'youtube' && (
-          <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10 grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2">
-              <label htmlFor="yt-title" className="block text-xs font-medium text-slate-300 mb-1">
-                YouTube Video Title (Required · max 100 chars)
-              </label>
-              <input
-                id="yt-title"
-                type="text"
-                maxLength={100}
-                disabled={!canEdit || isLockedPublished}
-                value={platformConfig.youtubeTitle ?? title}
-                onChange={(e) =>
-                  setPlatformConfig((prev) => ({ ...prev, youtubeTitle: e.target.value }))
-                }
-                placeholder="Compelling YouTube headline..."
-                className="w-full px-3 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
-              />
+          <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10 space-y-2">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label htmlFor="yt-title" className="block text-xs font-medium text-slate-300 mb-1">
+                  YouTube Video Title (Required · max 100 chars)
+                </label>
+                <input
+                  id="yt-title"
+                  type="text"
+                  maxLength={100}
+                  disabled={!canEdit || isLockedPublished}
+                  value={platformConfig.youtubeTitle ?? title}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({ ...prev, youtubeTitle: e.target.value }))
+                  }
+                  placeholder="Compelling YouTube headline..."
+                  className="w-full px-3 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="yt-privacy" className="block text-xs font-medium text-slate-300 mb-1">
+                  Visibility
+                </label>
+                <select
+                  id="yt-privacy"
+                  disabled={!canEdit || isLockedPublished}
+                  value={platformConfig.youtubePrivacyStatus ?? 'private'}
+                  onChange={(e) =>
+                    setPlatformConfig((prev) => ({
+                      ...prev,
+                      youtubePrivacyStatus: e.target.value as 'public' | 'unlisted' | 'private',
+                    }))
+                  }
+                  className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+                >
+                  <option value="private">Private (Default)</option>
+                  <option value="unlisted" disabled={!youtubePublicAllowed}>
+                    Unlisted {!youtubePublicAllowed ? '(Audit Required)' : ''}
+                  </option>
+                  <option value="public" disabled={!youtubePublicAllowed}>
+                    Public {!youtubePublicAllowed ? '(Audit Required)' : ''}
+                  </option>
+                </select>
+              </div>
             </div>
-            <div>
-              <label htmlFor="yt-privacy" className="block text-xs font-medium text-slate-300 mb-1">
-                Visibility
-              </label>
-              <select
-                id="yt-privacy"
-                disabled={!canEdit || isLockedPublished}
-                value={platformConfig.youtubePrivacyStatus ?? 'public'}
-                onChange={(e) =>
-                  setPlatformConfig((prev) => ({
-                    ...prev,
-                    youtubePrivacyStatus: e.target.value as 'public' | 'unlisted' | 'private',
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
-              >
-                <option value="public">Public</option>
-                <option value="unlisted">Unlisted</option>
-                <option value="private">Private</option>
-              </select>
-            </div>
+            {!youtubePublicAllowed && (
+              <p className="text-[11px] text-amber-300">
+                Unaudited YouTube project: Public and Unlisted visibility require YouTube API compliance audit approval (YOUTUBE_APP_AUDITED=true).
+              </p>
+            )}
           </div>
         )}
 
@@ -911,7 +991,7 @@ export function ContentStudioView({
                 <select
                   id="tt-privacy"
                   disabled={!canEdit || isLockedPublished}
-                  value={platformConfig.tiktokPrivacyLevel ?? 'PUBLIC_TO_EVERYONE'}
+                  value={platformConfig.tiktokPrivacyLevel ?? 'SELF_ONLY'}
                   onChange={(e) =>
                     setPlatformConfig((prev) => ({
                       ...prev,
@@ -920,10 +1000,16 @@ export function ContentStudioView({
                   }
                   className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
                 >
-                  <option value="PUBLIC_TO_EVERYONE">Everyone (Public)</option>
-                  <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
-                  <option value="FOLLOWER_OF_CREATOR">Followers</option>
-                  <option value="SELF_ONLY">Only Me (Private / Sandbox)</option>
+                  <option value="SELF_ONLY">Only Me (Private / Unaudited)</option>
+                  <option value="MUTUAL_FOLLOW_FRIENDS" disabled={!tiktokPublicAllowed}>
+                    Friends {!tiktokPublicAllowed ? '(Audit Required)' : ''}
+                  </option>
+                  <option value="FOLLOWER_OF_CREATOR" disabled={!tiktokPublicAllowed}>
+                    Followers {!tiktokPublicAllowed ? '(Audit Required)' : ''}
+                  </option>
+                  <option value="PUBLIC_TO_EVERYONE" disabled={!tiktokPublicAllowed}>
+                    Everyone (Public) {!tiktokPublicAllowed ? '(Audit Required)' : ''}
+                  </option>
                 </select>
               </div>
               <div>

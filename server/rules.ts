@@ -196,15 +196,26 @@ export function normalizeMediaItems(
   return Array.from(byUrl.values());
 }
 
-export function validatePostForPlatform(input: {
-  platform: SocialPlatform;
-  title: string;
-  content: string;
-  hashtags: string[];
-  mediaItems: PostMediaItem[];
-  articleUrl?: string;
-  platformConfig?: PlatformPostConfig;
-}): { ok: true } | { ok: false; reason: string } {
+export function validatePostForPlatform(
+  input: {
+    platform: SocialPlatform;
+    title: string;
+    content: string;
+    hashtags: string[];
+    mediaItems: PostMediaItem[];
+    articleUrl?: string;
+    platformConfig?: PlatformPostConfig;
+    compliance?: {
+      youtubeAppAudited?: boolean;
+      tiktokAppAudited?: boolean;
+    };
+  },
+  complianceOverride?: {
+    youtubeAppAudited?: boolean;
+    tiktokAppAudited?: boolean;
+  },
+): { ok: true } | { ok: false; reason: string } {
+  const compliance = complianceOverride ?? input.compliance;
   const spec = getPlatformSpec(input.platform);
   const images = input.mediaItems.filter((m) => m.kind === 'image');
   const videos = input.mediaItems.filter((m) => m.kind === 'video');
@@ -232,7 +243,7 @@ export function validatePostForPlatform(input: {
       return {
         ok: false,
         reason:
-          'Instagram Graph API requires at least one image or video (Reels). Text-only Instagram posts are not permitted.',
+          'Instagram Graph API requires at least one JPEG image or Reels video. Text-only Instagram posts are not permitted.',
       };
     }
     if (images.length > spec.mediaLimits.maxImages) {
@@ -240,6 +251,20 @@ export function validatePostForPlatform(input: {
         ok: false,
         reason: `Instagram supports at most ${spec.mediaLimits.maxImages} images per carousel.`,
       };
+    }
+    for (const img of images) {
+      const mime = (img.mimeType || '').toLowerCase();
+      const urlClean = img.url.split('?')[0].toLowerCase();
+      const isNonJpegMime = Boolean(mime && mime !== 'image/jpeg' && mime !== 'image/jpg');
+      const isExplicitNonJpegExt =
+        !mime && /\.(png|gif|webp|bmp|svg)$/i.test(urlClean);
+      if (isNonJpegMime || isExplicitNonJpegExt) {
+        return {
+          ok: false,
+          reason:
+            'Instagram Graph API image containers only accept JPEG (image/jpeg) files. Upload a .jpg/.jpeg image or a Reels MP4/MOV video.',
+        };
+      }
     }
   }
 
@@ -258,6 +283,15 @@ export function validatePostForPlatform(input: {
         reason: 'YouTube requires a Video Title (max 100 characters).',
       };
     }
+    const ytAudited = compliance?.youtubeAppAudited ?? true;
+    const requestedYtPrivacy = input.platformConfig?.youtubePrivacyStatus || 'private';
+    if (!ytAudited && requestedYtPrivacy !== 'private') {
+      return {
+        ok: false,
+        reason:
+          'YouTube app has not passed Google API Services Compliance Audit (YOUTUBE_APP_AUDITED=false). Unaudited apps can only upload with "private" visibility.',
+      };
+    }
   }
 
   if (input.platform === 'tiktok') {
@@ -268,13 +302,43 @@ export function validatePostForPlatform(input: {
           'TikTok Content Posting API v2 requires a video file or photo carousel images.',
       };
     }
+    const ttAudited = compliance?.tiktokAppAudited ?? true;
+    const requestedTtPrivacy = input.platformConfig?.tiktokPrivacyLevel || 'SELF_ONLY';
+    if (!ttAudited && requestedTtPrivacy !== 'SELF_ONLY') {
+      return {
+        ok: false,
+        reason:
+          'TikTok app has not passed Content Posting API Audit (TIKTOK_APP_AUDITED=false). Unaudited apps are restricted to "SELF_ONLY" (private) visibility.',
+      };
+    }
   }
 
-  if (input.platform === 'facebook' && images.length > spec.mediaLimits.maxImages) {
-    return {
-      ok: false,
-      reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`,
-    };
+  if (input.platform === 'facebook') {
+    if (images.length > spec.mediaLimits.maxImages) {
+      return {
+        ok: false,
+        reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`,
+      };
+    }
+    const fbType = input.platformConfig?.facebookPostType || 'auto';
+    if (fbType === 'photo' && images.length === 0) {
+      return {
+        ok: false,
+        reason: 'Facebook Page photo post requires at least 1 attached image.',
+      };
+    }
+    if (fbType === 'video' && videos.length === 0) {
+      return {
+        ok: false,
+        reason: 'Facebook Page video post requires an attached video.',
+      };
+    }
+    if (fbType === 'link' && !(input.articleUrl || '').trim()) {
+      return {
+        ok: false,
+        reason: 'Facebook Page link post requires an Attached Article URL.',
+      };
+    }
   }
 
   if (input.platform === 'linkedin' && images.length > spec.mediaLimits.maxImages) {

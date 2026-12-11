@@ -1,5 +1,6 @@
 import { getPlatformRedirectUri } from '../oauthHelpers.ts';
 import { getEffectiveMetaCredentials } from '../runtimeConfig.ts';
+import { validateExternalHttpUrl } from '../security.ts';
 import { PlatformApiError, type OAuthAccountUpsertItem, type PlatformAdapter } from './types.ts';
 
 export const FACEBOOK_OAUTH_SCOPES = [
@@ -100,29 +101,40 @@ export const facebookAdapter: PlatformAdapter = {
       'fields',
       'id,name,category,link,picture{url},access_token',
     );
+    pagesUrl.searchParams.set('limit', '100');
     pagesUrl.searchParams.set('access_token', userAccessToken);
 
-    const pagesResp = await fetch(pagesUrl.toString(), { signal: AbortSignal.timeout(15_000) });
-    const pagesBody = (await pagesResp.json()) as {
-      data?: Array<{
-        id: string;
-        name?: string;
-        category?: string;
-        link?: string;
-        picture?: { data?: { url?: string } };
-        access_token?: string;
-      }>;
-    } & MetaGraphErrorPayload;
+    interface FbPageRow {
+      id: string;
+      name?: string;
+      category?: string;
+      link?: string;
+      picture?: { data?: { url?: string } };
+      access_token?: string;
+    }
+    const allRawPages: FbPageRow[] = [];
+    let nextUrl: string | undefined = pagesUrl.toString();
+    for (let pageIndex = 0; pageIndex < 5 && nextUrl; pageIndex++) {
+      const pagesResp = await fetch(nextUrl, { signal: AbortSignal.timeout(15_000) });
+      const pagesBody = (await pagesResp.json()) as {
+        data?: FbPageRow[];
+        paging?: { next?: string };
+      } & MetaGraphErrorPayload;
 
-    if (!pagesResp.ok) {
-      throw classifyMetaError(
-        pagesResp.status,
-        pagesBody,
-        `Failed to fetch managed Facebook Pages (${pagesResp.status})`,
-      );
+      if (!pagesResp.ok) {
+        throw classifyMetaError(
+          pagesResp.status,
+          pagesBody,
+          `Failed to fetch managed Facebook Pages (${pagesResp.status})`,
+        );
+      }
+      if (Array.isArray(pagesBody.data)) {
+        allRawPages.push(...pagesBody.data);
+      }
+      nextUrl = pagesBody.paging?.next;
     }
 
-    const pages = (pagesBody.data || []).filter((p) => p.id && p.access_token);
+    const pages = allRawPages.filter((p) => p.id && p.access_token);
     if (pages.length === 0) {
       throw new Error(
         'No managed Facebook Pages found on this Meta account. Ensure you administer a Facebook Page and granted pages_show_list + pages_manage_posts.',
@@ -187,6 +199,39 @@ export const facebookAdapter: PlatformAdapter = {
     const pageId = String(input.account.metadata['pageId'] || input.account.platformAccountId);
     const videos = input.media.filter((m) => m.kind === 'video' && m.buffer);
     const images = input.media.filter((m) => m.kind === 'image');
+    const postType = input.platformConfig.facebookPostType;
+
+    if (postType === 'video' && videos.length === 0) {
+      throw new PlatformApiError(
+        'facebook',
+        'Facebook video post mode requires a video file attachment.',
+        400,
+        { isPermanent: true, isUncertain: false },
+      );
+    }
+    if (postType === 'photo' && images.length === 0) {
+      throw new PlatformApiError(
+        'facebook',
+        'Facebook photo post mode requires at least one image attachment.',
+        400,
+        { isPermanent: true, isUncertain: false },
+      );
+    }
+    for (const img of images) {
+      if (!img.buffer) {
+        const pullUrl = img.publicFetchUrl || img.url;
+        try {
+          validateExternalHttpUrl(pullUrl);
+        } catch (err) {
+          throw new PlatformApiError(
+            'facebook',
+            `Facebook remote photo URL must be publicly reachable (${err instanceof Error ? err.message : 'invalid URL'}).`,
+            400,
+            { isPermanent: true, isUncertain: false },
+          );
+        }
+      }
+    }
 
     // 1. Video upload to Facebook Page (graph-video.facebook.com)
     if (videos.length > 0 && videos[0]?.buffer) {

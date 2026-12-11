@@ -52,6 +52,11 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
+const TINY_JPEG = Buffer.from(
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=',
+  'base64',
+);
+
 before(async () => {
   originalSqlitePath = process.env['SQLITE_PATH'];
   originalDbUrl = process.env['DATABASE_URL'];
@@ -118,6 +123,7 @@ test('migrations 001, 002 & 003 apply idempotently with expected tables and inde
       '003_oauth_and_worker_locks.sql',
       '004_system_settings.sql',
       '005_multi_platform.sql',
+      '006_multi_account_uniqueness.sql',
     ],
   );
 
@@ -1904,6 +1910,7 @@ test('Multi-Platform Publishing: Meta (FB & IG), YouTube, TikTok OAuth, News+ di
       cookie: adminCookie,
       body: {
         updates: {
+          APP_URL: 'https://publisher.newsplus.ink',
           FACEBOOK_APP_ID: '1020304050607080',
           FACEBOOK_APP_SECRET: 'meta-secret-xyz-123456',
           GOOGLE_CLIENT_ID: 'google-client-id-123.apps.googleusercontent.com',
@@ -1918,16 +1925,19 @@ test('Multi-Platform Publishing: Meta (FB & IG), YouTube, TikTok OAuth, News+ di
     assert.equal(bulkCreds.text.includes('google-client-secret-xyz'), false);
     assert.equal(bulkCreds.text.includes('tiktok-client-secret-xyz'), false);
 
-    // Verify /api/platforms reports all 5 configured
+    // Verify /api/platforms reports all 5 configured and YT/TT unaudited by default
     const platformsRes = await httpCall('/api/platforms', { cookie: adminCookie });
     assert.equal(platformsRes.status, 200);
     const platformsList = platformsRes.json?.['platforms'] as Array<{
       spec: { id: string };
       configured: boolean;
       redirectUri: string;
+      publicPublishingAllowed: boolean;
     }>;
     assert.equal(platformsList.length, 5);
     assert.equal(platformsList.every((p) => p.configured), true);
+    assert.equal(platformsList.find((p) => p.spec.id === 'youtube')?.publicPublishingAllowed, false);
+    assert.equal(platformsList.find((p) => p.spec.id === 'tiktok')?.publicPublishingAllowed, false);
 
     // 2. Test Facebook Pages + Instagram + YouTube + TikTok OAuth callbacks
     const connectViaOAuth = async (
@@ -2107,10 +2117,10 @@ test('Multi-Platform Publishing: Meta (FB & IG), YouTube, TikTok OAuth, News+ di
     const imgUp = await httpCall('/api/uploads/media', {
       method: 'POST',
       cookie: adminCookie,
-      rawBody: TINY_PNG,
+      rawBody: TINY_JPEG,
       headers: {
-        'Content-Type': 'image/png',
-        'x-file-name': encodeURIComponent('kigali-cover.png'),
+        'Content-Type': 'image/jpeg',
+        'x-file-name': encodeURIComponent('kigali-cover.jpg'),
       },
     });
     assert.equal(imgUp.status, 201);
@@ -2314,6 +2324,681 @@ test('Multi-Platform Publishing: Meta (FB & IG), YouTube, TikTok OAuth, News+ di
     const uploadsDir = getUploadsDir();
     if (uploadedVideoFile) fs.rmSync(path.join(uploadsDir, uploadedVideoFile), { force: true });
     if (uploadedImageFile) fs.rmSync(path.join(uploadsDir, uploadedImageFile), { force: true });
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('migrations 005 & 006 upgrade pre-005 production-like DB and post-005 DB while preserving LinkedIn history, tokens, and FK integrity', async () => {
+  const migrationsDir = path.resolve(process.cwd(), 'migrations', 'sqlite');
+
+  // Case A: Production-like snapshot at migration 004 (pre-005)
+  const legacyDbPath = path.join(tempDir, 'legacy-pre005.db');
+  const legacyDb = await SqliteDbClient.open(legacyDbPath);
+  try {
+    await legacyDb.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    for (const file of [
+      '001_initial.sql',
+      '002_indexes_and_validation.sql',
+      '003_oauth_and_worker_locks.sql',
+      '004_system_settings.sql',
+    ]) {
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      await legacyDb.exec(sql);
+      await legacyDb.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
+    }
+
+    const adminId = crypto.randomUUID();
+    const accountId = crypto.randomUUID();
+    const articleId = crypto.randomUUID();
+    const pubPostId = crypto.randomUUID();
+    const schedPostId = crypto.randomUUID();
+    const encAccess = encryptSecret('legacy-linkedin-access-token-secret');
+    const encRefresh = encryptSecret('legacy-linkedin-refresh-token-secret');
+
+    await legacyDb.run(
+      `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, 'reberoedu@gmail.com', 'Julius', 'admin', 'scrypt:a:b', 1)`,
+      [adminId],
+    );
+    await legacyDb.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, profile_url, display_name, email, encrypted_access_token, encrypted_refresh_token, status, connected_by)
+       VALUES (?, 'linkedin', 'personal', 'member-sub-legacy', 'https://www.linkedin.com/in/musonijulius/', 'Julius Musoni', 'reberoedu@gmail.com', ?, ?, 'connected', ?)`,
+      [accountId, encAccess, encRefresh, adminId],
+    );
+    await legacyDb.run(
+      `INSERT INTO news_articles (id, external_id, title, article_url, summary, status)
+       VALUES (?, 'legacy-art-1', 'Legacy LinkedIn Report', 'https://newsplus.ink/article/legacy-1', 'Summary', 'drafted')`,
+      [articleId],
+    );
+    await legacyDb.run(
+      `INSERT INTO posts (id, title, content, hashtags_json, media_urls_json, article_id, article_url, article_title, account_id, platform, status, ai_generated, approval_required, approved_by, approved_at, published_at, platform_post_id, idempotency_key, created_by)
+       VALUES (?, 'Published Legacy', 'Legacy commentary', '["#NewsPlus"]', '[]', ?, 'https://newsplus.ink/article/legacy-1', 'Legacy LinkedIn Report', ?, 'linkedin', 'published', 0, 1, 'reberoedu@gmail.com', '2026-12-01T10:00:00Z', '2026-12-01T10:05:00Z', 'urn:li:share:legacy-999', 'idem-pub-1', 'reberoedu@gmail.com')`,
+      [pubPostId, articleId, accountId],
+    );
+    await legacyDb.run(
+      `INSERT INTO posts (id, title, content, hashtags_json, media_urls_json, account_id, platform, status, scheduled_at, idempotency_key, created_by)
+       VALUES (?, 'Scheduled Legacy', 'Upcoming commentary', '[]', '[]', ?, 'linkedin', 'scheduled', '2026-12-20T09:00:00Z', 'idem-sched-1', 'reberoedu@gmail.com')`,
+      [schedPostId, accountId],
+    );
+    await legacyDb.run(
+      `INSERT INTO publishing_history (id, post_id, account_id, platform, account_name, post_content, article_url, article_title, status, platform_post_id, approved_by, published_at)
+       VALUES (?, ?, ?, 'linkedin', 'Julius Musoni', 'Legacy commentary', 'https://newsplus.ink/article/legacy-1', 'Legacy LinkedIn Report', 'published', 'urn:li:share:legacy-999', 'reberoedu@gmail.com', '2026-12-01T10:05:00Z')`,
+      [crypto.randomUUID(), pubPostId, accountId],
+    );
+    await legacyDb.run(
+      `INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, details)
+       VALUES (?, ?, 'reberoedu@gmail.com', 'post.published', 'post', ?, 'Legacy published audit')`,
+      [crypto.randomUUID(), adminId, pubPostId],
+    );
+
+    // Run 005 & 006 upgrade cleanly
+    await runMigrations(legacyDb);
+
+    // Zero foreign-key violations
+    const fkViolations = await legacyDb.query('PRAGMA foreign_key_check;');
+    assert.equal(fkViolations.length, 0);
+
+    // Verify migrations recorded
+    const applied = await legacyDb.query<{ version: string }>(
+      'SELECT version FROM schema_migrations ORDER BY version ASC',
+    );
+    assert.deepEqual(
+      applied.map((m) => m.version),
+      [
+        '001_initial.sql',
+        '002_indexes_and_validation.sql',
+        '003_oauth_and_worker_locks.sql',
+        '004_system_settings.sql',
+        '005_multi_platform.sql',
+        '006_multi_account_uniqueness.sql',
+      ],
+    );
+
+    // Verify encrypted tokens, posts, history & audit records survived identically
+    const migratedAcc = await legacyDb.get<{
+      platform: string;
+      account_type: string;
+      encrypted_access_token: string;
+      encrypted_refresh_token: string;
+    }>('SELECT platform, account_type, encrypted_access_token, encrypted_refresh_token FROM social_accounts WHERE id = ?', [
+      accountId,
+    ]);
+    assert.ok(migratedAcc);
+    assert.equal(migratedAcc.platform, 'linkedin');
+    assert.equal(decryptSecret(migratedAcc.encrypted_access_token), 'legacy-linkedin-access-token-secret');
+    assert.equal(decryptSecret(migratedAcc.encrypted_refresh_token), 'legacy-linkedin-refresh-token-secret');
+
+    const migratedPost = await legacyDb.get<{ platform: string; platform_post_id: string }>(
+      'SELECT platform, platform_post_id FROM posts WHERE id = ?',
+      [pubPostId],
+    );
+    assert.equal(migratedPost?.platform, 'linkedin');
+    assert.equal(migratedPost?.platform_post_id, 'urn:li:share:legacy-999');
+
+    const migratedHist = await legacyDb.get<{ platform: string; post_id: string }>(
+      'SELECT platform, post_id FROM publishing_history WHERE post_id = ?',
+      [pubPostId],
+    );
+    assert.equal(migratedHist?.platform, 'linkedin');
+
+    const auditCount = await legacyDb.get<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM audit_logs WHERE resource_id = ?',
+      [pubPostId],
+    );
+    assert.equal(Number(auditCount?.cnt), 1);
+
+    // Verify migration 006 replaced idx_posts_unique_article_platform with per-account index
+    const oldIdx = await legacyDb.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_unique_article_platform'`,
+    );
+    assert.equal(oldIdx, undefined);
+    const newIdx = await legacyDb.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_unique_article_account'`,
+    );
+    assert.ok(newIdx);
+  } finally {
+    await legacyDb.close();
+  }
+
+  // Case B: Existing post-005 DB snapshot upgrading through migration 006
+  const post005DbPath = path.join(tempDir, 'post005-upgrade.db');
+  const post005Db = await SqliteDbClient.open(post005DbPath);
+  try {
+    await post005Db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version TEXT PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+    for (const file of [
+      '001_initial.sql',
+      '002_indexes_and_validation.sql',
+      '003_oauth_and_worker_locks.sql',
+      '004_system_settings.sql',
+      '005_multi_platform.sql',
+    ]) {
+      const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
+      await post005Db.exec(sql);
+      await post005Db.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
+    }
+    const oldBefore = await post005Db.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_unique_article_platform'`,
+    );
+    assert.ok(oldBefore);
+
+    await runMigrations(post005Db);
+    assert.equal((await post005Db.query('PRAGMA foreign_key_check;')).length, 0);
+    const oldAfter = await post005Db.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_unique_article_platform'`,
+    );
+    assert.equal(oldAfter, undefined);
+    const newAfter = await post005Db.get<{ name: string }>(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_posts_unique_article_account'`,
+    );
+    assert.ok(newAfter);
+  } finally {
+    await post005Db.close();
+  }
+});
+
+test('multi-account same-platform distribution, token refresh, audit locks, media rejections, failure handling, and LinkedIn backward compat', async () => {
+  const realFetch = globalThis.fetch;
+  const app = await createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const httpCall = async (
+    urlPath: string,
+    opts: { method?: string; cookie?: string; body?: unknown; rawBody?: Buffer; headers?: Record<string, string> } = {},
+  ) => {
+    const headers: Record<string, string> = { ...(opts.headers || {}) };
+    if (opts.cookie) headers['Cookie'] = opts.cookie;
+    if (opts.method && opts.method !== 'GET') {
+      headers['Origin'] = baseUrl;
+    }
+    if (opts.body !== undefined && !opts.rawBody) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await realFetch(`${baseUrl}${urlPath}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.rawBody
+        ? new Uint8Array(opts.rawBody)
+        : opts.body !== undefined
+          ? JSON.stringify(opts.body)
+          : undefined,
+    });
+    const text = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, json, text, setCookies: resp.headers.getSetCookie?.() || [] };
+  };
+
+  let uploadedPngFile = '';
+  let uploadedVidFile = '';
+  try {
+    const db = await getDb();
+    const adminRow = await db.get<{ id: string }>(
+      `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+    );
+    assert.ok(adminRow);
+
+    let loginRes = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: 'KigaliAdmin#2027!' },
+    });
+    if (loginRes.status !== 200) {
+      loginRes = await httpCall('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'reberoedu@gmail.com', password: 'ReberoAdmin#2026' },
+      });
+    }
+    assert.equal(loginRes.status, 200);
+    const adminCookie = loginRes.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // 1. Same-platform multi-account News+ distribution (2 Facebook Pages) + conflict detection
+    const fbPages = await db.query<{ id: string; display_name: string }>(
+      `SELECT id, display_name FROM social_accounts WHERE platform = 'facebook' AND status = 'connected' ORDER BY display_name ASC`,
+    );
+    assert.equal(fbPages.length >= 2, true);
+    const fb1 = fbPages[0]!;
+    const fb2 = fbPages[1]!;
+
+    const multiArticleId = crypto.randomUUID();
+    await db.run(
+      `INSERT INTO news_articles (id, external_id, title, article_url, original_url, summary, image_url, category, region, publisher_name, fetched_at, status)
+       VALUES (?, ?, 'Kigali Innovation City Phase II', 'https://newsplus.ink/article/kic-2', 'https://newsplus.ink/article/kic-2',
+               'Regional research labs expand.', '', 'Economy', 'Rwanda', 'News+', ?, 'new')`,
+      [multiArticleId, `ext-${multiArticleId}`, new Date().toISOString()],
+    );
+
+    const distMulti = await httpCall(`/api/articles/${multiArticleId}/distribute`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { accountIds: [fb1.id, fb2.id], useAi: false },
+    });
+    assert.equal(distMulti.status, 201);
+    const multiResults = distMulti.json?.['results'] as Array<{
+      platform: string;
+      accountId: string;
+      postId: string;
+      duplicate: boolean;
+    }>;
+    assert.equal(multiResults.length, 2);
+    assert.equal(multiResults[0]?.duplicate, false);
+    assert.equal(multiResults[1]?.duplicate, false);
+    assert.notEqual(multiResults[0]?.postId, multiResults[1]?.postId);
+
+    // Re-distributing to the same 2 Facebook Pages deduplicates by (article_id, account_id)
+    const distDup = await httpCall(`/api/articles/${multiArticleId}/distribute`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { accountIds: [fb1.id, fb2.id], useAi: false },
+    });
+    assert.equal(distDup.status, 201);
+    assert.equal(
+      (distDup.json?.['results'] as Array<{ duplicate: boolean }>).every((r) => r.duplicate),
+      true,
+    );
+
+    // Duplicate POST /api/posts on same (articleId, fb1.id) returns 409 Conflict
+    const dupCreate = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'facebook',
+        accountId: fb1.id,
+        articleId: multiArticleId,
+        content: 'Duplicate attempt on Page 1',
+      },
+    });
+    assert.equal(dupCreate.status, 409);
+
+    // PATCH /api/posts/:id moving fb2 draft onto fb1 returns 409 Conflict cleanly
+    const conflictPatch = await httpCall(`/api/posts/${multiResults[1]!.postId}`, {
+      method: 'PATCH',
+      cookie: adminCookie,
+      body: { accountId: fb1.id },
+    });
+    assert.equal(conflictPatch.status, 409);
+
+    // /api/articles returns accountId & accountName on linkedPosts
+    const artsRes = await httpCall('/api/articles', { cookie: adminCookie });
+    assert.equal(artsRes.status, 200);
+    const foundArt = (
+      artsRes.json?.['articles'] as Array<{
+        id: string;
+        linkedPosts: Array<{ accountId: string | null; accountName?: string }>;
+      }>
+    ).find((a) => a.id === multiArticleId);
+    assert.ok(foundArt);
+    assert.equal(foundArt.linkedPosts.length, 2);
+    assert.equal(Boolean(foundArt.linkedPosts[0]?.accountName), true);
+
+    // Publish BOTH Facebook Page posts independently
+    const nowIso = new Date().toISOString();
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id IN (?, ?)`,
+      [nowIso, multiResults[0]!.postId, multiResults[1]!.postId],
+    );
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u.includes('fb-page-newsplus-1/feed')) {
+        return new Response(JSON.stringify({ id: 'fb-page-newsplus-1_101' }), { status: 200 });
+      }
+      if (u.includes('fb-page-rebero-2/feed')) {
+        return new Response(JSON.stringify({ id: 'fb-page-rebero-2_202' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const pubFb1 = await executePublishPost(multiResults[0]!.postId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    const pubFb2 = await executePublishPost(multiResults[1]!.postId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(pubFb1.ok, true);
+    assert.equal(pubFb2.ok, true);
+    assert.notEqual(pubFb1.platformPostId, pubFb2.platformPostId);
+
+    // 2. Upload PNG + MP4 for compliance and failure checks
+    const pngUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: TINY_PNG,
+      headers: { 'Content-Type': 'image/png', 'x-file-name': 'ig-invalid.png' },
+    });
+    uploadedPngFile = path.basename(String(pngUp.json?.['url']));
+
+    const vidUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: Buffer.from('00000018667479706d703432', 'hex'),
+      headers: { 'Content-Type': 'video/mp4', 'x-file-name': 'clip.mp4' },
+    });
+    uploadedVidFile = path.basename(String(vidUp.json?.['url']));
+
+    // 3. YouTube: unaudited public upload blocked; expiring token refreshes automatically and publishes private
+    const ytAcc = await db.get<{ id: string }>(
+      `SELECT id FROM social_accounts WHERE platform = 'youtube' AND status = 'connected' LIMIT 1`,
+    );
+    assert.ok(ytAcc);
+
+    const ytPublicBlocked = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'youtube',
+        accountId: ytAcc.id,
+        title: 'Unaudited Public Test',
+        content: 'Should be rejected when YOUTUBE_APP_AUDITED=false',
+        mediaUrls: [`/api/uploads/${uploadedVidFile}`],
+        platformConfig: { youtubeTitle: 'Unaudited Public Test', youtubePrivacyStatus: 'public' },
+        submitForApproval: true,
+      },
+    });
+    assert.equal(ytPublicBlocked.status, 400);
+    assert.match(String(ytPublicBlocked.json?.['error'] || ''), /unaudited|private/i);
+
+    // Set YouTube token near expiry -> executePublishPost refreshes access token cleanly before upload
+    await db.run(`UPDATE social_accounts SET token_expires_at = ? WHERE id = ?`, [
+      new Date(Date.now() + 60_000).toISOString(),
+      ytAcc.id,
+    ]);
+    const ytPrivatePost = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'youtube',
+        accountId: ytAcc.id,
+        title: 'Private Audit Safe Upload',
+        content: 'Valid private upload after token refresh.',
+        mediaUrls: [`/api/uploads/${uploadedVidFile}`],
+        platformConfig: { youtubeTitle: 'Private Audit Safe Upload', youtubePrivacyStatus: 'private' },
+      },
+    });
+    assert.equal(ytPrivatePost.status, 201);
+    const ytPostId = String((ytPrivatePost.json?.['post'] as { id: string }).id);
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [nowIso, ytPostId],
+    );
+
+    let ytRefreshedCalled = false;
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u === 'https://oauth2.googleapis.com/token') {
+        ytRefreshedCalled = true;
+        return new Response(
+          JSON.stringify({ access_token: 'yt-refreshed-token-new', expires_in: 3600 }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('upload/youtube/v3/videos')) {
+        return new Response(null, { status: 200, headers: { Location: 'https://upload.yt.example/r1' } });
+      }
+      if (u === 'https://upload.yt.example/r1') {
+        return new Response(JSON.stringify({ id: 'yt-refreshed-vid-1' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const ytRes = await executePublishPost(ytPostId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(ytRefreshedCalled, true);
+    assert.equal(ytRes.ok, true);
+    assert.equal(ytRes.platformPostId, 'yt-refreshed-vid-1');
+
+    // 4. TikTok: unaudited PUBLIC_TO_EVERYONE blocked; token refresh + 401 failure marks account expired
+    const ttAcc = await db.get<{ id: string }>(
+      `SELECT id FROM social_accounts WHERE platform = 'tiktok' AND status = 'connected' LIMIT 1`,
+    );
+    assert.ok(ttAcc);
+
+    const ttPublicBlocked = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'tiktok',
+        accountId: ttAcc.id,
+        title: 'TikTok Public Blocked',
+        content: 'Must be SELF_ONLY while unaudited',
+        mediaUrls: [`/api/uploads/${uploadedVidFile}`],
+        platformConfig: { tiktokPrivacyLevel: 'PUBLIC_TO_EVERYONE', tiktokPostMode: 'DIRECT_POST' },
+        submitForApproval: true,
+      },
+    });
+    assert.equal(ttPublicBlocked.status, 400);
+    assert.match(String(ttPublicBlocked.json?.['error'] || ''), /SELF_ONLY|unaudited/i);
+
+    const ttValidPost = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'tiktok',
+        accountId: ttAcc.id,
+        title: 'TikTok Token Failure Test',
+        content: 'Tests 401 token expiry marking.',
+        mediaUrls: [`/api/uploads/${uploadedVidFile}`],
+        platformConfig: { tiktokPrivacyLevel: 'SELF_ONLY', tiktokPostMode: 'DIRECT_POST' },
+      },
+    });
+    const ttFailPostId = String((ttValidPost.json?.['post'] as { id: string }).id);
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [nowIso, ttFailPostId],
+    );
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({ error: { code: 'access_token_invalid', message: 'Token revoked' } }),
+        { status: 401 },
+      )) as typeof fetch;
+
+    const ttFailRes = await executePublishPost(ttFailPostId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(ttFailRes.ok, false);
+    const ttAccAfter = await db.get<{ status: string }>('SELECT status FROM social_accounts WHERE id = ?', [
+      ttAcc.id,
+    ]);
+    assert.equal(ttAccAfter?.status, 'expired');
+
+    // 5. Instagram: PNG image rejected before calling Graph API
+    const igAcc = await db.get<{ id: string }>(
+      `SELECT id FROM social_accounts WHERE platform = 'instagram' AND status = 'connected' LIMIT 1`,
+    );
+    assert.ok(igAcc);
+    const igPngPost = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'instagram',
+        accountId: igAcc.id,
+        title: 'IG PNG Reject',
+        content: 'PNG must fail Instagram validation',
+        mediaUrls: [`/api/uploads/${uploadedPngFile}`],
+        submitForApproval: true,
+      },
+    });
+    assert.equal(igPngPost.status, 400);
+    assert.match(String(igPngPost.json?.['error'] || ''), /JPEG/i);
+
+    // 6. Direct adapter-level compliance & pagination checks (YouTube multi-channel, IG paginated + HTTPS URL, TikTok PULL_FROM_URL HTTPS + creator_info)
+    const { youtubeAdapter } = await import('./platforms/youtube.ts');
+    const { tiktokAdapter } = await import('./platforms/tiktok.ts');
+    const { instagramAdapter } = await import('./platforms/instagram.ts');
+
+    // YouTube returns ALL channels from mine=true&maxResults=50
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'yt-tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (u.includes('youtube/v3/channels') && u.includes('maxResults=50')) {
+        return new Response(
+          JSON.stringify({
+            items: [
+              { id: 'UC_ch1', snippet: { title: 'Channel One', customUrl: '@ch1' } },
+              { id: 'UC_ch2', snippet: { title: 'Channel Two', customUrl: '@ch2' } },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    const ytChannels = await youtubeAdapter.exchangeAuthorizationCode({
+      code: 'yt-code',
+      redirectUri: 'https://publisher.newsplus.ink/auth/callback/youtube',
+    });
+    assert.equal(ytChannels.length, 2);
+
+    // YouTube adapter rejects public upload directly when unaudited
+    await assert.rejects(
+      () =>
+        youtubeAdapter.publish({
+          accessToken: 'yt-tok',
+          account: { id: 'a1', platformAccountId: 'UC_ch1', displayName: 'Channel One', metadata: {} },
+          title: 'Public Locked',
+          formattedText: 'Desc',
+          hashtags: [],
+          articleUrl: '',
+          articleTitle: '',
+          articleSummary: '',
+          media: [{ url: '/api/uploads/v.mp4', kind: 'video', buffer: Buffer.from('1234'), mimeType: 'video/mp4' }],
+          platformConfig: { youtubeTitle: 'Public Locked', youtubePrivacyStatus: 'public' },
+        }),
+      /unaudited|private/i,
+    );
+
+    // Instagram paginates /me/accounts across paging.next and rejects http://localhost image_url
+    globalThis.fetch = (async (input) => {
+      const u = String(input);
+      if (u.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'meta-tok' }), { status: 200 });
+      }
+      if (u.includes('/me/accounts') && !u.includes('after=page2')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'p1',
+                name: 'Page 1',
+                access_token: 'ptok1',
+                instagram_business_account: { id: 'ig_1', username: 'ig_one' },
+              },
+            ],
+            paging: { next: 'https://graph.facebook.com/v22.0/me/accounts?after=page2' },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('after=page2')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'p2',
+                name: 'Page 2',
+                access_token: 'ptok2',
+                instagram_business_account: { id: 'ig_2', username: 'ig_two' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    const igAccounts = await instagramAdapter.exchangeAuthorizationCode({
+      code: 'ig-code',
+      redirectUri: 'https://publisher.newsplus.ink/auth/callback/instagram',
+    });
+    assert.equal(igAccounts.length, 2);
+
+    await assert.rejects(
+      () =>
+        instagramAdapter.publish({
+          accessToken: 'ptok1',
+          account: { id: 'ig1', platformAccountId: 'ig_1', displayName: '@ig_one', metadata: {} },
+          title: 'IG Localhost Reject',
+          formattedText: 'Caption',
+          hashtags: [],
+          articleUrl: '',
+          articleTitle: '',
+          articleSummary: '',
+          media: [
+            {
+              url: 'http://localhost:3000/api/media/public/photo.jpg?exp=1&sig=x',
+              kind: 'image',
+              mimeType: 'image/jpeg',
+            },
+          ],
+          platformConfig: {},
+        }),
+      /HTTPS|loopback|publicly reachable/i,
+    );
+
+    // TikTok rejects PULL_FROM_URL on http://localhost
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          data: { privacy_level_options: ['SELF_ONLY'], comment_disabled: true },
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    await assert.rejects(
+      () =>
+        tiktokAdapter.publish({
+          accessToken: 'tt-tok',
+          account: { id: 'tt1', platformAccountId: 'open1', displayName: 'TT', metadata: {} },
+          title: 'TT Photo Localhost',
+          formattedText: 'Caption',
+          hashtags: [],
+          articleUrl: '',
+          articleTitle: '',
+          articleSummary: '',
+          media: [
+            {
+              url: 'http://localhost:3000/api/media/public/photo.jpg?exp=1&sig=x',
+              kind: 'image',
+              mimeType: 'image/jpeg',
+            },
+          ],
+          platformConfig: { tiktokPrivacyLevel: 'SELF_ONLY', tiktokPostMode: 'DIRECT_POST' },
+        }),
+      /HTTPS|loopback|publicly reachable/i,
+    );
+
+    // 7. LinkedIn backward compatibility: /api/linkedin/config & /api/linkedin/auth-url still function
+    const liCfg = await httpCall('/api/linkedin/config', { cookie: adminCookie });
+    assert.equal(liCfg.status, 200);
+    assert.equal(liCfg.json?.['configured'], true);
+    const liAuth = await httpCall('/api/linkedin/auth-url', { cookie: adminCookie });
+    assert.equal(liAuth.status, 200);
+    assert.match(String(liAuth.json?.['url'] || ''), /linkedin\.com\/oauth\/v2\/authorization/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    const uploadsDir = getUploadsDir();
+    if (uploadedPngFile) fs.rmSync(path.join(uploadsDir, uploadedPngFile), { force: true });
+    if (uploadedVidFile) fs.rmSync(path.join(uploadsDir, uploadedVidFile), { force: true });
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

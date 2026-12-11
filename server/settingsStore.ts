@@ -41,6 +41,8 @@ import {
   getEffectiveNewsPlusBaseUrl,
   getEffectiveTikTokCredentials,
   isStrongEncryptionKeyFormat,
+  isTikTokAppAudited,
+  isYouTubeAppAudited,
   markRuntimeCacheHydrated,
   maskSecretValue,
   readBootstrapConfig,
@@ -206,6 +208,19 @@ export const ADMIN_SETTINGS_CATALOG: SettingCatalogMeta[] = [
     requiresConfirmation: false,
   },
   {
+    key: 'YOUTUBE_APP_AUDITED',
+    label: 'YouTube Compliance Audit Approved (YOUTUBE_APP_AUDITED)',
+    description:
+      'Set to "true" ONLY after Google Cloud OAuth verification & YouTube API Services Compliance Audit approves public/unlisted uploads. Defaults to "false" (private only).',
+    group: 'youtube',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true,
+    defaultValue: 'false',
+  },
+  {
     key: 'TIKTOK_CLIENT_KEY',
     label: 'TikTok Client Key (TIKTOK_CLIENT_KEY)',
     description:
@@ -228,6 +243,19 @@ export const ADMIN_SETTINGS_CATALOG: SettingCatalogMeta[] = [
     canReset: true,
     requiresRestartOnChange: false,
     requiresConfirmation: false,
+  },
+  {
+    key: 'TIKTOK_APP_AUDITED',
+    label: 'TikTok Content Posting Audit Approved (TIKTOK_APP_AUDITED)',
+    description:
+      'Set to "true" ONLY after TikTok Login Kit & Content Posting API Audit approves public posting. Defaults to "false" (strictly locked to SELF_ONLY).',
+    group: 'tiktok',
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true,
+    defaultValue: 'false',
   },
   {
     key: 'SESSION_SECRET',
@@ -673,6 +701,15 @@ export async function getAdminSettingsSummaries(): Promise<AdminSettingSummary[]
       valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolved.value);
       status = valid ? 'ready' : 'invalid';
       validationMessage = valid ? `Primary admin: ${resolved.value}` : 'Invalid email address.';
+    } else if (meta.key === 'YOUTUBE_APP_AUDITED' || meta.key === 'TIKTOK_APP_AUDITED') {
+      const normalized = resolved.value.toLowerCase();
+      valid = normalized === 'true' || normalized === 'false';
+      status = valid ? 'ready' : 'invalid';
+      validationMessage = !valid
+        ? 'Value must be "true" or "false".'
+        : normalized === 'true'
+          ? 'Compliance audit marked approved — public publishing permitted subject to provider scopes.'
+          : 'Unaudited (false) — public publishing disabled; enforced private/SELF_ONLY.';
     } else if (meta.key === 'GEMINI_API_KEY') {
       status = configured ? 'ready' : 'missing';
       validationMessage = configured
@@ -1191,6 +1228,39 @@ export async function updateAdminSetting(
     };
   }
 
+  if (key === 'YOUTUBE_APP_AUDITED' || key === 'TIKTOK_APP_AUDITED') {
+    const normalized = rawValue.toLowerCase();
+    if (normalized !== 'true' && normalized !== 'false') {
+      throw new Error(`${key} must be either "true" or "false".`);
+    }
+    if (normalized === 'true' && input.confirmSwitch !== true) {
+      throw new Error(
+        `Enabling ${key} requires explicit confirmation (confirmSwitch=true) that your developer app passed official compliance review.`,
+      );
+    }
+    const updatedAt = await upsertDbSetting(key, normalized, false, actor.email);
+    setRuntimeOverride(key, {
+      value: normalized,
+      source: 'admin',
+      updatedAt,
+      updatedBy: actor.email,
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: 'admin_setting.updated',
+      resourceType: 'system_settings',
+      resourceId: key,
+      details: `Updated ${key}=${normalized}`,
+      ipAddress,
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === key)!,
+      message: `${key} set to ${normalized}.`,
+    };
+  }
+
   // Remaining encrypted secrets
   if (ENCRYPTED_DB_SECRET_KEYS.has(key)) {
     if (rawValue.length < 6) {
@@ -1271,6 +1341,8 @@ export async function bulkUpdateSafeAdminSettings(
     'TOKEN_ENCRYPTION_KEY',
     'SESSION_SECRET',
     'ADMIN_PASSCODE',
+    'YOUTUBE_APP_AUDITED',
+    'TIKTOK_APP_AUDITED',
   ];
   const entries = Object.entries(updates).filter(
     ([, val]) => typeof val === 'string' && val.trim().length > 0,
@@ -1917,6 +1989,7 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
     Boolean(googleId && googleSecret),
     Boolean(googleId && googleSecret),
     'Missing Google OAuth credentials.',
+    { appAudited: isYouTubeAppAudited() },
   );
   const tiktokDiag = buildSocialDiag(
     'tiktok',
@@ -1924,6 +1997,7 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
     Boolean(ttKey && ttSecret),
     Boolean(ttKey && ttSecret),
     'Missing TikTok Developer credentials.',
+    { appAudited: isTikTokAppAudited() },
   );
 
   const geminiKey = getEffectiveGeminiApiKey();

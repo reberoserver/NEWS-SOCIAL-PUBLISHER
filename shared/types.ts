@@ -75,8 +75,10 @@ export type AdminSettingKey =
   | 'META_GRAPH_API_VERSION'
   | 'GOOGLE_CLIENT_ID'
   | 'GOOGLE_CLIENT_SECRET'
+  | 'YOUTUBE_APP_AUDITED'
   | 'TIKTOK_CLIENT_KEY'
   | 'TIKTOK_CLIENT_SECRET'
+  | 'TIKTOK_APP_AUDITED'
   | 'SQLITE_PATH'
   | 'SESSION_SECRET'
   | 'TOKEN_ENCRYPTION_KEY'
@@ -182,6 +184,8 @@ export interface EnvironmentStatusReport {
   instagramConfigured: boolean;
   youtubeConfigured: boolean;
   tiktokConfigured: boolean;
+  youtubeAppAudited: boolean;
+  tiktokAppAudited: boolean;
   geminiConfigured: boolean;
   appUrl: string;
   linkedinApiVersion: string;
@@ -230,6 +234,8 @@ export interface SocialAccountSummary {
 export interface ArticleLinkedPostRef {
   postId: string;
   platform: SocialPlatform;
+  accountId: string | null;
+  accountName?: string;
   status: PostStatus;
   platformUrl?: string;
 }

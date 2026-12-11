@@ -182,7 +182,7 @@ export async function createDraftFromNewsArticle(params: {
   platform?: SocialPlatform;
   distributionGroupId?: string | null;
   precomputedCopy?: { title: string; content: string; hashtags: string[] };
-}): Promise<{ postId: string; duplicate: boolean }> {
+}): Promise<{ postId: string; accountId: string | null; duplicate: boolean }> {
   const platform: SocialPlatform = params.platform ?? 'linkedin';
   const db = await getDb();
   const article = await db.get<{
@@ -201,13 +201,27 @@ export async function createDraftFromNewsArticle(params: {
     throw new Error('News+ article not found');
   }
 
-  // Prevent duplicate non-cancelled posts for the same (article, platform) pair
-  const existingPost = await db.get<{ id: string; status: string }>(
-    `SELECT id, status FROM posts WHERE article_id = ? AND platform = ? AND status <> 'cancelled' LIMIT 1`,
-    [article.id, platform],
-  );
+  let targetAccountId: string | null = params.accountId ?? null;
+  if (params.accountId === undefined || params.accountId === null || params.accountId === '') {
+    const defaultAcc = await db.get<{ id: string }>(
+      `SELECT id FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+      [platform],
+    );
+    targetAccountId = defaultAcc?.id ?? null;
+  }
+
+  // Prevent duplicate non-cancelled posts for the same (article, account) pair, allowing multiple accounts on the same platform
+  const existingPost = targetAccountId
+    ? await db.get<{ id: string; status: string }>(
+        `SELECT id, status FROM posts WHERE article_id = ? AND account_id = ? AND status <> 'cancelled' LIMIT 1`,
+        [article.id, targetAccountId],
+      )
+    : await db.get<{ id: string; status: string }>(
+        `SELECT id, status FROM posts WHERE article_id = ? AND platform = ? AND account_id IS NULL AND status <> 'cancelled' LIMIT 1`,
+        [article.id, platform],
+      );
   if (existingPost) {
-    return { postId: existingPost.id, duplicate: true };
+    return { postId: existingPost.id, accountId: targetAccountId, duplicate: true };
   }
 
   let title = article.title;
@@ -247,15 +261,6 @@ export async function createDraftFromNewsArticle(params: {
     content = `${content.trim()}\n\nRead full coverage on News+: ${article.article_url}`;
   }
 
-  let targetAccountId = params.accountId ?? null;
-  if (!targetAccountId) {
-    const defaultAcc = await db.get<{ id: string }>(
-      `SELECT id FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
-      [platform],
-    );
-    targetAccountId = defaultAcc?.id ?? null;
-  }
-
   // For media-required image platforms (e.g. Instagram), attach featured image automatically when available
   const initialMediaUrls: string[] = [];
   const initialMediaItems: PostMediaItem[] = [];
@@ -266,7 +271,7 @@ export async function createDraftFromNewsArticle(params: {
 
   const platformConfig =
     platform === 'youtube'
-      ? { youtubeTitle: title.slice(0, 100), youtubePrivacyStatus: 'public' as const }
+      ? { youtubeTitle: title.slice(0, 100), youtubePrivacyStatus: 'private' as const }
       : platform === 'tiktok'
         ? { tiktokPrivacyLevel: 'SELF_ONLY' as const }
         : platform === 'facebook'
@@ -274,7 +279,7 @@ export async function createDraftFromNewsArticle(params: {
           : {};
 
   const postId = crypto.randomUUID();
-  const idempotencyKey = `article-${article.external_id}-${platform}-${crypto.randomBytes(6).toString('hex')}`;
+  const idempotencyKey = `article-${article.external_id}-${platform}-${targetAccountId || 'unassigned'}-${crypto.randomBytes(6).toString('hex')}`;
   const now = new Date().toISOString();
 
   await db.run(
@@ -317,15 +322,16 @@ export async function createDraftFromNewsArticle(params: {
     action: params.useAi ? 'article.ai_draft_created' : 'article.draft_created',
     resourceType: 'post',
     resourceId: postId,
-    details: `Article (${platform}): ${article.title}`,
+    details: `Article (${platform}${targetAccountId ? `:${targetAccountId}` : ''}): ${article.title}`,
   });
 
-  return { postId, duplicate: false };
+  return { postId, accountId: targetAccountId, duplicate: false };
 }
 
 export async function distributeNewsArticleToPlatforms(params: {
   articleId: string;
-  platforms: SocialPlatform[];
+  platforms?: SocialPlatform[];
+  accountIds?: string[];
   actorId: string;
   actorEmail: string;
   useAi: boolean;
@@ -335,13 +341,17 @@ export async function distributeNewsArticleToPlatforms(params: {
   distributionGroupId: string;
   results: Array<{
     platform: SocialPlatform;
+    accountId: string | null;
     postId: string;
     duplicate: boolean;
   }>;
 }> {
-  const uniquePlatforms = Array.from(new Set(params.platforms));
-  if (uniquePlatforms.length === 0) {
-    throw new Error('Select at least one target platform to distribute this News+ article.');
+  const uniquePlatforms = Array.from(new Set(params.platforms ?? []));
+  const requestedAccountIds = Array.from(
+    new Set((params.accountIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniquePlatforms.length === 0 && requestedAccountIds.length === 0) {
+    throw new Error('Select at least one target account or platform to distribute this News+ article.');
   }
 
   const db = await getDb();
@@ -361,14 +371,57 @@ export async function distributeNewsArticleToPlatforms(params: {
     throw new Error('News+ article not found');
   }
 
-  // Only generate AI drafts for platforms that don't already have a non-cancelled post
-  const existingRows = await db.query<{ id: string; platform: string }>(
-    `SELECT id, platform FROM posts WHERE article_id = ? AND status <> 'cancelled'`,
+  const targets: Array<{ platform: SocialPlatform; accountId: string | undefined }> = [];
+  const platformsCoveredByAccounts = new Set<SocialPlatform>();
+
+  if (requestedAccountIds.length > 0) {
+    const placeholders = requestedAccountIds.map(() => '?').join(',');
+    const accRows = await db.query<{ id: string; platform: string }>(
+      `SELECT id, platform FROM social_accounts WHERE id IN (${placeholders})`,
+      requestedAccountIds,
+    );
+    const accMap = new Map(accRows.map((a) => [a.id, a.platform as SocialPlatform]));
+    for (const accId of requestedAccountIds) {
+      const accPlatform = accMap.get(accId);
+      if (accPlatform) {
+        targets.push({ platform: accPlatform, accountId: accId });
+        platformsCoveredByAccounts.add(accPlatform);
+      }
+    }
+  }
+
+  for (const p of uniquePlatforms) {
+    if (!platformsCoveredByAccounts.has(p)) {
+      targets.push({ platform: p, accountId: params.accountIdsByPlatform?.[p] });
+    }
+  }
+
+  if (targets.length === 0) {
+    throw new Error('None of the selected target accounts were found.');
+  }
+
+  // Deduplicate exact (platform, accountId) pairs while resolving unassigned default accounts
+  const existingRows = await db.query<{ id: string; platform: string; account_id: string | null }>(
+    `SELECT id, platform, account_id FROM posts WHERE article_id = ? AND status <> 'cancelled'`,
     [article.id],
   );
-  const existingByPlatform = new Map(existingRows.map((r) => [r.platform as SocialPlatform, r.id]));
+  const existingAccountSet = new Set(existingRows.map((r) => r.account_id).filter(Boolean));
+  const existingUnassignedPlatforms = new Set(
+    existingRows.filter((r) => !r.account_id).map((r) => r.platform as SocialPlatform),
+  );
 
-  const platformsNeedingDraft = uniquePlatforms.filter((p) => !existingByPlatform.has(p));
+  const platformsNeedingDraft = Array.from(
+    new Set(
+      targets
+        .filter((t) =>
+          t.accountId
+            ? !existingAccountSet.has(t.accountId)
+            : !existingUnassignedPlatforms.has(t.platform),
+        )
+        .map((t) => t.platform),
+    ),
+  );
+
   let aiCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
 
   if (params.useAi && platformsNeedingDraft.length > 0) {
@@ -385,21 +438,31 @@ export async function distributeNewsArticleToPlatforms(params: {
   }
 
   const distributionGroupId = crypto.randomUUID();
-  const results: Array<{ platform: SocialPlatform; postId: string; duplicate: boolean }> = [];
+  const results: Array<{
+    platform: SocialPlatform;
+    accountId: string | null;
+    postId: string;
+    duplicate: boolean;
+  }> = [];
 
-  for (const platform of uniquePlatforms) {
+  for (const target of targets) {
     const res = await createDraftFromNewsArticle({
       articleId: article.id,
       actorId: params.actorId,
       actorEmail: params.actorEmail,
       useAi: params.useAi,
       tone: params.tone,
-      accountId: params.accountIdsByPlatform?.[platform] ?? null,
-      platform,
+      accountId: target.accountId,
+      platform: target.platform,
       distributionGroupId,
-      precomputedCopy: aiCopies[platform],
+      precomputedCopy: aiCopies[target.platform],
     });
-    results.push({ platform, postId: res.postId, duplicate: res.duplicate });
+    results.push({
+      platform: target.platform,
+      accountId: res.accountId,
+      postId: res.postId,
+      duplicate: res.duplicate,
+    });
   }
 
   return { distributionGroupId, results };

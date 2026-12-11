@@ -164,4 +164,96 @@ test('formatPlatformContent and validatePostForPlatform enforce platform-specifi
     normalized.map((m) => m.kind),
     ['video', 'image'],
   );
+
+  // Instagram strictly requires JPEG images (rejects PNG/WebP)
+  const igPng = validatePostForPlatform({
+    platform: 'instagram',
+    title: 'IG PNG',
+    content: 'Visual post',
+    hashtags: [],
+    mediaItems: [{ url: '/api/uploads/photo.png', kind: 'image', mimeType: 'image/png' }],
+  });
+  assert.equal(igPng.ok, false);
+  assert.match(igPng.reason || '', /JPEG/i);
+
+  // YouTube audit lock: unaudited blocks public/unlisted; allows private; audited allows public
+  const ytUnauditedPublic = validatePostForPlatform(
+    {
+      platform: 'youtube',
+      title: 'Public Video',
+      content: 'Description',
+      hashtags: [],
+      mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+      platformConfig: { youtubeTitle: 'Public Video', youtubePrivacyStatus: 'public' },
+    },
+    { youtubeAppAudited: false },
+  );
+  assert.equal(ytUnauditedPublic.ok, false);
+  assert.match(ytUnauditedPublic.reason || '', /unaudited|private/i);
+
+  const ytUnauditedPrivate = validatePostForPlatform(
+    {
+      platform: 'youtube',
+      title: 'Private Video',
+      content: 'Description',
+      hashtags: [],
+      mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+      platformConfig: { youtubeTitle: 'Private Video', youtubePrivacyStatus: 'private' },
+    },
+    { youtubeAppAudited: false },
+  );
+  assert.equal(ytUnauditedPrivate.ok, true);
+
+  const ytAuditedPublic = validatePostForPlatform(
+    {
+      platform: 'youtube',
+      title: 'Audited Public Video',
+      content: 'Description',
+      hashtags: [],
+      mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+      platformConfig: { youtubeTitle: 'Audited Public Video', youtubePrivacyStatus: 'public' },
+    },
+    { youtubeAppAudited: true },
+  );
+  assert.equal(ytAuditedPublic.ok, true);
+
+  // TikTok audit lock: unaudited blocks PUBLIC_TO_EVERYONE on DIRECT_POST; allows SELF_ONLY
+  const ttUnauditedPublic = validatePostForPlatform(
+    {
+      platform: 'tiktok',
+      title: 'TikTok Public',
+      content: 'Caption',
+      hashtags: [],
+      mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+      platformConfig: { tiktokPrivacyLevel: 'PUBLIC_TO_EVERYONE', tiktokPostMode: 'DIRECT_POST' },
+    },
+    { tiktokAppAudited: false },
+  );
+  assert.equal(ttUnauditedPublic.ok, false);
+  assert.match(ttUnauditedPublic.reason || '', /SELF_ONLY|unaudited/i);
+
+  const ttUnauditedSelfOnly = validatePostForPlatform(
+    {
+      platform: 'tiktok',
+      title: 'TikTok Private',
+      content: 'Caption',
+      hashtags: [],
+      mediaItems: [{ url: '/api/uploads/clip.mp4', kind: 'video' }],
+      platformConfig: { tiktokPrivacyLevel: 'SELF_ONLY', tiktokPostMode: 'DIRECT_POST' },
+    },
+    { tiktokAppAudited: false },
+  );
+  assert.equal(ttUnauditedSelfOnly.ok, true);
+
+  // Facebook explicit postType validation
+  const fbPhotoMissing = validatePostForPlatform({
+    platform: 'facebook',
+    title: 'FB Photo',
+    content: 'Caption',
+    hashtags: [],
+    mediaItems: [],
+    platformConfig: { facebookPostType: 'photo' },
+  });
+  assert.equal(fbPhotoMissing.ok, false);
 });
+

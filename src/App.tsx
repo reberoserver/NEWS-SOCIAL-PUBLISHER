@@ -334,6 +334,7 @@ export default function App() {
                 <ArticlesFeedView
                   user={user}
                   articles={articles}
+                  accounts={accounts}
                   onRefreshAll={refreshWorkspace}
                   onOpenPostInStudio={(postId) => handleNavigate('studio', postId)}
                 />

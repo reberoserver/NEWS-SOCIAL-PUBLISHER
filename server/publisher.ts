@@ -21,6 +21,7 @@ import {
   validateApprovalForPublish,
   validatePostForPlatform,
 } from './rules.ts';
+import { isTikTokAppAudited, isYouTubeAppAudited } from './runtimeConfig.ts';
 import { decryptSecret, encryptSecret, recordAuditLog, validateExternalHttpUrl } from './security.ts';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
@@ -384,15 +385,21 @@ export async function executePublishPost(
     }
 
     const mediaItems = normalizeMediaItems(mediaUrls, rawMediaItems);
-    const platformCheck = validatePostForPlatform({
-      platform,
-      title: post.title,
-      content: post.content,
-      hashtags,
-      mediaItems,
-      articleUrl: post.article_url,
-      platformConfig,
-    });
+    const platformCheck = validatePostForPlatform(
+      {
+        platform,
+        title: post.title,
+        content: post.content,
+        hashtags,
+        mediaItems,
+        articleUrl: post.article_url,
+        platformConfig,
+      },
+      {
+        youtubeAppAudited: isYouTubeAppAudited(),
+        tiktokAppAudited: isTikTokAppAudited(),
+      },
+    );
     if (!platformCheck.ok) {
       await markPublishFailure(
         db,

@@ -83,6 +83,8 @@ import {
 import {
   getEffectiveAdminEmail,
   getEffectiveAdminPasscodeStatus,
+  isTikTokAppAudited,
+  isYouTubeAppAudited,
 } from './server/runtimeConfig.ts';
 import {
   bulkUpdateSafeAdminSettings,
@@ -728,16 +730,33 @@ export async function createApp(): Promise<express.Express> {
     const accountRows = await db.query<{ platform: string; status: string }>(
       `SELECT platform, status FROM social_accounts`,
     );
+    const ytAudited = isYouTubeAppAudited();
+    const ttAudited = isTikTokAppAudited();
     const platforms = ALL_SOCIAL_PLATFORMS.map((p) => {
       const adapter = getPlatformAdapter(p);
       const spec = PLATFORM_SPECS[p];
       const matching = accountRows.filter((a) => a.platform === p);
+      let publicPublishingAllowed = true;
+      let auditStatusNote = spec.appReviewNotes;
+      if (p === 'youtube') {
+        publicPublishingAllowed = ytAudited;
+        auditStatusNote = ytAudited
+          ? 'YouTube Data API compliance audit enabled (YOUTUBE_APP_AUDITED=true): Public, Unlisted, and Private uploads permitted.'
+          : 'Unaudited YouTube API project (YOUTUBE_APP_AUDITED=false): Restricted to Private video uploads only until YouTube API Services compliance audit approval.';
+      } else if (p === 'tiktok') {
+        publicPublishingAllowed = ttAudited;
+        auditStatusNote = ttAudited
+          ? 'TikTok Content Posting API audit enabled (TIKTOK_APP_AUDITED=true): Public, Friends, and Self-Only direct posting permitted.'
+          : 'Unaudited TikTok app (TIKTOK_APP_AUDITED=false): Direct posting restricted to SELF_ONLY (Private) until TikTok Content Posting API audit approval.';
+      }
       return {
         spec,
         configured: adapter.isConfigured(),
         redirectUri: getPlatformRedirectUri(p),
         accountsCount: matching.length,
         connectedCount: matching.filter((a) => a.status === 'connected').length,
+        publicPublishingAllowed,
+        auditStatusNote,
       };
     });
     res.json({ platforms });
@@ -1089,13 +1108,16 @@ export async function createApp(): Promise<express.Express> {
     const postLinks = await db.query<{
       id: string;
       article_id: string;
+      account_id: string | null;
+      account_name: string | null;
       platform: string;
       status: string;
       platform_url: string;
     }>(
-      `SELECT id, article_id, platform, status, platform_url
-       FROM posts
-       WHERE article_id IS NOT NULL AND status <> 'cancelled'`,
+      `SELECT p.id, p.article_id, p.account_id, sa.display_name as account_name, p.platform, p.status, p.platform_url
+       FROM posts p
+       LEFT JOIN social_accounts sa ON sa.id = p.account_id
+       WHERE p.article_id IS NOT NULL AND p.status <> 'cancelled'`,
     );
 
     const linksByArticle = new Map<string, ArticleLinkedPostRef[]>();
@@ -1106,6 +1128,8 @@ export async function createApp(): Promise<express.Express> {
         : 'linkedin';
       list.push({
         postId: row.id,
+        accountId: row.account_id || null,
+        accountName: row.account_name || undefined,
         platform,
         status: row.status as PostStatus,
         platformUrl: row.platform_url || undefined,
@@ -1200,8 +1224,11 @@ export async function createApp(): Promise<express.Express> {
       const rawPlatforms = Array.isArray(req.body?.platforms)
         ? (req.body.platforms as unknown[]).filter(isValidSocialPlatform)
         : [];
-      if (rawPlatforms.length === 0) {
-        res.status(400).json({ error: 'Select at least one valid target platform.' });
+      const rawAccountIds = Array.isArray(req.body?.accountIds)
+        ? (req.body.accountIds as unknown[]).map((v) => String(v || '').trim()).filter(Boolean)
+        : [];
+      if (rawPlatforms.length === 0 && rawAccountIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one valid target platform or account.' });
         return;
       }
       const accountIdsByPlatform =
@@ -1212,6 +1239,7 @@ export async function createApp(): Promise<express.Express> {
       const out = await distributeNewsArticleToPlatforms({
         articleId,
         platforms: rawPlatforms,
+        accountIds: rawAccountIds,
         actorId: req.authUser!.id,
         actorEmail: req.authUser!.email,
         useAi,
@@ -1609,15 +1637,21 @@ export async function createApp(): Promise<express.Express> {
     const submitForApproval = Boolean(req.body?.submitForApproval);
 
     if (submitForApproval) {
-      const check = validatePostForPlatform({
-        platform,
-        title,
-        content,
-        hashtags,
-        mediaItems,
-        articleUrl,
-        platformConfig,
-      });
+      const check = validatePostForPlatform(
+        {
+          platform,
+          title,
+          content,
+          hashtags,
+          mediaItems,
+          articleUrl,
+          platformConfig,
+        },
+        {
+          youtubeAppAudited: isYouTubeAppAudited(),
+          tiktokAppAudited: isTikTokAppAudited(),
+        },
+      );
       if (!check.ok) {
         res.status(400).json({ error: check.reason });
         return;
@@ -1626,13 +1660,20 @@ export async function createApp(): Promise<express.Express> {
 
     const db = await getDb();
     if (articleId) {
-      const existing = await db.get<{ id: string }>(
-        `SELECT id FROM posts WHERE article_id = ? AND platform = ? AND status <> 'cancelled' LIMIT 1`,
-        [articleId, platform],
-      );
+      const existing = accountId
+        ? await db.get<{ id: string }>(
+            `SELECT id FROM posts WHERE article_id = ? AND account_id = ? AND status <> 'cancelled' LIMIT 1`,
+            [articleId, accountId],
+          )
+        : await db.get<{ id: string }>(
+            `SELECT id FROM posts WHERE article_id = ? AND platform = ? AND account_id IS NULL AND status <> 'cancelled' LIMIT 1`,
+            [articleId, platform],
+          );
       if (existing) {
         res.status(409).json({
-          error: `A ${PLATFORM_SPECS[platform].label} post already exists for this News+ article.`,
+          error: accountId
+            ? `A ${PLATFORM_SPECS[platform].label} post already exists for this article and target account.`
+            : `An unassigned ${PLATFORM_SPECS[platform].label} post already exists for this News+ article.`,
           existingPostId: existing.id,
         });
         return;
@@ -1784,6 +1825,28 @@ export async function createApp(): Promise<express.Express> {
       JSON.stringify(nextPlatformConfig) !== String(existing['platform_config_json'] || '{}') ||
       nextArticleUrl !== String(existing['article_url'] || '');
 
+    const existingArticleId = existing['article_id'] ? String(existing['article_id']) : null;
+    if (existingArticleId) {
+      const conflict = nextAccountId
+        ? await db.get<{ id: string }>(
+            `SELECT id FROM posts WHERE article_id = ? AND account_id = ? AND status <> 'cancelled' AND id <> ? LIMIT 1`,
+            [existingArticleId, nextAccountId, postId],
+          )
+        : await db.get<{ id: string }>(
+            `SELECT id FROM posts WHERE article_id = ? AND platform = ? AND account_id IS NULL AND status <> 'cancelled' AND id <> ? LIMIT 1`,
+            [existingArticleId, nextPlatform, postId],
+          );
+      if (conflict) {
+        res.status(409).json({
+          error: nextAccountId
+            ? `Another ${PLATFORM_SPECS[nextPlatform].label} draft already exists for this article and account.`
+            : `Another unassigned ${PLATFORM_SPECS[nextPlatform].label} draft already exists for this article.`,
+          existingPostId: conflict.id,
+        });
+        return;
+      }
+    }
+
     const transition = resolvePostStatusAfterEdit(currentStatus, contentChanged);
     const now = new Date().toISOString();
 
@@ -1839,15 +1902,21 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     const post = mapPostRow(row);
-    const platformCheck = validatePostForPlatform({
-      platform: post.platform,
-      title: post.title,
-      content: post.content,
-      hashtags: post.hashtags,
-      mediaItems: post.mediaItems || [],
-      articleUrl: post.articleUrl,
-      platformConfig: post.platformConfig,
-    });
+    const platformCheck = validatePostForPlatform(
+      {
+        platform: post.platform,
+        title: post.title,
+        content: post.content,
+        hashtags: post.hashtags,
+        mediaItems: post.mediaItems || [],
+        articleUrl: post.articleUrl,
+        platformConfig: post.platformConfig,
+      },
+      {
+        youtubeAppAudited: isYouTubeAppAudited(),
+        tiktokAppAudited: isTikTokAppAudited(),
+      },
+    );
     if (!platformCheck.ok) {
       res.status(400).json({ error: platformCheck.reason });
       return;
@@ -1881,15 +1950,21 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Post is already published.' });
       return;
     }
-    const platformCheck = validatePostForPlatform({
-      platform: mapped.platform,
-      title: mapped.title,
-      content: mapped.content,
-      hashtags: mapped.hashtags,
-      mediaItems: mapped.mediaItems || [],
-      articleUrl: mapped.articleUrl,
-      platformConfig: mapped.platformConfig,
-    });
+    const platformCheck = validatePostForPlatform(
+      {
+        platform: mapped.platform,
+        title: mapped.title,
+        content: mapped.content,
+        hashtags: mapped.hashtags,
+        mediaItems: mapped.mediaItems || [],
+        articleUrl: mapped.articleUrl,
+        platformConfig: mapped.platformConfig,
+      },
+      {
+        youtubeAppAudited: isYouTubeAppAudited(),
+        tiktokAppAudited: isTikTokAppAudited(),
+      },
+    );
     if (!platformCheck.ok) {
       res.status(400).json({ error: platformCheck.reason });
       return;
@@ -1968,15 +2043,21 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: check.reason });
       return;
     }
-    const platformCheck = validatePostForPlatform({
-      platform: mapped.platform,
-      title: mapped.title,
-      content: mapped.content,
-      hashtags: mapped.hashtags,
-      mediaItems: mapped.mediaItems || [],
-      articleUrl: mapped.articleUrl,
-      platformConfig: mapped.platformConfig,
-    });
+    const platformCheck = validatePostForPlatform(
+      {
+        platform: mapped.platform,
+        title: mapped.title,
+        content: mapped.content,
+        hashtags: mapped.hashtags,
+        mediaItems: mapped.mediaItems || [],
+        articleUrl: mapped.articleUrl,
+        platformConfig: mapped.platformConfig,
+      },
+      {
+        youtubeAppAudited: isYouTubeAppAudited(),
+        tiktokAppAudited: isTikTokAppAudited(),
+      },
+    );
     if (!platformCheck.ok) {
       res.status(400).json({ error: platformCheck.reason });
       return;

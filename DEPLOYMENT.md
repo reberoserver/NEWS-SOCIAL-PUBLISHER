@@ -1,25 +1,49 @@
-# News+ Social Publisher — Deployment & LinkedIn Setup Guide
+# News+ Social Publisher — Deployment & Multi-Platform Setup Guide
 
 **Owner:** Rebero Incorporated Tech Ltd  
-**Target LinkedIn Profile:** https://www.linkedin.com/in/musonijulius/  
 **Target Production URL:** https://publisher.newsplus.ink  
 **Timezone:** Africa/Kigali (CAT, UTC+2)
 
 ---
 
-## 1. LinkedIn Developer Portal Setup & Official API Requirements
+## 1. Official Platform API & App Review Requirements
 
+### A. LinkedIn (`linkedin`)
 1. Sign in to the [LinkedIn Developer Portal](https://www.linkedin.com/developers/apps) and click **Create app**.
-2. Enter App Name (`News+ Social Publisher`), associate your LinkedIn Company Page, upload a logo, and accept the API Terms of Use.
-3. Open the **Products** tab and enable both **self-serve** products (granted immediately without manual LinkedIn business review):
-   - **Sign In with LinkedIn using OpenID Connect** — grants `openid`, `profile`, `email` for `GET https://api.linkedin.com/v2/userinfo` (`sub`, `name`, `email`, `picture`).
-   - **Share on LinkedIn** — grants `w_member_social` for personal profile publishing via `POST https://api.linkedin.com/rest/posts` and `POST https://api.linkedin.com/rest/images?action=initializeUpload` (`JPEG`, `PNG`, and `GIF` images; `multiImage` requires 2–20 images).
-   *(Note: Publishing to LinkedIn Organization / Company Pages in Phase 2 requires applying for LinkedIn's **Community Management API** product (`w_organization_social`) and completing LinkedIn's business verification & review process.)*
-4. Open the **Auth** tab and register your exact **Authorized redirect URLs**:
-   - Production: `https://publisher.newsplus.ink/auth/callback`
-   - Staging / AI Studio Dev & Shared URLs (if used during verification): `<DEV_APP_URL>/auth/callback` and `<SHARED_APP_URL>/auth/callback`
-5. Copy **Client ID** and **Client Secret** into `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET`.
-6. **Version Header (`LinkedIn-Version`):** Versioned endpoints (`/rest/posts`, `/rest/images`) require `X-Restli-Protocol-Version: 2.0.0` and `LinkedIn-Version: YYYYMM`. LinkedIn supports each monthly version for at least 12 months from release before sunsetting. Default active version: `202611` (November 2026 release; `202604` is also documented).
+2. Open the **Products** tab and enable:
+   - **Sign In with LinkedIn using OpenID Connect** (`openid`, `profile`, `email`)
+   - **Share on LinkedIn** (`w_member_social` for personal feed text, article shares, images, `multiImage`, and video uploads)
+   *(Company Pages require approved **Community Management API** `w_organization_social`.)*
+3. Register Authorized Redirect URL: `https://publisher.newsplus.ink/auth/callback` (backward-compatible legacy route) or `https://publisher.newsplus.ink/auth/callback/linkedin`.
+4. Copy Client ID / Secret into `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET` (`LINKEDIN_API_VERSION=202611`).
+
+### B. Meta — Facebook Pages (`facebook`) & Instagram Professional (`instagram`)
+1. Create a Meta App (Business type) in [Meta for Developers](https://developers.facebook.com/apps/).
+2. Add **Facebook Login for Business** and register valid OAuth redirect URIs:
+   - `https://publisher.newsplus.ink/auth/callback/facebook`
+   - `https://publisher.newsplus.ink/auth/callback/instagram`
+3. Copy **App ID** & **App Secret** into `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET` (`META_GRAPH_API_VERSION=v22.0`).
+4. Required Permissions & Review:
+   - **Facebook Pages**: `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`. Discovers administered Pages via `/me/accounts` using long-lived Page tokens.
+   - **Instagram**: `instagram_basic`, `instagram_content_publish`, `pages_show_list`, `pages_read_engagement`. Requires a **Business or Creator Professional** Instagram account linked to a Facebook Page, **JPEG-only** images (`image/jpeg`), and a **publicly reachable HTTPS `APP_URL`** for image containers (`image_url`) and non-buffered videos. Text-only IG posts and clickable caption links are blocked by the API.
+   - **App Review**: Before external team/public Pages can publish, submit screencasts and switch the Meta App from **Development** to **Live Mode**.
+
+### C. YouTube (`youtube`)
+1. Create OAuth 2.0 Web Client credentials in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) with **YouTube Data API v3** enabled.
+2. Redirect URI: `https://publisher.newsplus.ink/auth/callback/youtube`.
+3. Scopes: `youtube.upload`, `youtube.readonly`, `userinfo.profile` (`access_type=offline`, `prompt=consent`). Discovers all channels managed by the authorized Google account (`mine=true&maxResults=50`).
+4. **Compliance Audit Lock (`YOUTUBE_APP_AUDITED`)**:
+   - Default is `false`. Google restricts videos uploaded by **unaudited** API projects created after July 28, 2020 to **`private`** visibility.
+   - News+ Social Publisher blocks `public` and `unlisted` YouTube uploads until you pass YouTube API Services compliance audit and explicitly set `YOUTUBE_APP_AUDITED=true`.
+
+### D. TikTok (`tiktok`)
+1. Create an App in the [TikTok Developer Portal](https://developers.tiktok.com/) with **Login Kit** and **Content Posting API** products.
+2. Redirect URI (PKCE S256 required): `https://publisher.newsplus.ink/auth/callback/tiktok`.
+3. Scopes: `user.info.basic`, `video.upload`, `video.publish`.
+4. **Compliance Audit Lock (`TIKTOK_APP_AUDITED`)**:
+   - Default is `false`. Unaudited TikTok apps in Sandbox/audit review can only Direct Post with **`SELF_ONLY` (Private)** visibility (or send drafts via `MEDIA_UPLOAD` Inbox).
+   - Photo carousels (`PULL_FROM_URL`) additionally require a **verified HTTPS domain** matching `APP_URL`.
+   - Set `TIKTOK_APP_AUDITED=true` only after TikTok approves your Content Posting API audit.
 
 ---
 
@@ -27,44 +51,29 @@
 
 ### Step 1 — Create the Node.js App in cPanel
 Open **Setup Node.js App** in cPanel and configure:
-- **Node.js version:** `20.x` (use PostgreSQL `DATABASE_URL`) or `22.x` (supports PostgreSQL or built-in `node:sqlite`)
+- **Node.js version:** `20.x` (PostgreSQL `DATABASE_URL`) or `22.x` (PostgreSQL or built-in `node:sqlite`)
 - **Application mode:** `Production`
-- **Application root:** `/home/<cpanel_user>/newsplus-social-publisher` *(must remain completely isolated from your live `newsplus.ink` and Veritas directories)*
-- **Application URL:** `https://publisher.newsplus.ink` *(enable **AutoSSL** / SSL certificate in cPanel before running OAuth)*
+- **Application root:** `/home/<cpanel_user>/newsplus-social-publisher` *(isolated from `newsplus.ink`)*
+- **Application URL:** `https://publisher.newsplus.ink` *(AutoSSL enabled)*
 - **Application startup file:** `dist-server/server.js`
 
 ### Step 2 — Configure Environment Variables
-Add these variables in the cPanel **Setup Node.js App** environment variable editor (or `.env` outside public web roots; never commit secrets):
-
-- `NODE_ENV=production`
-- `PORT=3000` *(or the port assigned by cPanel Passenger)*
-- `APP_URL=https://publisher.newsplus.ink`
-- `LINKEDIN_CLIENT_ID=<your_linkedin_client_id>`
-- `LINKEDIN_CLIENT_SECRET=<your_linkedin_client_secret>`
-- `LINKEDIN_API_VERSION=202611`
-- `GEMINI_API_KEY=<your_gemini_api_key>`
-- `DATABASE_URL=postgresql://<db_user>:<db_password>@localhost:5432/<db_name>` *(recommended for cPanel multi-process reliability; set `PGSSL=disable` only if local Postgres does not accept SSL)*
-- `SQLITE_PATH=./data/newsplus_publisher.db` *(only used if `DATABASE_URL` is blank on Node 22.5+)*
-- `SESSION_SECRET=<generate 64 random hex chars>`
-- `TOKEN_ENCRYPTION_KEY=<generate 64 random hex chars (32 bytes)>`
-- `ADMIN_EMAIL=reberoedu@gmail.com`
-- `ADMIN_PASSCODE=<optional initial override passcode>`
-- `NEWSPLUS_API_BASE=https://newsplus.ink`
-
-Generate strong secrets in SSH:
-```bash
-node -e "console.log('SESSION_SECRET=' + require('crypto').randomBytes(32).toString('hex'))"
-node -e "console.log('TOKEN_ENCRYPTION_KEY=' + require('crypto').randomBytes(32).toString('hex'))"
-```
+Add these variables in cPanel **Setup Node.js App** (or `.env` outside public web roots):
+- `NODE_ENV=production`, `PORT=3000`, `APP_URL=https://publisher.newsplus.ink`
+- `DATABASE_URL=postgresql://...` *(or `SQLITE_PATH=./data/newsplus_publisher.db` on Node 22+)*
+- `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY` (64 hex chars each), `ADMIN_EMAIL`, `ADMIN_PASSCODE`
+- `GEMINI_API_KEY`, `NEWSPLUS_API_BASE=https://newsplus.ink`
+- `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_API_VERSION=202611`
+- `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`, `META_GRAPH_API_VERSION=v22.0`
+- `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_APP_AUDITED=false`
+- `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_APP_AUDITED=false`
 
 ### Step 3 — Install, Verify, Build, Prune & Migrate
-Enter the cPanel Node.js virtual environment in SSH (or run the build locally/CI before uploading), then execute **in exact order**:
-
+Run in SSH **in exact order**:
 ```bash
 cd /home/<cpanel_user>/newsplus-social-publisher
 
-# 1. Install all dependencies including devDependencies (esbuild, vite, typescript, tsx)
-#    --include=dev ensures devDependencies install even when NODE_ENV=production is set.
+# 1. Install all dependencies including devDependencies
 npm install --include=dev
 
 # 2. Type-check, run automated tests, and compile client + server bundles
@@ -75,47 +84,23 @@ npm run build
 # 3. Remove devDependencies once dist/ and dist-server/ are compiled
 npm prune --omit=dev
 
-# 4. Verify writable data/uploads directory and apply database migrations
+# 4. Verify writable data/uploads directory and apply database migrations (001 through 006)
 mkdir -p data/uploads
 NODE_ENV=production node dist-server/server/migrate.js
 ```
 
-> **Production Startup Guarantee:** After `npm prune --omit=dev`, `dist-server/server.js`, `dist-server/server/migrate.js`, and `dist-server/server/worker.js` are standalone ESM bundles and start directly on `node` without `tsx` or TypeScript runtime dependencies.
+### Step 4 — Database Backups & Migrations
+- Take a full database backup (`pg_dump` or SQLite file copy) **before** running `dist-server/server/migrate.js`.
+- Migrations `001` through `006` execute transactionally and preserve existing LinkedIn `social_accounts`, encrypted OAuth tokens, `posts`, `publishing_history`, and `audit_logs`.
+- Migration `006_multi_account_uniqueness.sql` replaces `(article_id, platform)` uniqueness with `(article_id, account_id)` so one News+ article can be distributed independently to multiple Pages/accounts on the same platform without duplicate publishing to the same account.
 
-### Step 4 — Configure Database Backups
-- For PostgreSQL (`DATABASE_URL`), schedule a daily cPanel backup / `pg_dump` job for `<db_name>` before any schema upgrade.
-- Migrations run inside transactions (`001_initial.sql`, `002_indexes_and_validation.sql`, `003_oauth_and_worker_locks.sql`) and record state in `schema_migrations`.
-
-### Step 5 — Configure the 1-Minute Scheduler Cron Job
-Because cPanel Passenger can sleep idle web workers, configure a 1-minute cPanel **Cron Job** executing the compiled worker:
-
+### Step 5 — 1-Minute Scheduler Cron Job
 ```bash
 * * * * * cd /home/<cpanel_user>/newsplus-social-publisher && NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/worker.js --once >> /home/<cpanel_user>/logs/publisher-worker.log 2>&1
 ```
-*(Replace `/opt/alt/alt-nodejs22/root/usr/bin/node` with the exact Node binary path displayed at the top of cPanel's Setup Node.js App page.)*
-
-- **Concurrency & Crash Safety:** `executePublishPost()` acquires a database-backed lease (`publish_lock_token`, `publish_lock_expires_at`) and renews `publish_lock_heartbeat_at` every 30 seconds while talking to LinkedIn. Slow active publications are never interrupted, and expired locks after a crash transition safely to `'failed'` (never auto-retrying uncertain external sends).
-- **OAuth Multi-Process Safety:** OAuth CSRF `state` hashes and expiry timestamps live in the `oauth_states` table with atomic single-use deletion across restarts and worker processes.
 
 ### Step 6 — Restart & Verify Health
-1. In cPanel **Setup Node.js App**, click **Restart** (or in SSH run `mkdir -p tmp && touch tmp/restart.txt` to trigger Phusion Passenger reload).
-2. Verify the application is live and connected to the database:
-   ```bash
-   curl -sf https://publisher.newsplus.ink/api/health
-   ```
-   Expected JSON response:
-   ```json
-   {"ok":true,"dialect":"postgres","timestamp":"..."}
-   ```
+```bash
+curl -sf https://publisher.newsplus.ink/api/health
+```
 
----
-
-## 3. First Real LinkedIn Publication Checklist
-
-1. Open `https://publisher.newsplus.ink`.
-2. Claim the Administrator workspace (`reberoedu@gmail.com`) on the first-run setup screen.
-3. Open **Accounts & Setup**, verify **Environment & Runtime Status** shows `Ready` for `APP_URL`, `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_API_VERSION`, `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, and `DATABASE_URL`.
-4. Click **Connect LinkedIn** and authorize `openid profile email w_member_social` for `https://www.linkedin.com/in/musonijulius/`.
-5. Open **News+ Feed** -> click **Sync News+ Articles** -> click **AI Draft** or **Quick Draft** (or compose manually in **Content Studio**).
-6. Review the LinkedIn post preview, click **Approve Post** as Admin, and either click **Publish Now** or assign an **Africa/Kigali** scheduled slot in **Calendar**.
-7. Confirm the returned `urn:li:...` Platform Post ID in **History & Audit** and verify on `https://www.linkedin.com/in/musonijulius/`.

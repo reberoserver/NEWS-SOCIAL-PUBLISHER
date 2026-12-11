@@ -14,6 +14,8 @@ import {
   getEffectiveNewsPlusBaseUrl,
   getEffectiveTikTokCredentials,
   isStrongEncryptionKeyFormat,
+  isTikTokAppAudited,
+  isYouTubeAppAudited,
   resolveSettingValue,
 } from './runtimeConfig.ts';
 
@@ -86,6 +88,21 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
   const tiktokKeyResolved = resolveSettingValue('TIKTOK_CLIENT_KEY');
   const tiktokSecretResolved = resolveSettingValue('TIKTOK_CLIENT_SECRET');
   const tiktokConfigured = Boolean(tiktokClientKey && tiktokClientSecret);
+  const youtubeAppAudited = isYouTubeAppAudited();
+  const tiktokAppAudited = isTikTokAppAudited();
+  const ytAuditResolved = resolveSettingValue('YOUTUBE_APP_AUDITED', [], 'false');
+  const ttAuditResolved = resolveSettingValue('TIKTOK_APP_AUDITED', [], 'false');
+
+  if (youtubeConfigured && !youtubeAppAudited) {
+    warnings.push(
+      'YouTube app is unaudited (YOUTUBE_APP_AUDITED=false): uploads are enforced as private until Google API Services Compliance Audit passes.',
+    );
+  }
+  if (tiktokConfigured && !tiktokAppAudited) {
+    warnings.push(
+      'TikTok app is unaudited (TIKTOK_APP_AUDITED=false): posts are enforced as SELF_ONLY until TikTok Content Posting API audit passes.',
+    );
+  }
 
   const dbUrl = process.env['DATABASE_URL']?.trim();
   const sqliteMeta = getConfiguredSqlitePath();
@@ -222,6 +239,16 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
         : 'Pending Google Cloud OAuth Secret',
     },
     {
+      key: 'YOUTUBE_APP_AUDITED',
+      requiredFor: 'Google API Services Compliance Audit status (unlocks public/unlisted uploads)',
+      configured: true,
+      valid: true,
+      source: ytAuditResolved.source,
+      note: youtubeAppAudited
+        ? `Audited & verified (${ytAuditResolved.source}) — public/unlisted/private permitted`
+        : 'Unaudited (false) — uploads strictly locked to private visibility',
+    },
+    {
       key: 'TIKTOK_CLIENT_KEY',
       requiredFor: 'TikTok Login Kit & Content Posting API v2',
       configured: Boolean(tiktokClientKey),
@@ -240,6 +267,16 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
       note: tiktokClientSecret
         ? `Configured & encrypted (${tiktokSecretResolved.source})`
         : 'Pending TikTok Developer Client Secret',
+    },
+    {
+      key: 'TIKTOK_APP_AUDITED',
+      requiredFor: 'TikTok Content Posting API Audit status (unlocks public visibility)',
+      configured: true,
+      valid: true,
+      source: ttAuditResolved.source,
+      note: tiktokAppAudited
+        ? `Audited & verified (${ttAuditResolved.source}) — creator_info visibility options active`
+        : 'Unaudited (false) — posts strictly locked to SELF_ONLY (private)',
     },
     {
       key: databaseDialect === 'postgres' ? 'DATABASE_URL' : 'SQLITE_PATH',
@@ -334,6 +371,8 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     instagramConfigured,
     youtubeConfigured,
     tiktokConfigured,
+    youtubeAppAudited,
+    tiktokAppAudited,
     geminiConfigured,
     appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,

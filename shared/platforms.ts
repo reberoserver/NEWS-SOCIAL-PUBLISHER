@@ -134,7 +134,7 @@ export const PLATFORM_SPECS: Record<SocialPlatform, PlatformSpec> = {
       maxImageSizeMb: 8,
       maxVideoSizeMb: 200,
       maxVideoDurationSec: 900,
-      acceptedImageMimes: ['image/jpeg', 'image/png'],
+      acceptedImageMimes: ['image/jpeg'],
       acceptedVideoMimes: ['video/mp4', 'video/quicktime'],
     },
     oauthCallbackPath: '/auth/callback/instagram',
@@ -146,9 +146,9 @@ export const PLATFORM_SPECS: Record<SocialPlatform, PlatformSpec> = {
       'pages_read_engagement',
     ],
     appReviewNotes:
-      'Requires an Instagram Professional (Business or Creator) account linked to a Facebook Page, plus Meta App Review for instagram_content_publish.',
+      'Requires an Instagram Professional (Business or Creator) account linked to a Facebook Page, plus Meta App Review & Live Mode for instagram_content_publish.',
     publishingRestrictions: [
-      'Text-only posts are NOT permitted by Instagram Graph API; requires at least 1 JPEG/PNG image, carousel (2–10), or Reels video.',
+      'Text-only posts are NOT permitted by Instagram Graph API; requires at least 1 JPEG image (image/jpeg only, public HTTPS URL), carousel (2–10 JPEGs), or Reels video (MP4/MOV).',
       'Captions do not render clickable external hyperlinks (2,200 chars max, up to 30 hashtags). Rate limit: 50–100 API-published posts per 24h.',
     ],
     developerPortalUrl: 'https://developers.facebook.com/docs/instagram-platform',

@@ -1,5 +1,6 @@
 import { getPlatformRedirectUri } from '../oauthHelpers.ts';
-import { getEffectiveTikTokCredentials } from '../runtimeConfig.ts';
+import { getEffectiveTikTokCredentials, isTikTokAppAudited } from '../runtimeConfig.ts';
+import { validateExternalHttpUrl } from '../security.ts';
 import { PlatformApiError, type OAuthAccountUpsertItem, type PlatformAdapter } from './types.ts';
 
 export const TIKTOK_OAUTH_SCOPES = ['user.info.basic', 'video.upload', 'video.publish'];
@@ -162,6 +163,14 @@ export const tiktokAdapter: PlatformAdapter = {
       error?: TikTokErrorBlock;
     };
 
+    if (!userResp.ok || (userBody.error?.code && userBody.error.code !== 'ok')) {
+      throw classifyTikTokError(
+        userResp.status,
+        userBody.error,
+        `TikTok user info query failed (${userResp.status})`,
+      );
+    }
+
     const user = userBody.data?.user;
     const openId = user?.open_id || tokenData.open_id || '';
     if (!openId) {
@@ -284,7 +293,14 @@ export const tiktokAdapter: PlatformAdapter = {
       signal: AbortSignal.timeout(12_000),
     });
     const creatorBody = (await creatorResp.json().catch(() => ({}))) as {
-      data?: { privacy_level_options?: string[] };
+      data?: {
+        privacy_level_options?: string[];
+        comment_disabled?: boolean;
+        duet_disabled?: boolean;
+        stitch_disabled?: boolean;
+        max_video_post_duration_sec?: number;
+        creator_nickname?: string;
+      };
       error?: TikTokErrorBlock;
     };
     if (!creatorResp.ok || (creatorBody.error?.code && creatorBody.error.code !== 'ok')) {
@@ -297,16 +313,37 @@ export const tiktokAdapter: PlatformAdapter = {
 
     const allowedPrivacy = creatorBody.data?.privacy_level_options || ['SELF_ONLY'];
     const requestedPrivacy = input.platformConfig.tiktokPrivacyLevel || 'SELF_ONLY';
-    const effectivePrivacy = allowedPrivacy.includes(requestedPrivacy)
-      ? requestedPrivacy
-      : allowedPrivacy[0] || 'SELF_ONLY';
+    const postMode = input.platformConfig.tiktokPostMode || 'DIRECT_POST';
+
+    if (postMode === 'DIRECT_POST' && !isTikTokAppAudited() && requestedPrivacy !== 'SELF_ONLY') {
+      throw new PlatformApiError(
+        'tiktok',
+        'TikTok app is unaudited (TIKTOK_APP_AUDITED=false). Direct posting is restricted to SELF_ONLY visibility until TikTok Content Posting API audit approval is granted.',
+        403,
+        { isPermanent: true, isUncertain: false },
+      );
+    }
+
+    if (postMode === 'DIRECT_POST' && !allowedPrivacy.includes(requestedPrivacy)) {
+      throw new PlatformApiError(
+        'tiktok',
+        `Requested TikTok privacy level "${requestedPrivacy}" is not permitted by creator_info (${allowedPrivacy.join(', ')}).`,
+        403,
+        { isPermanent: true, isUncertain: false },
+      );
+    }
+
+    const effectivePrivacy = requestedPrivacy;
+    const disableDuet = Boolean(input.platformConfig.tiktokDisableDuet || creatorBody.data?.duet_disabled);
+    const disableComment = Boolean(input.platformConfig.tiktokDisableComment || creatorBody.data?.comment_disabled);
+    const disableStitch = Boolean(input.platformConfig.tiktokDisableStitch || creatorBody.data?.stitch_disabled);
 
     // 1. Video Publishing via FILE_UPLOAD
     if (video && video.buffer) {
       const videoSize = video.buffer.byteLength;
       const chunkSize = Math.min(videoSize, 10 * 1024 * 1024);
       const totalChunkCount = Math.max(1, Math.ceil(videoSize / chunkSize));
-      const isInboxDraft = input.platformConfig.tiktokPostMode === 'MEDIA_UPLOAD';
+      const isInboxDraft = postMode === 'MEDIA_UPLOAD';
       const initEndpoint = isInboxDraft ? TIKTOK_INBOX_INIT_URL : TIKTOK_VIDEO_INIT_URL;
 
       const initPayload = isInboxDraft
@@ -322,9 +359,9 @@ export const tiktokAdapter: PlatformAdapter = {
             post_info: {
               title: input.formattedText.slice(0, 2200),
               privacy_level: effectivePrivacy,
-              disable_duet: Boolean(input.platformConfig.tiktokDisableDuet),
-              disable_comment: Boolean(input.platformConfig.tiktokDisableComment),
-              disable_stitch: Boolean(input.platformConfig.tiktokDisableStitch),
+              disable_duet: disableDuet,
+              disable_comment: disableComment,
+              disable_stitch: disableStitch,
             },
             source_info: {
               source: 'FILE_UPLOAD',
@@ -399,6 +436,28 @@ export const tiktokAdapter: PlatformAdapter = {
 
     // 2. Photo Carousel Publishing via PULL_FROM_URL
     const photoUrls = images.map((img) => img.publicFetchUrl || img.url).slice(0, 35);
+    for (const photoUrl of photoUrls) {
+      let parsed: URL;
+      try {
+        parsed = validateExternalHttpUrl(photoUrl);
+      } catch (err) {
+        throw new PlatformApiError(
+          'tiktok',
+          `TikTok photo PULL_FROM_URL requires a publicly reachable HTTPS APP_URL (rejected "${photoUrl}": ${err instanceof Error ? err.message : 'invalid URL'}).`,
+          400,
+          { isPermanent: true, isUncertain: false },
+        );
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new PlatformApiError(
+          'tiktok',
+          `TikTok photo PULL_FROM_URL requires HTTPS image URLs on a verified domain (got ${parsed.protocol}).`,
+          400,
+          { isPermanent: true, isUncertain: false },
+        );
+      }
+    }
+
     const photoInitResp = await fetch(TIKTOK_PHOTO_INIT_URL, {
       method: 'POST',
       headers: {
@@ -410,7 +469,7 @@ export const tiktokAdapter: PlatformAdapter = {
           title: (input.title || input.articleTitle || 'News+ Update').slice(0, 90),
           description: input.formattedText.slice(0, 2200),
           privacy_level: effectivePrivacy,
-          disable_comment: Boolean(input.platformConfig.tiktokDisableComment),
+          disable_comment: disableComment,
           auto_add_music: true,
         },
         source_info: {
@@ -418,7 +477,7 @@ export const tiktokAdapter: PlatformAdapter = {
           photo_cover_index: 0,
           photo_images: photoUrls,
         },
-        post_mode: input.platformConfig.tiktokPostMode || 'DIRECT_POST',
+        post_mode: postMode,
         media_type: 'PHOTO',
       }),
       signal: AbortSignal.timeout(30_000),

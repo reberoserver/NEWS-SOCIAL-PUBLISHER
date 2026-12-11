@@ -1,5 +1,5 @@
 import { getPlatformRedirectUri } from '../oauthHelpers.ts';
-import { getEffectiveGoogleCredentials } from '../runtimeConfig.ts';
+import { getEffectiveGoogleCredentials, isYouTubeAppAudited } from '../runtimeConfig.ts';
 import { PlatformApiError, type OAuthAccountUpsertItem, type PlatformAdapter } from './types.ts';
 
 export const YOUTUBE_OAUTH_SCOPES = [
@@ -10,7 +10,8 @@ export const YOUTUBE_OAUTH_SCOPES = [
 
 const GOOGLE_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const YOUTUBE_CHANNELS_URL = 'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true';
+const YOUTUBE_CHANNELS_URL =
+  'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&maxResults=50';
 const YOUTUBE_UPLOAD_URL =
   'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status';
 
@@ -103,37 +104,38 @@ export const youtubeAdapter: PlatformAdapter = {
         chResp.status,
       );
     }
-    const channel = chData.items?.[0];
-    if (!channel) {
+    const channels = chData.items || [];
+    if (channels.length === 0) {
       throw new Error(
         'No YouTube channel found on this Google account. Create a YouTube channel before connecting.',
       );
     }
 
-    const customHandle = channel.snippet?.customUrl || '';
-    const item: OAuthAccountUpsertItem = {
-      platform: 'youtube',
-      accountType: 'channel',
-      platformAccountId: channel.id,
-      profileUrl: customHandle
-        ? `https://www.youtube.com/${customHandle}`
-        : `https://www.youtube.com/channel/${channel.id}`,
-      displayName: channel.snippet?.title || `YouTube Channel ${channel.id}`,
-      email: '',
-      avatarUrl:
-        channel.snippet?.thumbnails?.medium?.url ||
-        channel.snippet?.thumbnails?.default?.url ||
-        '',
-      accessToken: tokenData.access_token,
-      refreshToken: tokenData.refresh_token || '',
-      expiresInSec: Number(tokenData.expires_in ?? 3600),
-      scopes: tokenData.scope || YOUTUBE_OAUTH_SCOPES.join(' '),
-      metadata: {
-        channelId: channel.id,
-        customUrl: customHandle,
-      },
-    };
-    return [item];
+    return channels.map((channel): OAuthAccountUpsertItem => {
+      const customHandle = channel.snippet?.customUrl || '';
+      return {
+        platform: 'youtube',
+        accountType: 'channel',
+        platformAccountId: channel.id,
+        profileUrl: customHandle
+          ? `https://www.youtube.com/${customHandle}`
+          : `https://www.youtube.com/channel/${channel.id}`,
+        displayName: channel.snippet?.title || `YouTube Channel ${channel.id}`,
+        email: '',
+        avatarUrl:
+          channel.snippet?.thumbnails?.medium?.url ||
+          channel.snippet?.thumbnails?.default?.url ||
+          '',
+        accessToken: tokenData.access_token!,
+        refreshToken: tokenData.refresh_token || '',
+        expiresInSec: Number(tokenData.expires_in ?? 3600),
+        scopes: tokenData.scope || YOUTUBE_OAUTH_SCOPES.join(' '),
+        metadata: {
+          channelId: channel.id,
+          customUrl: customHandle,
+        },
+      };
+    });
   },
 
   async refreshAccessToken(refreshToken) {
@@ -194,15 +196,25 @@ export const youtubeAdapter: PlatformAdapter = {
         resp.status,
       );
     }
-    const ch = body.items?.[0];
+    const ch =
+      body.items?.find((item) => item.id === platformAccountId) ??
+      (platformAccountId ? undefined : body.items?.[0]);
+    if (!ch) {
+      throw new PlatformApiError(
+        'youtube',
+        `YouTube channel ${platformAccountId || '(default)'} was not returned by this Google OAuth token.`,
+        404,
+      );
+    }
     return {
       reachable: true,
-      displayName: ch?.snippet?.title || platformAccountId,
-      accountIdentifier: ch?.id || platformAccountId,
-      message: `Verified YouTube channel ${ch?.snippet?.title || platformAccountId} via YouTube Data API v3.`,
+      displayName: ch.snippet?.title || platformAccountId,
+      accountIdentifier: ch.id || platformAccountId,
+      message: `Verified YouTube channel ${ch.snippet?.title || platformAccountId} via YouTube Data API v3.`,
       details: {
-        channelId: ch?.id || platformAccountId,
-        customUrl: ch?.snippet?.customUrl || '',
+        channelId: ch.id || platformAccountId,
+        customUrl: ch.snippet?.customUrl || '',
+        appAudited: isYouTubeAppAudited(),
       },
     };
   },
@@ -229,6 +241,14 @@ export const youtubeAdapter: PlatformAdapter = {
     }
 
     const privacyStatus = input.platformConfig.youtubePrivacyStatus || 'private';
+    if (!isYouTubeAppAudited() && privacyStatus !== 'private') {
+      throw new PlatformApiError(
+        'youtube',
+        'YouTube app is unaudited (YOUTUBE_APP_AUDITED=false). Unaudited API projects can only upload private videos until YouTube Data API compliance audit approval is granted.',
+        403,
+        { isPermanent: true, isUncertain: false },
+      );
+    }
     const mimeType = video.mimeType || 'video/mp4';
 
     // Step 1: Initiate YouTube Resumable Upload Session

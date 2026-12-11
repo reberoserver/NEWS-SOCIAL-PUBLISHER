@@ -9,7 +9,6 @@ import {
   publishToLinkedInPostsApi,
   refreshLinkedInToken,
 } from '../linkedin.ts';
-import { getEffectiveAppUrl } from '../runtimeConfig.ts';
 import { PlatformApiError, type PlatformAdapter } from './types.ts';
 
 const LINKEDIN_VIDEOS_INIT_URL = 'https://api.linkedin.com/rest/videos?action=initializeUpload';
@@ -126,7 +125,7 @@ export const linkedinAdapter: PlatformAdapter = {
         platform: 'linkedin',
         accountType: 'personal',
         platformAccountId: profile.sub,
-        profileUrl: `${getEffectiveAppUrl() ? 'https://www.linkedin.com/in/musonijulius/' : ''}`,
+        profileUrl: '',
         displayName: profile.name,
         email: profile.email,
         avatarUrl: profile.picture,

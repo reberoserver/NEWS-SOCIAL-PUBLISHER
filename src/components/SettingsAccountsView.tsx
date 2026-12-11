@@ -32,6 +32,8 @@ interface PlatformInfoPayload {
   redirectUri: string;
   accountsCount: number;
   connectedCount: number;
+  publicPublishingAllowed: boolean;
+  auditStatusNote: string;
 }
 
 interface SettingsAccountsViewProps {
@@ -325,10 +327,20 @@ export function SettingsAccountsView({
                             <ShieldAlert className="w-3 h-3" /> Credentials Needed
                           </span>
                         )}
+                        {!info.publicPublishingAllowed && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                            <ShieldAlert className="w-3 h-3" /> Private Only (Unaudited)
+                          </span>
+                        )}
                       </div>
                       <p className="text-[11px] text-slate-400 mt-0.5 truncate">
                         {info.spec.officialApiName}
                       </p>
+                      {!info.publicPublishingAllowed && info.auditStatusNote && (
+                        <p className="text-[11px] text-amber-300/90 mt-1 leading-snug">
+                          {info.auditStatusNote}
+                        </p>
+                      )}
                     </div>
                   </div>
 
