@@ -51,9 +51,9 @@
 
 ### Step 1 — Create the Node.js App in cPanel
 Open **Setup Node.js App** in cPanel and configure:
-- **Node.js version:** `20.x` (PostgreSQL `DATABASE_URL`) or `22.x` (PostgreSQL or built-in `node:sqlite`)
+- **Node.js version:** `22.x` (production uses Node.js 22 and PostgreSQL)
 - **Application mode:** `Production`
-- **Application root:** `/home/<cpanel_user>/newsplus-social-publisher` *(isolated from `newsplus.ink`)*
+- **Application root:** `/home/newsycpt/news-social-publisher` *(isolated from `newsplus.ink`)*
 - **Application URL:** `https://publisher.newsplus.ink` *(AutoSSL enabled)*
 - **Application startup file:** `dist-server/server.js`
 
@@ -68,29 +68,21 @@ Add these variables in cPanel **Setup Node.js App** (or `.env` outside public we
 - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_APP_AUDITED=false`
 - `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_APP_AUDITED=false`
 
-### Step 3 — Install, Verify, Build, Prune & Migrate
-Run in SSH **in exact order**:
+### Step 3 — Install the approved release
+Build, lint, and test the exact source in GitHub Actions before creating the release ZIP. Do not use the production cPanel server as the development or test environment. The ZIP must contain the already-built `dist/` and `dist-server/` directories plus `package.json` and `package-lock.json`.
+
+Run in SSH only after the release has passed CI and been approved:
 ```bash
-cd /home/<cpanel_user>/newsplus-social-publisher
-
-# 1. Install all dependencies including devDependencies
-npm install --include=dev
-
-# 2. Type-check, run automated tests, and compile client + server bundles
-npm run lint
-npm test
-npm run build
-
-# 3. Remove devDependencies once dist/ and dist-server/ are compiled
-npm prune --omit=dev
-
-# 4. Verify writable data/uploads directory and apply database migrations (001 through 007)
+export PATH=/opt/alt/alt-nodejs22/root/usr/bin:$PATH
+cd /home/newsycpt/news-social-publisher
+npm ci --omit=dev
 mkdir -p data/uploads
-NODE_ENV=production node dist-server/server/migrate.js
 ```
 
+Keep the existing production `.env`, uploaded media, PostgreSQL database, and OAuth tokens. Do not overwrite or regenerate secrets during an application-only release.
+
 ### Step 4 — Database Backups, Migrations & Rollback
-- **Always take a full database backup before upgrading or running migrations:**
+- **Always take a full database backup before any approved schema migration:**
   ```bash
   # PostgreSQL backup
   pg_dump "$DATABASE_URL" --format=custom --file="backup-$(date +%Y%m%d-%H%M%S).dump"
@@ -98,16 +90,16 @@ NODE_ENV=production node dist-server/server/migrate.js
   # SQLite backup (run with Node.js app stopped or using sqlite3 .backup)
   cp data/newsplus_publisher.db "data/newsplus_publisher.db.bak-$(date +%Y%m%d-%H%M%S)"
   ```
-- Migrations `001` through `007` execute transactionally and preserve existing LinkedIn `social_accounts`, encrypted OAuth tokens, `posts`, `publishing_history`, and `audit_logs`.
+- Do not rerun migrations merely because application files are being replaced. Inspect the release notes and migration ledger first; execute only newly introduced migrations, after a verified backup. Migrations `001` through `007` are the schema history currently documented for this release.
 - **Migration `006_multi_account_uniqueness.sql`** replaces `(article_id, platform)` uniqueness with destination-level uniqueness (`(article_id, account_id)` for active posts and `(article_id, platform)` when `account_id` is empty) so one News+ article can be distributed independently to multiple Pages/accounts on the same platform while preventing duplicates on the same account.
 - **Migration `007_auto_scheduler.sql`** adds `auto_publish_config` (seeded with `enabled = false`, `daily_target = 10`, `approval_mode = 'approval_required'`, and 10 `Africa/Kigali` times), `auto_publish_slots`, `worker_locks` (cross-process worker mutex), and post pause/auto-schedule metadata.
 - **PostgreSQL Fail-Closed Guarantee:** Whenever `DATABASE_URL` is configured (non-empty), PostgreSQL is mandatory. If connection verification or migrations fail, initialization closes any failed pool, resets state, logs a credential-redacted `[DATABASE-FATAL]` error, and aborts startup rather than silently falling back to an empty SQLite database.
-- **Rollback Procedure:** If an upgrade fails smoke checks, stop the cPanel Node.js application, restore the previous release archive (`dist/`, `dist-server/`, `package.json`), restore the pre-migration database snapshot (`pg_restore` or SQLite backup file), and restart the Node.js application in cPanel.
+- **Rollback Procedure:** If an application-only upgrade fails smoke checks, stop the cPanel Node.js application and restore the previous application release files while preserving the current `.env` and user uploads. Restore the database only if the approved release changed schema/data and the rollback plan requires it; database restoration is destructive and must be verified separately.
 
 ### Step 5 — 1-Minute Durable Scheduler & Worker Cron Job
 The server-side worker runs both automatically inside the long-lived Node process and via external 1-minute cPanel cron using the database `worker_locks` lease so overlapping executions cannot race:
 ```bash
-* * * * * cd /home/<cpanel_user>/newsplus-social-publisher && NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/worker.js --once >> /home/<cpanel_user>/logs/publisher-worker.log 2>&1
+* * * * * cd /home/newsycpt/news-social-publisher && NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/worker.js --once >> /home/newsycpt/logs/publisher-worker.log 2>&1
 ```
 
 ### Step 6 — Restart & Verify Health
