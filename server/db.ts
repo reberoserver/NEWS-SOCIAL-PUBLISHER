@@ -231,9 +231,17 @@ export class PostgresDbClient implements DbClient {
       });
   }
 
+  private normalizeRow<T extends Record<string, unknown>>(row: T): T {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(row)) {
+      out[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    return out as T;
+  }
+
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     const res = await this.pool.query(toPgPlaceholders(sql), params);
-    return res.rows as T[];
+    return (res.rows as T[]).map((r) => this.normalizeRow(r));
   }
 
   async get<T extends Record<string, unknown>>(
@@ -259,11 +267,12 @@ export class PostgresDbClient implements DbClient {
       dialect: 'postgres',
       query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows as R[];
+        return (res.rows as R[]).map((r) => this.normalizeRow(r));
       },
       get: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows[0] as R | undefined;
+        const first = res.rows[0] as R | undefined;
+        return first ? this.normalizeRow(first) : undefined;
       },
       run: async (sql: string, params: unknown[] = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);

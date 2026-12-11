@@ -321,3 +321,59 @@ test('SQLite and PostgreSQL migration sets stay synchronized and sanitizeDbError
   assert.equal(sanitized.includes('p@ssSecret99'), false);
   assert.equal(sanitized.includes(rawConn), false);
 });
+
+test('PostgresDbClient normalizes Date columns to ISO-8601 strings, preserves literal ? in strings, and handles ON CONFLICT worker locks', async () => {
+  const queries: Array<{ sql: string; params: unknown[] }> = [];
+  const sampleDate = new Date('2026-12-11T15:30:00.000Z');
+  const fakePool = {
+    async query(sql: string, params: unknown[] = []) {
+      queries.push({ sql, params });
+      return {
+        rows: [{ id: 'p1', created_at: sampleDate, is_paused: false, title: 'What?' }],
+        rowCount: 1,
+      };
+    },
+    async connect() {
+      return {
+        async query(sql: string, params: unknown[] = []) {
+          queries.push({ sql, params });
+          if (sql.includes('INSERT INTO worker_locks')) {
+            return { rows: [], rowCount: queries.filter((q) => q.sql.includes('INSERT INTO worker_locks')).length === 1 ? 1 : 0 };
+          }
+          return {
+            rows: [{ id: 'p2', scheduled_at: sampleDate }],
+            rowCount: 0,
+          };
+        },
+        release() {},
+      };
+    },
+    async end() {},
+  } as unknown as Pool;
+
+  const pg = new PostgresDbClient('postgresql://u:p@localhost:5432/db', fakePool);
+  const row = await pg.get<{ id: string; created_at: string; is_paused: boolean }>(
+    `SELECT * FROM posts WHERE title <> '?' AND is_paused = ? AND id = ?`,
+    [false, 'p1'],
+  );
+  assert.equal(queries[0]?.sql, `SELECT * FROM posts WHERE title <> '?' AND is_paused = $1 AND id = $2`);
+  assert.deepEqual(queries[0]?.params, [false, 'p1']);
+  assert.equal(row?.created_at, '2026-12-11T15:30:00.000Z');
+  assert.equal(row?.is_paused, false);
+
+  const txRes = await pg.transaction(async (tx) => {
+    const inside = await tx.get<{ id: string; scheduled_at: string }>('SELECT * FROM posts WHERE id = ?', ['p2']);
+    const firstLock = await tx.run(
+      'INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (lock_name) DO NOTHING',
+      ['worker_tick', 'owner-1', sampleDate.toISOString(), sampleDate.toISOString()],
+    );
+    const secondLock = await tx.run(
+      'INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?) ON CONFLICT (lock_name) DO NOTHING',
+      ['worker_tick', 'owner-2', sampleDate.toISOString(), sampleDate.toISOString()],
+    );
+    return { inside, firstChanges: firstLock.changes, secondChanges: secondLock.changes };
+  });
+  assert.equal(txRes.inside?.scheduled_at, '2026-12-11T15:30:00.000Z');
+  assert.equal(txRes.firstChanges, 1);
+  assert.equal(txRes.secondChanges, 0);
+});

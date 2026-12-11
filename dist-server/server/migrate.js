@@ -234,9 +234,16 @@ var PostgresDbClient = class {
       ssl: process.env["PGSSL"] === "disable" ? false : process.env["NODE_ENV"] === "production" ? { rejectUnauthorized: false } : false
     });
   }
+  normalizeRow(row) {
+    const out = {};
+    for (const [k, v] of Object.entries(row)) {
+      out[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    return out;
+  }
   async query(sql, params = []) {
     const res = await this.pool.query(toPgPlaceholders(sql), params);
-    return res.rows;
+    return res.rows.map((r) => this.normalizeRow(r));
   }
   async get(sql, params = []) {
     const rows = await this.query(sql, params);
@@ -255,11 +262,12 @@ var PostgresDbClient = class {
       dialect: "postgres",
       query: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows;
+        return res.rows.map((r) => this.normalizeRow(r));
       },
       get: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows[0];
+        const first = res.rows[0];
+        return first ? this.normalizeRow(first) : void 0;
       },
       run: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);

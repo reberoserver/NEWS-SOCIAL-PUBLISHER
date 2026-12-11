@@ -425,32 +425,47 @@ test('auto-scheduler plans 10 unique Kigali daily slots, enforces media eligibil
   const pausedTick = await runWorkerTick();
   assert.equal(pausedTick.processed, 0);
 
-  // Resume individual post and verify global pause also skips auto_scheduled posts while resume allows execution
+  // Resume individual post and verify global pause skips auto_scheduled posts while manual scheduled posts still publish
   await httpCall(`/api/posts/${firstPostId}/resume`, {
     method: 'POST',
     cookie: adminCookie,
     body: {},
   });
   await httpCall('/api/auto-publish/pause', { method: 'POST', cookie: adminCookie, body: {} });
-  const globalPausedTick = await runWorkerTick();
-  assert.equal(globalPausedTick.processed, 0);
 
-  await httpCall('/api/auto-publish/resume', { method: 'POST', cookie: adminCookie, body: {} });
+  const manualPostId = crypto.randomUUID();
+  const manualNow = new Date().toISOString();
+  await db.run(
+    `INSERT INTO posts (id, title, content, hashtags_json, media_urls_json, account_id, platform, status, ai_generated, approval_required, approved_by, approved_at, scheduled_at, auto_scheduled, is_paused, idempotency_key, created_by)
+     VALUES (?, 'Manual Scheduled Post', 'Manual post executes while auto scheduler is paused', '[]', '[]', ?, 'linkedin', 'scheduled', ?, ?, 'admin-sched@newsplus.ink', ?, '2020-01-01T00:00:00.000Z', ?, ?, ?, 'admin-sched@newsplus.ink')`,
+    [manualPostId, liAccId, false, false, manualNow, false, false, `manual-pause-${Date.now()}`],
+  );
 
-  // Mock LinkedIn publish API and let worker publish the resumed approved slot
+  // Mock LinkedIn publish API for manual post during global pause AND resumed auto post
   const realFetch = globalThis.fetch;
+  let liShareSeq = 0;
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     if (url.startsWith('https://api.linkedin.com/rest/posts')) {
+      liShareSeq += 1;
       return new Response(null, {
         status: 201,
-        headers: { 'x-restli-id': 'urn:li:share:auto-slot-0800' },
+        headers: { 'x-restli-id': `urn:li:share:auto-slot-${liShareSeq}` },
       });
     }
     return realFetch(input as RequestInfo, init);
   }) as typeof fetch;
 
   try {
+    const globalPausedTick = await runWorkerTick();
+    assert.equal(globalPausedTick.processed, 1);
+    assert.equal(globalPausedTick.succeeded, 1);
+    const manualAfter = await db.get<{ status: string }>('SELECT status FROM posts WHERE id = ?', [manualPostId]);
+    const autoAfterPaused = await db.get<{ status: string }>('SELECT status FROM posts WHERE id = ?', [firstPostId]);
+    assert.equal(manualAfter?.status, 'published');
+    assert.equal(autoAfterPaused?.status, 'scheduled');
+
+    await httpCall('/api/auto-publish/resume', { method: 'POST', cookie: adminCookie, body: {} });
     const activeTick = await runWorkerTick();
     assert.equal(activeTick.succeeded, 1);
   } finally {

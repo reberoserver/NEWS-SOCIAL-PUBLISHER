@@ -997,9 +997,16 @@ var PostgresDbClient = class {
       ssl: process.env["PGSSL"] === "disable" ? false : process.env["NODE_ENV"] === "production" ? { rejectUnauthorized: false } : false
     });
   }
+  normalizeRow(row) {
+    const out = {};
+    for (const [k, v] of Object.entries(row)) {
+      out[k] = v instanceof Date ? v.toISOString() : v;
+    }
+    return out;
+  }
   async query(sql, params = []) {
     const res = await this.pool.query(toPgPlaceholders(sql), params);
-    return res.rows;
+    return res.rows.map((r) => this.normalizeRow(r));
   }
   async get(sql, params = []) {
     const rows = await this.query(sql, params);
@@ -1018,11 +1025,12 @@ var PostgresDbClient = class {
       dialect: "postgres",
       query: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows;
+        return res.rows.map((r) => this.normalizeRow(r));
       },
       get: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
-        return res.rows[0];
+        const first = res.rows[0];
+        return first ? this.normalizeRow(first) : void 0;
       },
       run: async (sql, params = []) => {
         const res = await client.query(toPgPlaceholders(sql), params);
@@ -4645,22 +4653,13 @@ async function acquireWorkerLock(db, lockName, ownerToken, leaseMs = 9e4) {
   const expiresIso = new Date(now.getTime() + leaseMs).toISOString();
   return db.transaction(async (tx) => {
     await tx.run(`DELETE FROM worker_locks WHERE lock_name = ? AND expires_at <= ?`, [lockName, nowIso]);
-    const existing = await tx.get(
-      `SELECT owner_token FROM worker_locks WHERE lock_name = ?`,
-      [lockName]
+    const res = await tx.run(
+      `INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (lock_name) DO NOTHING`,
+      [lockName, ownerToken, nowIso, expiresIso]
     );
-    if (existing) {
-      return false;
-    }
-    try {
-      await tx.run(
-        `INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)`,
-        [lockName, ownerToken, nowIso, expiresIso]
-      );
-      return true;
-    } catch {
-      return false;
-    }
+    return res.changes > 0;
   });
 }
 async function releaseWorkerLock(db, lockName, ownerToken) {

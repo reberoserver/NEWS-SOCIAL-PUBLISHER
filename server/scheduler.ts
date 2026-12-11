@@ -165,22 +165,13 @@ export async function acquireWorkerLock(
 
   return db.transaction(async (tx) => {
     await tx.run(`DELETE FROM worker_locks WHERE lock_name = ? AND expires_at <= ?`, [lockName, nowIso]);
-    const existing = await tx.get<{ owner_token: string }>(
-      `SELECT owner_token FROM worker_locks WHERE lock_name = ?`,
-      [lockName],
+    const res = await tx.run(
+      `INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (lock_name) DO NOTHING`,
+      [lockName, ownerToken, nowIso, expiresIso],
     );
-    if (existing) {
-      return false;
-    }
-    try {
-      await tx.run(
-        `INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)`,
-        [lockName, ownerToken, nowIso, expiresIso],
-      );
-      return true;
-    } catch {
-      return false;
-    }
+    return res.changes > 0;
   });
 }
 
