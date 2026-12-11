@@ -705,7 +705,7 @@ export function ContentStudioView({
               <span className="whitespace-nowrap">Upload Images</span>
               <input
                 type="file"
-                accept="image/jpeg,image/png,image/webp,image/gif"
+                accept="image/jpeg,image/png,image/gif"
                 multiple
                 disabled={!canEdit || isLockedPublished}
                 onChange={handleImageUpload}

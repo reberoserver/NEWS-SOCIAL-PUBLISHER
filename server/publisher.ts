@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { AppSettingsMap, PostStatus } from '../shared/types.ts';
 import { getDb } from './db.ts';
@@ -13,6 +14,9 @@ import { buildLinkedInCommentary, validateApprovalForPublish } from './rules.ts'
 import { decryptSecret, encryptSecret, recordAuditLog } from './security.ts';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+
+export const DEFAULT_PUBLISH_LEASE_MS = 120_000;
+export const PUBLISH_HEARTBEAT_INTERVAL_MS = 30_000;
 
 export function getUploadsDir(): string {
   if (!fs.existsSync(UPLOADS_DIR)) {
@@ -52,7 +56,7 @@ function loadLocalUploadBuffer(mediaUrl: string): { buffer: Buffer; mimeType: st
   const buffer = fs.readFileSync(resolved);
   const ext = path.extname(filename).toLowerCase();
   const mimeType =
-    ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
+    ext === '.png' ? 'image/png' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
   return { buffer, mimeType };
 }
 
@@ -63,12 +67,23 @@ export interface PublishResult {
   error?: string;
 }
 
+export interface PublishExecutionOptions {
+  leaseMs?: number;
+  heartbeatIntervalMs?: number;
+}
+
 export async function executePublishPost(
   postId: string,
   actor: { id: string; email: string },
+  options: PublishExecutionOptions = {},
 ): Promise<PublishResult> {
   const db = await getDb();
   const settings = await loadAppSettings();
+  const leaseMs = Math.max(options.leaseMs ?? DEFAULT_PUBLISH_LEASE_MS, 500);
+  const heartbeatIntervalMs = Math.max(
+    options.heartbeatIntervalMs ?? PUBLISH_HEARTBEAT_INTERVAL_MS,
+    100,
+  );
 
   const post = await db.get<{
     id: string;
@@ -147,12 +162,29 @@ export async function executePublishPost(
     };
   }
 
-  // Atomic lock transition to prevent duplicate publishing
+  // Atomic lease lock acquisition to prevent concurrent or duplicate publishing
+  const lockToken = crypto.randomUUID();
+  const lockOwner = `${os.hostname()}:${process.pid}`;
+  const acquiredAt = new Date();
   const lockRes = await db.run(
     `UPDATE posts
-     SET status = 'publishing', updated_at = ?
-     WHERE id = ? AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')`,
-    [new Date().toISOString(), postId],
+     SET status = 'publishing',
+         publish_lock_token = ?,
+         publish_lock_owner = ?,
+         publish_lock_heartbeat_at = ?,
+         publish_lock_expires_at = ?,
+         updated_at = ?
+     WHERE id = ?
+       AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')
+       AND publish_lock_token = ''`,
+    [
+      lockToken,
+      lockOwner,
+      acquiredAt.toISOString(),
+      new Date(acquiredAt.getTime() + leaseMs).toISOString(),
+      acquiredAt.toISOString(),
+      postId,
+    ],
   );
   if (lockRes.changes === 0) {
     return {
@@ -162,55 +194,91 @@ export async function executePublishPost(
     };
   }
 
-  let accessToken = '';
-  try {
-    accessToken = decryptSecret(account.encrypted_access_token);
-  } catch {
-    await markPublishFailure(db, post, account, actor, 'Stored OAuth token could not be decrypted.');
-    return { ok: false, postId, error: 'Stored OAuth token could not be decrypted.' };
-  }
+  const renewLease = async (): Promise<boolean> => {
+    const beatAt = new Date();
+    const res = await db.run(
+      `UPDATE posts
+       SET publish_lock_heartbeat_at = ?,
+           publish_lock_expires_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+      [
+        beatAt.toISOString(),
+        new Date(beatAt.getTime() + leaseMs).toISOString(),
+        beatAt.toISOString(),
+        postId,
+        lockToken,
+      ],
+    );
+    return res.changes > 0;
+  };
 
-  // Refresh token proactively if near expiration and refresh_token is available
-  if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1000) {
-    if (account.encrypted_refresh_token) {
-      try {
-        const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-        const refreshed = await refreshLinkedInToken(refreshPlain);
-        accessToken = refreshed.access_token;
-        const newExpires = new Date(Date.now() + refreshed.expires_in * 1000).toISOString();
-        await db.run(
-          `UPDATE social_accounts
-           SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-           WHERE id = ?`,
-          [
-            encryptSecret(refreshed.access_token),
-            refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
-            newExpires,
+  const heartbeatTimer = setInterval(() => {
+    void renewLease().catch(() => {});
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
+
+  try {
+    let accessToken = '';
+    try {
+      accessToken = decryptSecret(account.encrypted_access_token);
+    } catch {
+      await markPublishFailure(
+        db,
+        post,
+        account,
+        actor,
+        lockToken,
+        'Stored OAuth token could not be decrypted.',
+      );
+      return { ok: false, postId, error: 'Stored OAuth token could not be decrypted.' };
+    }
+
+    // Refresh token proactively if near expiration and refresh_token is available
+    if (
+      account.token_expires_at &&
+      new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1000
+    ) {
+      if (account.encrypted_refresh_token) {
+        try {
+          const refreshPlain = decryptSecret(account.encrypted_refresh_token);
+          const refreshed = await refreshLinkedInToken(refreshPlain);
+          accessToken = refreshed.access_token;
+          const newExpires = new Date(Date.now() + refreshed.expires_in * 1000).toISOString();
+          await db.run(
+            `UPDATE social_accounts
+             SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+             WHERE id = ?`,
+            [
+              encryptSecret(refreshed.access_token),
+              refreshed.refresh_token
+                ? encryptSecret(refreshed.refresh_token)
+                : account.encrypted_refresh_token,
+              newExpires,
+              new Date().toISOString(),
+              account.id,
+            ],
+          );
+        } catch {
+          await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
             new Date().toISOString(),
             account.id,
-          ],
-        );
-      } catch {
+          ]);
+          const msg = 'LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.';
+          await markPublishFailure(db, post, account, actor, lockToken, msg);
+          return { ok: false, postId, error: msg };
+        }
+      } else {
         await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
           new Date().toISOString(),
           account.id,
         ]);
-        const msg = 'LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.';
-        await markPublishFailure(db, post, account, actor, msg);
+        const msg = 'LinkedIn access token expired. Please reconnect your LinkedIn account.';
+        await markPublishFailure(db, post, account, actor, lockToken, msg);
         return { ok: false, postId, error: msg };
       }
-    } else {
-      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-        new Date().toISOString(),
-        account.id,
-      ]);
-      const msg = 'LinkedIn access token expired. Please reconnect your LinkedIn account.';
-      await markPublishFailure(db, post, account, actor, msg);
-      return { ok: false, postId, error: msg };
     }
-  }
 
-  try {
     const hashtags = JSON.parse(post.hashtags_json || '[]') as string[];
     const mediaUrls = JSON.parse(post.media_urls_json || '[]') as string[];
     const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
@@ -253,6 +321,16 @@ export async function executePublishPost(
       };
     }
 
+    // Fenced pre-send lease verification before mutating external LinkedIn state
+    const lockActive = await renewLease();
+    if (!lockActive) {
+      return {
+        ok: false,
+        postId,
+        error: 'Publishing lease expired or was reclaimed before LinkedIn request was sent.',
+      };
+    }
+
     const result = await publishToLinkedInPostsApi({
       accessToken,
       personId: account.platform_account_id,
@@ -265,9 +343,10 @@ export async function executePublishPost(
     await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', updated_at = ?
-       WHERE id = ?`,
-      [account.id, now, result.platformPostId, now, post.id],
+           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND publish_lock_token = ?`,
+      [account.id, now, result.platformPostId, now, post.id, lockToken],
     );
 
     await db.run(
@@ -309,8 +388,10 @@ export async function executePublishPost(
         account.id,
       ]);
     }
-    await markPublishFailure(db, post, account, actor, message);
+    await markPublishFailure(db, post, account, actor, lockToken, message);
     return { ok: false, postId: post.id, error: message };
+  } finally {
+    clearInterval(heartbeatTimer);
   }
 }
 
@@ -326,14 +407,17 @@ async function markPublishFailure(
   },
   account: { id: string; display_name: string },
   actor: { id: string; email: string },
+  lockToken: string,
   errorMessage: string,
 ): Promise<void> {
   const now = new Date().toISOString();
   await db.run(
     `UPDATE posts
-     SET status = 'failed', error_message = ?, retry_count = ?, updated_at = ?
-     WHERE id = ?`,
-    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id],
+     SET status = 'failed', error_message = ?, retry_count = ?,
+         publish_lock_token = '', publish_lock_owner = '',
+         publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+     WHERE id = ? AND publish_lock_token = ?`,
+    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken],
   );
 
   await db.run(

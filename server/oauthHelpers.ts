@@ -1,20 +1,8 @@
 import crypto from 'node:crypto';
+import { getDb } from './db.ts';
 import { getAppUrl } from './security.ts';
 
 const STATE_TTL_MS = 10 * 60 * 1000;
-const MAX_PENDING_STATES = 1000;
-
-interface PendingStateEntry {
-  nonceHash: string;
-  userId: string;
-  expiresAt: number;
-}
-
-const globalOAuth = globalThis as typeof globalThis & {
-  __linkedinPendingStates?: Map<string, PendingStateEntry>;
-};
-
-const pendingStates = (globalOAuth.__linkedinPendingStates ??= new Map());
 
 export const OAUTH_STATE_COOKIE_NAME = 'linkedin_oauth_nonce';
 export const SESSION_COOKIE_NAME = 'np_publisher_session';
@@ -27,43 +15,56 @@ function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-export function createOAuthState(userId: string): { state: string; nonce: string } {
-  const now = Date.now();
-  for (const [k, entry] of pendingStates.entries()) {
-    if (entry.expiresAt <= now) pendingStates.delete(k);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
+export async function createOAuthState(userId: string): Promise<{ state: string; nonce: string }> {
+  const db = await getDb();
+  const nowIso = new Date().toISOString();
+  await db.run('DELETE FROM oauth_states WHERE expires_at <= ?', [nowIso]);
+
   const state = crypto.randomBytes(32).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
-  pendingStates.set(state, {
-    nonceHash: sha256Hex(nonce),
-    userId,
-    expiresAt: now + STATE_TTL_MS,
-  });
+  const expiresAt = new Date(Date.now() + STATE_TTL_MS).toISOString();
+
+  await db.run(
+    `INSERT INTO oauth_states (state_hash, nonce_hash, user_id, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [sha256Hex(state), sha256Hex(nonce), userId, expiresAt, nowIso],
+  );
+
   return { state, nonce };
 }
 
-export function consumeOAuthState(
+export async function consumeOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined,
-): { valid: boolean; userId?: string } {
+): Promise<{ valid: boolean; userId?: string }> {
   if (!incomingState || !cookieNonce) return { valid: false };
-  const entry = pendingStates.get(incomingState);
-  if (!entry) return { valid: false };
-  pendingStates.delete(incomingState);
-  if (entry.expiresAt <= Date.now()) return { valid: false };
 
-  const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
+  const db = await getDb();
+  const stateHash = sha256Hex(incomingState);
+  const entry = await db.get<{
+    user_id: string;
+    nonce_hash: string;
+    expires_at: string;
+  }>('SELECT user_id, nonce_hash, expires_at FROM oauth_states WHERE state_hash = ?', [stateHash]);
+
+  if (!entry) return { valid: false };
+
+  // Atomic single-use deletion across restarts and worker processes
+  const delRes = await db.run('DELETE FROM oauth_states WHERE state_hash = ?', [stateHash]);
+  if (delRes.changes !== 1) return { valid: false };
+
+  if (new Date(entry.expires_at).getTime() <= Date.now()) {
+    return { valid: false };
+  }
+
+  const expectedBuf = Buffer.from(entry.nonce_hash, 'utf8');
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
   const matched =
     expectedBuf.length === actualBuf.length &&
     crypto.timingSafeEqual(expectedBuf, actualBuf);
   if (!matched) return { valid: false };
-  return { valid: true, userId: entry.userId };
+
+  return { valid: true, userId: entry.user_id };
 }
 
 export function renderOAuthCallbackHtml(

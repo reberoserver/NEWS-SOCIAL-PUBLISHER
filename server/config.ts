@@ -1,3 +1,5 @@
+import { validateLinkedInApiVersion } from './linkedin.ts';
+
 export interface EnvCheckItem {
   key: string;
   requiredFor: string;
@@ -56,10 +58,13 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     warnings.push('LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.');
   }
 
-  const liVersion = process.env['LINKEDIN_API_VERSION']?.trim() || '202611';
-  const liVersionValid = /^20\d{4}$/.test(liVersion);
+  const liVersionCheck = validateLinkedInApiVersion(process.env['LINKEDIN_API_VERSION']);
+  const liVersion = liVersionCheck.version;
+  const liVersionValid = liVersionCheck.valid;
   if (!liVersionValid) {
-    warnings.push('LINKEDIN_API_VERSION must be a YYYYMM LinkedIn API version (e.g. 202611).');
+    warnings.push(`LINKEDIN_API_VERSION issue: ${liVersionCheck.note}`);
+  } else if (!liVersionCheck.documented) {
+    warnings.push(`LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512–202611); verify in LinkedIn Developer docs.`);
   }
 
   const dbUrl = process.env['DATABASE_URL']?.trim();
@@ -118,9 +123,9 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     {
       key: 'LINKEDIN_API_VERSION',
       requiredFor: 'Versioned /rest/posts header',
-      configured: Boolean(process.env['LINKEDIN_API_VERSION']?.trim()),
+      configured: true,
       valid: liVersionValid,
-      note: `Active version: ${liVersion}`,
+      note: liVersionCheck.note,
     },
     {
       key: databaseDialect === 'postgres' ? 'DATABASE_URL' : 'SQLITE_PATH',

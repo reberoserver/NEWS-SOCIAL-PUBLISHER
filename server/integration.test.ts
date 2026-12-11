@@ -6,7 +6,7 @@ import path from 'node:path';
 import test, { after, before } from 'node:test';
 import { getEnvironmentStatus } from './config.ts';
 import { closeDb, getDb, runMigrations } from './db.ts';
-import { LinkedInApiError } from './linkedin.ts';
+import { LinkedInApiError, validateLinkedInApiVersion } from './linkedin.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { consumeOAuthState, createOAuthState } from './oauthHelpers.ts';
 import { executePublishPost, getUploadsDir } from './publisher.ts';
@@ -73,7 +73,7 @@ after(async () => {
   }
 });
 
-test('migrations 001 & 002 apply idempotently with expected tables and indexes', async () => {
+test('migrations 001, 002 & 003 apply idempotently with expected tables and indexes', async () => {
   const db = await getDb();
   // Re-running migrations should be a safe no-op
   await runMigrations(db);
@@ -83,7 +83,7 @@ test('migrations 001 & 002 apply idempotently with expected tables and indexes',
   );
   assert.deepEqual(
     migrations.map((m) => m.version),
-    ['001_initial.sql', '002_indexes_and_validation.sql'],
+    ['001_initial.sql', '002_indexes_and_validation.sql', '003_oauth_and_worker_locks.sql'],
   );
 
   const indexes = await db.query<{ name: string }>(
@@ -93,6 +93,8 @@ test('migrations 001 & 002 apply idempotently with expected tables and indexes',
   assert.equal(indexNames.has('idx_sessions_expires_at'), true);
   assert.equal(indexNames.has('idx_posts_status_updated'), true);
   assert.equal(indexNames.has('idx_publishing_history_post'), true);
+  assert.equal(indexNames.has('idx_oauth_states_expires_at'), true);
+  assert.equal(indexNames.has('idx_posts_publishing_lock'), true);
 });
 
 test('security primitives: password hashing, constant-time compare, AES-256-GCM encryption, and URL guards', async () => {
@@ -116,22 +118,46 @@ test('security primitives: password hashing, constant-time compare, AES-256-GCM 
   assert.throws(() => validateExternalHttpUrl('http://169.254.169.254/latest/meta-data'));
 });
 
-test('OAuth state generation enforces single-use CSRF nonce validation', () => {
-  const { state, nonce } = createOAuthState('user-admin-1');
-  assert.deepEqual(consumeOAuthState(state, 'wrong-nonce'), { valid: false });
-  // State should have been consumed on failed check (prevent brute force replay)
-  assert.deepEqual(consumeOAuthState(state, nonce), { valid: false });
+test('OAuth state generation persists in DB across restarts and enforces single-use CSRF nonce validation', async () => {
+  const db = await getDb();
+  const userId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, 'OAuth Test', 'admin', 'scrypt:a:b', 1)`,
+    [userId, `oauth-${userId}@newsplus.ink`],
+  );
 
-  const pair2 = createOAuthState('user-admin-1');
-  assert.deepEqual(consumeOAuthState(pair2.state, pair2.nonce), {
+  const pair1 = await createOAuthState(userId);
+  assert.deepEqual(await consumeOAuthState(pair1.state, 'wrong-nonce'), { valid: false });
+  // State should have been deleted on failed check (prevent brute force replay)
+  assert.deepEqual(await consumeOAuthState(pair1.state, pair1.nonce), { valid: false });
+
+  // Simulate application restart / separate worker process via closeDb() before callback arrives
+  const pair2 = await createOAuthState(userId);
+  await closeDb();
+  assert.deepEqual(await consumeOAuthState(pair2.state, pair2.nonce), {
     valid: true,
-    userId: 'user-admin-1',
+    userId,
   });
-  // Replay rejected
-  assert.deepEqual(consumeOAuthState(pair2.state, pair2.nonce), { valid: false });
+  // Single-use replay rejected
+  assert.deepEqual(await consumeOAuthState(pair2.state, pair2.nonce), { valid: false });
+
+  // Expired DB state is rejected
+  const pair3 = await createOAuthState(userId);
+  const db2 = await getDb();
+  await db2.run(`UPDATE oauth_states SET expires_at = ?`, [new Date(Date.now() - 5000).toISOString()]);
+  assert.deepEqual(await consumeOAuthState(pair3.state, pair3.nonce), { valid: false });
 });
 
-test('getEnvironmentStatus hides secret values and classifies LinkedIn errors accurately', () => {
+test('LinkedIn API version validation, getEnvironmentStatus secret masking, and error classification', () => {
+  const refDate = new Date('2026-12-10T12:00:00.000Z');
+  assert.equal(validateLinkedInApiVersion('202611', refDate).valid, true);
+  assert.equal(validateLinkedInApiVersion('202604', refDate).documented, true);
+  // Reject invalid calendar month, future month, and >12-month sunsetted version
+  assert.equal(validateLinkedInApiVersion('202613', refDate).valid, false);
+  assert.equal(validateLinkedInApiVersion('202600', refDate).valid, false);
+  assert.equal(validateLinkedInApiVersion('202702', refDate).valid, false);
+  assert.equal(validateLinkedInApiVersion('202501', refDate).valid, false);
+
   const prevSecret = process.env['LINKEDIN_CLIENT_SECRET'];
   process.env['LINKEDIN_CLIENT_SECRET'] = 'super-secret-value-never-expose';
   try {
@@ -148,6 +174,9 @@ test('getEnvironmentStatus hides secret values and classifies LinkedIn errors ac
   const err401 = new LinkedInApiError('Unauthorized', 401);
   assert.equal(err401.isTokenExpired, true);
   assert.equal(err401.isPermanent, true);
+
+  const err426 = new LinkedInApiError('Version sunsetted', 426);
+  assert.equal(err426.isPermanent, true);
 
   const err429 = new LinkedInApiError('Too Many Requests', 429, 60);
   assert.equal(err429.isTokenExpired, false);
@@ -423,22 +452,61 @@ test('end-to-end DB + LinkedIn API mock publishing: approval gate, text post, ar
     fs.rmSync(path.join(uploadsDir, imgName2), { force: true });
   }
 
-  // 7. Scheduled worker tick + stale 'publishing' crash lock recovery + expired session cleanup
+  // 7. Scheduled worker tick + active heartbeat lease safety + expired lock recovery + expired session cleanup
   const expiredSessionId = crypto.randomUUID();
   await db.run(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)`,
     [expiredSessionId, adminId, `hash-${expiredSessionId}`, new Date(Date.now() - 60_000).toISOString()],
   );
 
-  const stalePostId = crypto.randomUUID();
-  const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  // 7a. Slow active publication keeps its lease alive via heartbeat and is NOT interrupted by concurrent runWorkerTick()
+  const slowActiveId = crypto.randomUUID();
   await db.run(
     `INSERT INTO posts (
        id, title, content, hashtags_json, media_urls_json, account_id, platform,
-       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by, updated_at
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Slow Active Publish', 'Large media upload in progress.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [slowActiveId, accountId, nowIso, `idem-${slowActiveId}`],
+  );
+
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url === 'https://api.linkedin.com/rest/posts') {
+      await new Promise((r) => setTimeout(r, 350));
+      return new Response(null, {
+        status: 201,
+        headers: { 'x-restli-id': 'urn:li:share:7999000111999' },
+      });
+    }
+    throw new Error(`Unexpected URL in slow active publish test: ${url}`);
+  }) as typeof fetch;
+
+  const slowPromise = executePublishPost(
+    slowActiveId,
+    { id: adminId, email: 'reberoedu@gmail.com' },
+    { leaseMs: 500, heartbeatIntervalMs: 100 },
+  );
+  await new Promise((r) => setTimeout(r, 180));
+  const midFlightTick = await runWorkerTick();
+  assert.equal(midFlightTick.recoveredLocks, 0);
+
+  const slowRes = await slowPromise;
+  assert.equal(slowRes.ok, true);
+  assert.equal(slowRes.platformPostId, 'urn:li:share:7999000111999');
+
+  // 7b. Truly expired lease lock (crashed worker) is safely transitioned to 'failed' without auto-retry
+  const stalePostId = crypto.randomUUID();
+  const expiredLeaseIso = new Date(Date.now() - 60 * 1000).toISOString();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at,
+       publish_lock_token, publish_lock_owner, publish_lock_heartbeat_at, publish_lock_expires_at,
+       idempotency_key, created_by, updated_at
      ) VALUES (?, 'Interrupted Post', 'In-flight before restart', '[]', '[]', ?, 'linkedin',
-       'publishing', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com', ?)`,
-    [stalePostId, accountId, nowIso, `idem-${stalePostId}`, tenMinAgo],
+       'publishing', 0, 1, 'reberoedu@gmail.com', ?, 'dead-lock-token-1', 'cpanel-worker:999', ?, ?, ?, 'reberoedu@gmail.com', ?)`,
+    [stalePostId, accountId, nowIso, expiredLeaseIso, expiredLeaseIso, `idem-${stalePostId}`, expiredLeaseIso],
   );
 
   const dueScheduledId = crypto.randomUUID();
@@ -473,12 +541,13 @@ test('end-to-end DB + LinkedIn API mock publishing: approval gate, text post, ar
   assert.equal(tickStats.processed, 1);
   assert.equal(tickStats.succeeded, 1);
 
-  const recoveredPost = await db.get<{ status: string; error_message: string }>(
-    'SELECT status, error_message FROM posts WHERE id = ?',
+  const recoveredPost = await db.get<{ status: string; error_message: string; publish_lock_token: string }>(
+    'SELECT status, error_message, publish_lock_token FROM posts WHERE id = ?',
     [stalePostId],
   );
   assert.equal(recoveredPost?.status, 'failed');
-  assert.match(recoveredPost?.error_message || '', /Interrupted mid-publication/i);
+  assert.equal(recoveredPost?.publish_lock_token, '');
+  assert.match(recoveredPost?.error_message || '', /Publication lease expired/i);
 
   const expiredSessRow = await db.get<{ id: string }>('SELECT id FROM sessions WHERE id = ?', [
     expiredSessionId,

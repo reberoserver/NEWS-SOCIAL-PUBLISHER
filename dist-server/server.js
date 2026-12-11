@@ -5,7 +5,6 @@ import fs3 from "node:fs";
 import path3 from "node:path";
 import cookieParser from "cookie-parser";
 import express from "express";
-import { createServer as createViteServer } from "vite";
 
 // server/ai.ts
 import { GoogleGenAI, Type } from "@google/genai";
@@ -147,165 +146,8 @@ ${input.content}`,
   };
 }
 
-// server/config.ts
-function isPlaceholder(val, placeholders) {
-  if (!val) return true;
-  const trimmed = val.trim();
-  return !trimmed || placeholders.includes(trimmed);
-}
-function isValidHttpUrl(raw) {
-  if (!raw) return false;
-  try {
-    const parsed = new URL(raw.trim());
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-function getEnvironmentStatus() {
-  const isProd = process.env["NODE_ENV"] === "production";
-  const warnings = [];
-  const geminiKey = process.env["GEMINI_API_KEY"];
-  const geminiConfigured = !isPlaceholder(geminiKey, ["MY_GEMINI_API_KEY"]);
-  const appUrlRaw = process.env["APP_URL"]?.trim();
-  const appUrlConfigured = !isPlaceholder(appUrlRaw, ["MY_APP_URL"]);
-  const appUrlValid = appUrlConfigured && isValidHttpUrl(appUrlRaw);
-  if (isProd && (!appUrlValid || !appUrlRaw?.startsWith("https://"))) {
-    warnings.push("APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink).");
-  }
-  const liClientId = process.env["LINKEDIN_CLIENT_ID"]?.trim();
-  const liClientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim();
-  const linkedinConfigured = Boolean(liClientId && liClientSecret);
-  if (!linkedinConfigured) {
-    warnings.push("LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.");
-  }
-  const liVersion = process.env["LINKEDIN_API_VERSION"]?.trim() || "202611";
-  const liVersionValid = /^20\d{4}$/.test(liVersion);
-  if (!liVersionValid) {
-    warnings.push("LINKEDIN_API_VERSION must be a YYYYMM LinkedIn API version (e.g. 202611).");
-  }
-  const dbUrl = process.env["DATABASE_URL"]?.trim();
-  const sqlitePath = process.env["SQLITE_PATH"]?.trim() || "./data/newsplus_publisher.db";
-  const databaseDialect = dbUrl ? "postgres" : "sqlite";
-  const dbUrlValid = dbUrl ? /^postgres(ql)?:\/\/.+/i.test(dbUrl) : true;
-  if (dbUrl && !dbUrlValid) {
-    warnings.push("DATABASE_URL must be a valid postgres:// or postgresql:// connection URI.");
-  }
-  const sessionSecret = process.env["SESSION_SECRET"]?.trim();
-  const sessionSecretValid = Boolean(sessionSecret && sessionSecret.length >= 32);
-  if (isProd && !sessionSecretValid) {
-    warnings.push("SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts.");
-  }
-  const encKey = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
-  const encKeyValid = Boolean(
-    encKey && (/^[0-9a-fA-F]{64}$/.test(encKey) || Buffer.from(encKey, "base64").length === 32)
-  );
-  if (isProd && !encKeyValid) {
-    warnings.push("TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs.");
-  }
-  const newsplusBase = (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
-  const newsplusValid = isValidHttpUrl(newsplusBase);
-  if (!newsplusValid) {
-    warnings.push("NEWSPLUS_API_BASE must be a valid HTTP/HTTPS URL.");
-  }
-  const adminEmail = process.env["ADMIN_EMAIL"]?.trim() || "reberoedu@gmail.com";
-  const adminPasscode = process.env["ADMIN_PASSCODE"]?.trim();
-  const checks = [
-    {
-      key: "APP_URL",
-      requiredFor: "OAuth callbacks & origin verification",
-      configured: appUrlConfigured,
-      valid: !appUrlConfigured || appUrlValid,
-      note: appUrlConfigured ? appUrlValid ? "Configured" : "Invalid URL format" : "Using local runtime fallback"
-    },
-    {
-      key: "LINKEDIN_CLIENT_ID",
-      requiredFor: "LinkedIn OAuth 2.0 client",
-      configured: Boolean(liClientId),
-      valid: Boolean(liClientId),
-      note: liClientId ? "Configured" : "Pending LinkedIn Developer App ID"
-    },
-    {
-      key: "LINKEDIN_CLIENT_SECRET",
-      requiredFor: "LinkedIn OAuth token exchange",
-      configured: Boolean(liClientSecret),
-      valid: Boolean(liClientSecret),
-      note: liClientSecret ? "Configured (hidden)" : "Pending LinkedIn Developer App Secret"
-    },
-    {
-      key: "LINKEDIN_API_VERSION",
-      requiredFor: "Versioned /rest/posts header",
-      configured: Boolean(process.env["LINKEDIN_API_VERSION"]?.trim()),
-      valid: liVersionValid,
-      note: `Active version: ${liVersion}`
-    },
-    {
-      key: databaseDialect === "postgres" ? "DATABASE_URL" : "SQLITE_PATH",
-      requiredFor: "Primary persistent datastore",
-      configured: true,
-      valid: dbUrlValid,
-      note: databaseDialect === "postgres" ? "PostgreSQL configured" : `SQLite (${sqlitePath})`
-    },
-    {
-      key: "SESSION_SECRET",
-      requiredFor: "Cookie & token HMAC signing",
-      configured: Boolean(sessionSecret),
-      valid: !isProd || sessionSecretValid,
-      note: sessionSecret ? sessionSecretValid ? "Configured (32+ chars)" : "Configured (short \u2014 recommend 32+ chars)" : isProd ? "Missing in production (ephemeral fallback)" : "Dev ephemeral fallback active"
-    },
-    {
-      key: "TOKEN_ENCRYPTION_KEY",
-      requiredFor: "AES-256-GCM OAuth token encryption",
-      configured: Boolean(encKey),
-      valid: !isProd || encKeyValid,
-      note: encKey ? encKeyValid ? "Configured (32-byte key)" : "Configured (derived key \u2014 recommend 64-char hex)" : isProd ? "Missing in production" : "Dev fallback active"
-    },
-    {
-      key: "GEMINI_API_KEY",
-      requiredFor: "AI Content Studio & article drafting",
-      configured: geminiConfigured,
-      valid: true,
-      note: geminiConfigured ? "Configured" : "Unconfigured (manual studio remains available)"
-    },
-    {
-      key: "NEWSPLUS_API_BASE",
-      requiredFor: "News+ article feed sync",
-      configured: true,
-      valid: newsplusValid,
-      note: newsplusBase
-    },
-    {
-      key: "ADMIN_EMAIL / ADMIN_PASSCODE",
-      requiredFor: "Administrator identity & optional boot passcode",
-      configured: Boolean(adminEmail),
-      valid: true,
-      note: adminPasscode ? `${adminEmail} (env passcode active)` : `${adminEmail} (DB claim auth)`
-    }
-  ];
-  const readyForProduction = linkedinConfigured && dbUrlValid && liVersionValid && newsplusValid && (!isProd || sessionSecretValid && encKeyValid && appUrlValid);
-  return {
-    readyForProduction,
-    nodeVersion: process.version,
-    databaseDialect,
-    linkedinConfigured,
-    geminiConfigured,
-    appUrl: appUrlConfigured ? appUrlRaw : `http://localhost:${process.env["PORT"] || "3000"}`,
-    linkedinApiVersion: liVersion,
-    newsplusApiBase: newsplusBase,
-    warnings,
-    checks
-  };
-}
-function logStartupConfigWarnings() {
-  const report = getEnvironmentStatus();
-  if (report.warnings.length > 0) {
-    console.warn("[News+ Social Publisher] Configuration advisories:");
-    for (const w of report.warnings) {
-      console.warn(`  - ${w}`);
-    }
-  }
-  return report;
-}
+// server/oauthHelpers.ts
+import crypto2 from "node:crypto";
 
 // server/db.ts
 import fs from "node:fs";
@@ -482,9 +324,6 @@ async function closeDb() {
   }
   globalDb.__newsplusDbInit = void 0;
 }
-
-// server/oauthHelpers.ts
-import crypto2 from "node:crypto";
 
 // server/security.ts
 import crypto from "node:crypto";
@@ -684,9 +523,6 @@ async function recordAuditLog(entry) {
 
 // server/oauthHelpers.ts
 var STATE_TTL_MS = 10 * 60 * 1e3;
-var MAX_PENDING_STATES = 1e3;
-var globalOAuth = globalThis;
-var pendingStates = globalOAuth.__linkedinPendingStates ??= /* @__PURE__ */ new Map();
 var OAUTH_STATE_COOKIE_NAME = "linkedin_oauth_nonce";
 var SESSION_COOKIE_NAME = "np_publisher_session";
 function getLinkedInRedirectUri() {
@@ -695,36 +531,36 @@ function getLinkedInRedirectUri() {
 function sha256Hex(value) {
   return crypto2.createHash("sha256").update(value, "utf8").digest("hex");
 }
-function createOAuthState(userId) {
-  const now = Date.now();
-  for (const [k, entry] of pendingStates.entries()) {
-    if (entry.expiresAt <= now) pendingStates.delete(k);
-  }
-  while (pendingStates.size >= MAX_PENDING_STATES) {
-    const oldest = pendingStates.keys().next().value;
-    if (!oldest) break;
-    pendingStates.delete(oldest);
-  }
+async function createOAuthState(userId) {
+  const db = await getDb();
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
   const state = crypto2.randomBytes(32).toString("hex");
   const nonce = crypto2.randomBytes(32).toString("hex");
-  pendingStates.set(state, {
-    nonceHash: sha256Hex(nonce),
-    userId,
-    expiresAt: now + STATE_TTL_MS
-  });
+  const expiresAt = new Date(Date.now() + STATE_TTL_MS).toISOString();
+  await db.run(
+    `INSERT INTO oauth_states (state_hash, nonce_hash, user_id, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [sha256Hex(state), sha256Hex(nonce), userId, expiresAt, nowIso]
+  );
   return { state, nonce };
 }
-function consumeOAuthState(incomingState, cookieNonce) {
+async function consumeOAuthState(incomingState, cookieNonce) {
   if (!incomingState || !cookieNonce) return { valid: false };
-  const entry = pendingStates.get(incomingState);
+  const db = await getDb();
+  const stateHash = sha256Hex(incomingState);
+  const entry = await db.get("SELECT user_id, nonce_hash, expires_at FROM oauth_states WHERE state_hash = ?", [stateHash]);
   if (!entry) return { valid: false };
-  pendingStates.delete(incomingState);
-  if (entry.expiresAt <= Date.now()) return { valid: false };
-  const expectedBuf = Buffer.from(entry.nonceHash, "utf8");
+  const delRes = await db.run("DELETE FROM oauth_states WHERE state_hash = ?", [stateHash]);
+  if (delRes.changes !== 1) return { valid: false };
+  if (new Date(entry.expires_at).getTime() <= Date.now()) {
+    return { valid: false };
+  }
+  const expectedBuf = Buffer.from(entry.nonce_hash, "utf8");
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), "utf8");
   const matched = expectedBuf.length === actualBuf.length && crypto2.timingSafeEqual(expectedBuf, actualBuf);
   if (!matched) return { valid: false };
-  return { valid: true, userId: entry.userId };
+  return { valid: true, userId: entry.user_id };
 }
 function renderOAuthCallbackHtml(success, errorMessage) {
   const payload = success ? { type: "OAUTH_AUTH_SUCCESS" } : { type: "OAUTH_AUTH_ERROR", error: errorMessage || "LinkedIn authentication failed" };
@@ -763,8 +599,59 @@ var LINKEDIN_USERINFO_URL = "https://api.linkedin.com/v2/userinfo";
 var LINKEDIN_POSTS_URL = "https://api.linkedin.com/rest/posts";
 var LINKEDIN_IMAGES_INIT_URL = "https://api.linkedin.com/rest/images?action=initializeUpload";
 var LINKEDIN_OAUTH_SCOPES = ["openid", "profile", "email", "w_member_social"];
+var DEFAULT_LINKEDIN_API_VERSION = "202611";
+var DOCUMENTED_LINKEDIN_API_VERSIONS = /* @__PURE__ */ new Set([
+  "202512",
+  "202601",
+  "202602",
+  "202603",
+  "202604",
+  "202611"
+]);
+function validateLinkedInApiVersion(rawVersion, referenceDate = /* @__PURE__ */ new Date()) {
+  const version = rawVersion?.trim() || DEFAULT_LINKEDIN_API_VERSION;
+  const match = /^(20\d{2})(0[1-9]|1[0-2])(?:\.\d{2})?$/.exec(version);
+  if (!match) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Invalid format "${version}". Expected YYYYMM (e.g. 202611 or 202604).`
+    };
+  }
+  const verYear = Number(match[1]);
+  const verMonth = Number(match[2]);
+  const baseYm = `${match[1]}${match[2]}`;
+  const refYear = referenceDate.getUTCFullYear();
+  const refMonth = referenceDate.getUTCMonth() + 1;
+  const ageMonths = (refYear - verYear) * 12 + (refMonth - verMonth);
+  if (ageMonths < 0) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Version ${version} is ahead of current UTC month (${refYear}${String(refMonth).padStart(2, "0")}).`
+    };
+  }
+  if (ageMonths >= 12) {
+    return {
+      version,
+      valid: false,
+      documented: DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm),
+      note: `Version ${version} is ${ageMonths} months old and past LinkedIn's 12-month support window (sunsetted).`
+    };
+  }
+  const documented = DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm);
+  return {
+    version,
+    valid: true,
+    documented,
+    note: documented ? `Active documented version ${version}` : `Active calendar version ${version} (verify release in LinkedIn API docs)`
+  };
+}
 function getLinkedInApiVersion() {
-  return process.env["LINKEDIN_API_VERSION"]?.trim() || "202611";
+  const check = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 function isLinkedInConfigured() {
   return Boolean(
@@ -872,7 +759,7 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      "Linkedin-Version": version,
+      "LinkedIn-Version": version,
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
@@ -884,8 +771,9 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
   });
   const initBody = await initResp.json();
   if (!initResp.ok || !initBody.value?.uploadUrl || !initBody.value?.image) {
-    throw new Error(
-      initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`
+    throw new LinkedInApiError(
+      initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`,
+      initResp.status
     );
   }
   const uploadResp = await fetch(initBody.value.uploadUrl, {
@@ -898,7 +786,10 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
   });
   if (!uploadResp.ok) {
     const errText = await uploadResp.text().catch(() => "");
-    throw new Error(`LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`);
+    throw new LinkedInApiError(
+      `LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`,
+      uploadResp.status
+    );
   }
   return initBody.value.image;
 }
@@ -907,14 +798,16 @@ async function fetchExternalImageBuffer(imageUrl) {
     const parsed = validateExternalHttpUrl(imageUrl);
     const resp = await fetch(parsed.toString(), {
       signal: AbortSignal.timeout(1e4),
-      headers: { Accept: "image/*" }
+      headers: { Accept: "image/jpeg,image/png,image/gif" }
     });
     if (!resp.ok) return null;
-    const ct = resp.headers.get("content-type") || "image/jpeg";
-    if (!ct.startsWith("image/")) return null;
+    const rawCt = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+    if (!["image/jpeg", "image/jpg", "image/png", "image/gif"].includes(rawCt)) {
+      return null;
+    }
     const arr = await resp.arrayBuffer();
     if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
-    return { buffer: Buffer.from(arr), mimeType: ct.split(";")[0] };
+    return { buffer: Buffer.from(arr), mimeType: rawCt === "image/jpg" ? "image/jpeg" : rawCt };
   } catch {
     return null;
   }
@@ -924,7 +817,7 @@ var LinkedInApiError = class extends Error {
     super(message);
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
-    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422;
+    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422 || statusCode === 426;
     this.retryAfterSec = retryAfterSec;
   }
 };
@@ -1001,7 +894,7 @@ async function publishToLinkedInPostsApi(input) {
     method: "POST",
     headers: {
       Authorization: `Bearer ${input.accessToken}`,
-      "Linkedin-Version": version,
+      "LinkedIn-Version": version,
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
@@ -1025,6 +918,169 @@ async function publishToLinkedInPostsApi(input) {
     platformPostId: restliId || `published-${Date.now()}`,
     rawStatus: resp.status
   };
+}
+
+// server/config.ts
+function isPlaceholder(val, placeholders) {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return !trimmed || placeholders.includes(trimmed);
+}
+function isValidHttpUrl(raw) {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+function getEnvironmentStatus() {
+  const isProd = process.env["NODE_ENV"] === "production";
+  const warnings = [];
+  const geminiKey = process.env["GEMINI_API_KEY"];
+  const geminiConfigured = !isPlaceholder(geminiKey, ["MY_GEMINI_API_KEY"]);
+  const appUrlRaw = process.env["APP_URL"]?.trim();
+  const appUrlConfigured = !isPlaceholder(appUrlRaw, ["MY_APP_URL"]);
+  const appUrlValid = appUrlConfigured && isValidHttpUrl(appUrlRaw);
+  if (isProd && (!appUrlValid || !appUrlRaw?.startsWith("https://"))) {
+    warnings.push("APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink).");
+  }
+  const liClientId = process.env["LINKEDIN_CLIENT_ID"]?.trim();
+  const liClientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim();
+  const linkedinConfigured = Boolean(liClientId && liClientSecret);
+  if (!linkedinConfigured) {
+    warnings.push("LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.");
+  }
+  const liVersionCheck = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  const liVersion = liVersionCheck.version;
+  const liVersionValid = liVersionCheck.valid;
+  if (!liVersionValid) {
+    warnings.push(`LINKEDIN_API_VERSION issue: ${liVersionCheck.note}`);
+  } else if (!liVersionCheck.documented) {
+    warnings.push(`LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512\u2013202611); verify in LinkedIn Developer docs.`);
+  }
+  const dbUrl = process.env["DATABASE_URL"]?.trim();
+  const sqlitePath = process.env["SQLITE_PATH"]?.trim() || "./data/newsplus_publisher.db";
+  const databaseDialect = dbUrl ? "postgres" : "sqlite";
+  const dbUrlValid = dbUrl ? /^postgres(ql)?:\/\/.+/i.test(dbUrl) : true;
+  if (dbUrl && !dbUrlValid) {
+    warnings.push("DATABASE_URL must be a valid postgres:// or postgresql:// connection URI.");
+  }
+  const sessionSecret = process.env["SESSION_SECRET"]?.trim();
+  const sessionSecretValid = Boolean(sessionSecret && sessionSecret.length >= 32);
+  if (isProd && !sessionSecretValid) {
+    warnings.push("SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts.");
+  }
+  const encKey = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
+  const encKeyValid = Boolean(
+    encKey && (/^[0-9a-fA-F]{64}$/.test(encKey) || Buffer.from(encKey, "base64").length === 32)
+  );
+  if (isProd && !encKeyValid) {
+    warnings.push("TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs.");
+  }
+  const newsplusBase = (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
+  const newsplusValid = isValidHttpUrl(newsplusBase);
+  if (!newsplusValid) {
+    warnings.push("NEWSPLUS_API_BASE must be a valid HTTP/HTTPS URL.");
+  }
+  const adminEmail = process.env["ADMIN_EMAIL"]?.trim() || "reberoedu@gmail.com";
+  const adminPasscode = process.env["ADMIN_PASSCODE"]?.trim();
+  const checks = [
+    {
+      key: "APP_URL",
+      requiredFor: "OAuth callbacks & origin verification",
+      configured: appUrlConfigured,
+      valid: !appUrlConfigured || appUrlValid,
+      note: appUrlConfigured ? appUrlValid ? "Configured" : "Invalid URL format" : "Using local runtime fallback"
+    },
+    {
+      key: "LINKEDIN_CLIENT_ID",
+      requiredFor: "LinkedIn OAuth 2.0 client",
+      configured: Boolean(liClientId),
+      valid: Boolean(liClientId),
+      note: liClientId ? "Configured" : "Pending LinkedIn Developer App ID"
+    },
+    {
+      key: "LINKEDIN_CLIENT_SECRET",
+      requiredFor: "LinkedIn OAuth token exchange",
+      configured: Boolean(liClientSecret),
+      valid: Boolean(liClientSecret),
+      note: liClientSecret ? "Configured (hidden)" : "Pending LinkedIn Developer App Secret"
+    },
+    {
+      key: "LINKEDIN_API_VERSION",
+      requiredFor: "Versioned /rest/posts header",
+      configured: true,
+      valid: liVersionValid,
+      note: liVersionCheck.note
+    },
+    {
+      key: databaseDialect === "postgres" ? "DATABASE_URL" : "SQLITE_PATH",
+      requiredFor: "Primary persistent datastore",
+      configured: true,
+      valid: dbUrlValid,
+      note: databaseDialect === "postgres" ? "PostgreSQL configured" : `SQLite (${sqlitePath})`
+    },
+    {
+      key: "SESSION_SECRET",
+      requiredFor: "Cookie & token HMAC signing",
+      configured: Boolean(sessionSecret),
+      valid: !isProd || sessionSecretValid,
+      note: sessionSecret ? sessionSecretValid ? "Configured (32+ chars)" : "Configured (short \u2014 recommend 32+ chars)" : isProd ? "Missing in production (ephemeral fallback)" : "Dev ephemeral fallback active"
+    },
+    {
+      key: "TOKEN_ENCRYPTION_KEY",
+      requiredFor: "AES-256-GCM OAuth token encryption",
+      configured: Boolean(encKey),
+      valid: !isProd || encKeyValid,
+      note: encKey ? encKeyValid ? "Configured (32-byte key)" : "Configured (derived key \u2014 recommend 64-char hex)" : isProd ? "Missing in production" : "Dev fallback active"
+    },
+    {
+      key: "GEMINI_API_KEY",
+      requiredFor: "AI Content Studio & article drafting",
+      configured: geminiConfigured,
+      valid: true,
+      note: geminiConfigured ? "Configured" : "Unconfigured (manual studio remains available)"
+    },
+    {
+      key: "NEWSPLUS_API_BASE",
+      requiredFor: "News+ article feed sync",
+      configured: true,
+      valid: newsplusValid,
+      note: newsplusBase
+    },
+    {
+      key: "ADMIN_EMAIL / ADMIN_PASSCODE",
+      requiredFor: "Administrator identity & optional boot passcode",
+      configured: Boolean(adminEmail),
+      valid: true,
+      note: adminPasscode ? `${adminEmail} (env passcode active)` : `${adminEmail} (DB claim auth)`
+    }
+  ];
+  const readyForProduction = linkedinConfigured && dbUrlValid && liVersionValid && newsplusValid && (!isProd || sessionSecretValid && encKeyValid && appUrlValid);
+  return {
+    readyForProduction,
+    nodeVersion: process.version,
+    databaseDialect,
+    linkedinConfigured,
+    geminiConfigured,
+    appUrl: appUrlConfigured ? appUrlRaw : `http://localhost:${process.env["PORT"] || "3000"}`,
+    linkedinApiVersion: liVersion,
+    newsplusApiBase: newsplusBase,
+    warnings,
+    checks
+  };
+}
+function logStartupConfigWarnings() {
+  const report = getEnvironmentStatus();
+  if (report.warnings.length > 0) {
+    console.warn("[News+ Social Publisher] Configuration advisories:");
+    for (const w of report.warnings) {
+      console.warn(`  - ${w}`);
+    }
+  }
+  return report;
 }
 
 // server/newsplus.ts
@@ -1305,8 +1361,11 @@ Read full coverage on News+: ${article.article_url}`;
 // server/publisher.ts
 import crypto4 from "node:crypto";
 import fs2 from "node:fs";
+import os from "node:os";
 import path2 from "node:path";
 var UPLOADS_DIR = path2.resolve(process.cwd(), "data", "uploads");
+var DEFAULT_PUBLISH_LEASE_MS = 12e4;
+var PUBLISH_HEARTBEAT_INTERVAL_MS = 3e4;
 function getUploadsDir() {
   if (!fs2.existsSync(UPLOADS_DIR)) {
     fs2.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -1341,12 +1400,17 @@ function loadLocalUploadBuffer(mediaUrl) {
   }
   const buffer = fs2.readFileSync(resolved);
   const ext = path2.extname(filename).toLowerCase();
-  const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+  const mimeType = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : "image/jpeg";
   return { buffer, mimeType };
 }
-async function executePublishPost(postId, actor) {
+async function executePublishPost(postId, actor, options = {}) {
   const db = await getDb();
   const settings = await loadAppSettings();
+  const leaseMs = Math.max(options.leaseMs ?? DEFAULT_PUBLISH_LEASE_MS, 500);
+  const heartbeatIntervalMs = Math.max(
+    options.heartbeatIntervalMs ?? PUBLISH_HEARTBEAT_INTERVAL_MS,
+    100
+  );
   const post = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
   if (!post) {
     return { ok: false, postId, error: "Post not found." };
@@ -1381,11 +1445,28 @@ async function executePublishPost(postId, actor) {
       error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
     };
   }
+  const lockToken = crypto4.randomUUID();
+  const lockOwner = `${os.hostname()}:${process.pid}`;
+  const acquiredAt = /* @__PURE__ */ new Date();
   const lockRes = await db.run(
     `UPDATE posts
-     SET status = 'publishing', updated_at = ?
-     WHERE id = ? AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')`,
-    [(/* @__PURE__ */ new Date()).toISOString(), postId]
+     SET status = 'publishing',
+         publish_lock_token = ?,
+         publish_lock_owner = ?,
+         publish_lock_heartbeat_at = ?,
+         publish_lock_expires_at = ?,
+         updated_at = ?
+     WHERE id = ?
+       AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')
+       AND publish_lock_token = ''`,
+    [
+      lockToken,
+      lockOwner,
+      acquiredAt.toISOString(),
+      new Date(acquiredAt.getTime() + leaseMs).toISOString(),
+      acquiredAt.toISOString(),
+      postId
+    ]
   );
   if (lockRes.changes === 0) {
     return {
@@ -1394,52 +1475,82 @@ async function executePublishPost(postId, actor) {
       error: "Post is already publishing or has already been published."
     };
   }
-  let accessToken = "";
+  const renewLease = async () => {
+    const beatAt = /* @__PURE__ */ new Date();
+    const res = await db.run(
+      `UPDATE posts
+       SET publish_lock_heartbeat_at = ?,
+           publish_lock_expires_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+      [
+        beatAt.toISOString(),
+        new Date(beatAt.getTime() + leaseMs).toISOString(),
+        beatAt.toISOString(),
+        postId,
+        lockToken
+      ]
+    );
+    return res.changes > 0;
+  };
+  const heartbeatTimer = setInterval(() => {
+    void renewLease().catch(() => {
+    });
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
   try {
-    accessToken = decryptSecret(account.encrypted_access_token);
-  } catch {
-    await markPublishFailure(db, post, account, actor, "Stored OAuth token could not be decrypted.");
-    return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
-  }
-  if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
-    if (account.encrypted_refresh_token) {
-      try {
-        const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-        const refreshed = await refreshLinkedInToken(refreshPlain);
-        accessToken = refreshed.access_token;
-        const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
-        await db.run(
-          `UPDATE social_accounts
-           SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-           WHERE id = ?`,
-          [
-            encryptSecret(refreshed.access_token),
-            refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
-            newExpires,
+    let accessToken = "";
+    try {
+      accessToken = decryptSecret(account.encrypted_access_token);
+    } catch {
+      await markPublishFailure(
+        db,
+        post,
+        account,
+        actor,
+        lockToken,
+        "Stored OAuth token could not be decrypted."
+      );
+      return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
+    }
+    if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
+      if (account.encrypted_refresh_token) {
+        try {
+          const refreshPlain = decryptSecret(account.encrypted_refresh_token);
+          const refreshed = await refreshLinkedInToken(refreshPlain);
+          accessToken = refreshed.access_token;
+          const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
+          await db.run(
+            `UPDATE social_accounts
+             SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+             WHERE id = ?`,
+            [
+              encryptSecret(refreshed.access_token),
+              refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
+              newExpires,
+              (/* @__PURE__ */ new Date()).toISOString(),
+              account.id
+            ]
+          );
+        } catch {
+          await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
             (/* @__PURE__ */ new Date()).toISOString(),
             account.id
-          ]
-        );
-      } catch {
+          ]);
+          const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
+          await markPublishFailure(db, post, account, actor, lockToken, msg);
+          return { ok: false, postId, error: msg };
+        }
+      } else {
         await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
           (/* @__PURE__ */ new Date()).toISOString(),
           account.id
         ]);
-        const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
-        await markPublishFailure(db, post, account, actor, msg);
+        const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
+        await markPublishFailure(db, post, account, actor, lockToken, msg);
         return { ok: false, postId, error: msg };
       }
-    } else {
-      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-        (/* @__PURE__ */ new Date()).toISOString(),
-        account.id
-      ]);
-      const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
-      await markPublishFailure(db, post, account, actor, msg);
-      return { ok: false, postId, error: msg };
     }
-  }
-  try {
     const hashtags = JSON.parse(post.hashtags_json || "[]");
     const mediaUrls = JSON.parse(post.media_urls_json || "[]");
     const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
@@ -1471,6 +1582,14 @@ async function executePublishPost(postId, actor) {
         thumbnailImage: thumb
       };
     }
+    const lockActive = await renewLease();
+    if (!lockActive) {
+      return {
+        ok: false,
+        postId,
+        error: "Publishing lease expired or was reclaimed before LinkedIn request was sent."
+      };
+    }
     const result = await publishToLinkedInPostsApi({
       accessToken,
       personId: account.platform_account_id,
@@ -1482,9 +1601,10 @@ async function executePublishPost(postId, actor) {
     await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', updated_at = ?
-       WHERE id = ?`,
-      [account.id, now, result.platformPostId, now, post.id]
+           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND publish_lock_token = ?`,
+      [account.id, now, result.platformPostId, now, post.id, lockToken]
     );
     await db.run(
       `INSERT INTO publishing_history (
@@ -1523,17 +1643,21 @@ async function executePublishPost(postId, actor) {
         account.id
       ]);
     }
-    await markPublishFailure(db, post, account, actor, message);
+    await markPublishFailure(db, post, account, actor, lockToken, message);
     return { ok: false, postId: post.id, error: message };
+  } finally {
+    clearInterval(heartbeatTimer);
   }
 }
-async function markPublishFailure(db, post, account, actor, errorMessage) {
+async function markPublishFailure(db, post, account, actor, lockToken, errorMessage) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
     `UPDATE posts
-     SET status = 'failed', error_message = ?, retry_count = ?, updated_at = ?
-     WHERE id = ?`,
-    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id]
+     SET status = 'failed', error_message = ?, retry_count = ?,
+         publish_lock_token = '', publish_lock_owner = '',
+         publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+     WHERE id = ? AND publish_lock_token = ?`,
+    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken]
   );
   await db.run(
     `INSERT INTO publishing_history (
@@ -1581,16 +1705,31 @@ async function runWorkerTick() {
     const db = await getDb();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
-    const staleCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
+    await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
+    const legacyCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
     const stalePosts = await db.query(
-      `SELECT id FROM posts WHERE status = 'publishing' AND updated_at <= ?`,
-      [staleCutoff]
+      `SELECT id, publish_lock_token, publish_lock_owner
+       FROM posts
+       WHERE status = 'publishing'
+         AND (
+           (publish_lock_expires_at IS NOT NULL AND publish_lock_expires_at <= ?)
+           OR (publish_lock_expires_at IS NULL AND updated_at <= ?)
+         )`,
+      [nowIso, legacyCutoff]
     );
     for (const stale of stalePosts) {
-      const recoveryMsg = "Interrupted mid-publication (process restarted). Verify on LinkedIn before retrying to avoid duplicate posts.";
+      const recoveryMsg = "Publication lease expired after worker interruption. Verify on LinkedIn before retrying to avoid duplicate posts.";
       const res = await db.run(
-        `UPDATE posts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'publishing'`,
-        [recoveryMsg, nowIso, stale.id]
+        `UPDATE posts
+         SET status = 'failed',
+             error_message = ?,
+             publish_lock_token = '',
+             publish_lock_owner = '',
+             publish_lock_heartbeat_at = NULL,
+             publish_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+        [recoveryMsg, nowIso, stale.id, stale.publish_lock_token]
       );
       if (res.changes > 0) {
         recoveredLocks += 1;
@@ -1600,13 +1739,13 @@ async function runWorkerTick() {
           action: "post.lock_recovered",
           resourceType: "post",
           resourceId: stale.id,
-          details: recoveryMsg
+          details: `${recoveryMsg} (previous owner: ${stale.publish_lock_owner || "unknown"})`
         });
       }
     }
     const duePosts = await db.query(
       `SELECT id FROM posts
-       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? AND publish_lock_token = ''
        ORDER BY scheduled_at ASC
        LIMIT 10`,
       [nowIso]
@@ -2086,14 +2225,14 @@ async function startServer() {
       targetProfileUrl: settings.target_linkedin_profile_url
     });
   });
-  app.get("/api/linkedin/auth-url", requireAuth("manage_accounts"), (req, res) => {
+  app.get("/api/linkedin/auth-url", requireAuth("manage_accounts"), async (req, res) => {
     if (!isLinkedInConfigured()) {
       res.status(400).json({
         error: "LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are not configured on the server yet. See Settings > LinkedIn Setup."
       });
       return;
     }
-    const { state, nonce } = createOAuthState(req.authUser.id);
+    const { state, nonce } = await createOAuthState(req.authUser.id);
     res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_OPTIONS,
       maxAge: 10 * 60 * 1e3
@@ -2108,7 +2247,7 @@ async function startServer() {
     const state = typeof req.query["state"] === "string" ? req.query["state"] : void 0;
     const stateNonce = req.cookies?.[OAUTH_STATE_COOKIE_NAME];
     res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
-    const stateCheck = consumeOAuthState(state, stateNonce);
+    const stateCheck = await consumeOAuthState(state, stateNonce);
     if (errorParam || !code || !stateCheck.valid || !stateCheck.userId) {
       res.status(400).type("html").send(renderOAuthCallbackHtml(false, errorDesc || errorParam || "Invalid or expired OAuth state"));
       return;
@@ -2452,9 +2591,9 @@ async function startServer() {
   });
   app.post("/api/uploads", requireAuth("create_post"), async (req, res) => {
     const dataUrl = String(req.body?.dataUrl || "");
-    const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    const match = /^data:(image\/(?:jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
-      res.status(400).json({ error: "Invalid image payload. Supported: JPEG, PNG, WEBP, GIF." });
+      res.status(400).json({ error: "Invalid image payload. LinkedIn Images API supports JPEG, PNG, and GIF." });
       return;
     }
     const mime = match[1];
@@ -2463,7 +2602,7 @@ async function startServer() {
       res.status(400).json({ error: "Image must be between 1 byte and 5 MB." });
       return;
     }
-    const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : mime.includes("gif") ? ".gif" : ".jpg";
+    const ext = mime.includes("png") ? ".png" : mime.includes("gif") ? ".gif" : ".jpg";
     const filename = `${crypto5.randomUUID()}${ext}`;
     const uploadsDir = getUploadsDir();
     const targetPath = path3.resolve(uploadsDir, filename);
@@ -2936,6 +3075,7 @@ async function startServer() {
   startBackgroundWorker();
   const port = Number(process.env["PORT"] || 3e3);
   if (process.env["NODE_ENV"] !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     app.use(vite.middlewares);
   } else {

@@ -585,19 +585,69 @@ Read full coverage on News+: ${article.article_url}`;
 // server/publisher.ts
 import crypto3 from "node:crypto";
 import fs2 from "node:fs";
+import os from "node:os";
 import path2 from "node:path";
 
 // server/oauthHelpers.ts
 var STATE_TTL_MS = 10 * 60 * 1e3;
-var globalOAuth = globalThis;
-var pendingStates = globalOAuth.__linkedinPendingStates ??= /* @__PURE__ */ new Map();
 
 // server/linkedin.ts
 var LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken";
 var LINKEDIN_POSTS_URL = "https://api.linkedin.com/rest/posts";
 var LINKEDIN_IMAGES_INIT_URL = "https://api.linkedin.com/rest/images?action=initializeUpload";
+var DEFAULT_LINKEDIN_API_VERSION = "202611";
+var DOCUMENTED_LINKEDIN_API_VERSIONS = /* @__PURE__ */ new Set([
+  "202512",
+  "202601",
+  "202602",
+  "202603",
+  "202604",
+  "202611"
+]);
+function validateLinkedInApiVersion(rawVersion, referenceDate = /* @__PURE__ */ new Date()) {
+  const version = rawVersion?.trim() || DEFAULT_LINKEDIN_API_VERSION;
+  const match = /^(20\d{2})(0[1-9]|1[0-2])(?:\.\d{2})?$/.exec(version);
+  if (!match) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Invalid format "${version}". Expected YYYYMM (e.g. 202611 or 202604).`
+    };
+  }
+  const verYear = Number(match[1]);
+  const verMonth = Number(match[2]);
+  const baseYm = `${match[1]}${match[2]}`;
+  const refYear = referenceDate.getUTCFullYear();
+  const refMonth = referenceDate.getUTCMonth() + 1;
+  const ageMonths = (refYear - verYear) * 12 + (refMonth - verMonth);
+  if (ageMonths < 0) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Version ${version} is ahead of current UTC month (${refYear}${String(refMonth).padStart(2, "0")}).`
+    };
+  }
+  if (ageMonths >= 12) {
+    return {
+      version,
+      valid: false,
+      documented: DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm),
+      note: `Version ${version} is ${ageMonths} months old and past LinkedIn's 12-month support window (sunsetted).`
+    };
+  }
+  const documented = DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm);
+  return {
+    version,
+    valid: true,
+    documented,
+    note: documented ? `Active documented version ${version}` : `Active calendar version ${version} (verify release in LinkedIn API docs)`
+  };
+}
 function getLinkedInApiVersion() {
-  return process.env["LINKEDIN_API_VERSION"]?.trim() || "202611";
+  const check = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 async function refreshLinkedInToken(refreshToken) {
   const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim() || "";
@@ -636,7 +686,7 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      "Linkedin-Version": version,
+      "LinkedIn-Version": version,
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
@@ -648,8 +698,9 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
   });
   const initBody = await initResp.json();
   if (!initResp.ok || !initBody.value?.uploadUrl || !initBody.value?.image) {
-    throw new Error(
-      initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`
+    throw new LinkedInApiError(
+      initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`,
+      initResp.status
     );
   }
   const uploadResp = await fetch(initBody.value.uploadUrl, {
@@ -662,7 +713,10 @@ async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, m
   });
   if (!uploadResp.ok) {
     const errText = await uploadResp.text().catch(() => "");
-    throw new Error(`LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`);
+    throw new LinkedInApiError(
+      `LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`,
+      uploadResp.status
+    );
   }
   return initBody.value.image;
 }
@@ -671,14 +725,16 @@ async function fetchExternalImageBuffer(imageUrl) {
     const parsed = validateExternalHttpUrl(imageUrl);
     const resp = await fetch(parsed.toString(), {
       signal: AbortSignal.timeout(1e4),
-      headers: { Accept: "image/*" }
+      headers: { Accept: "image/jpeg,image/png,image/gif" }
     });
     if (!resp.ok) return null;
-    const ct = resp.headers.get("content-type") || "image/jpeg";
-    if (!ct.startsWith("image/")) return null;
+    const rawCt = (resp.headers.get("content-type") || "image/jpeg").split(";")[0].trim().toLowerCase();
+    if (!["image/jpeg", "image/jpg", "image/png", "image/gif"].includes(rawCt)) {
+      return null;
+    }
     const arr = await resp.arrayBuffer();
     if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
-    return { buffer: Buffer.from(arr), mimeType: ct.split(";")[0] };
+    return { buffer: Buffer.from(arr), mimeType: rawCt === "image/jpg" ? "image/jpeg" : rawCt };
   } catch {
     return null;
   }
@@ -688,7 +744,7 @@ var LinkedInApiError = class extends Error {
     super(message);
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
-    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422;
+    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422 || statusCode === 426;
     this.retryAfterSec = retryAfterSec;
   }
 };
@@ -765,7 +821,7 @@ async function publishToLinkedInPostsApi(input) {
     method: "POST",
     headers: {
       Authorization: `Bearer ${input.accessToken}`,
-      "Linkedin-Version": version,
+      "LinkedIn-Version": version,
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
@@ -793,6 +849,8 @@ async function publishToLinkedInPostsApi(input) {
 
 // server/publisher.ts
 var UPLOADS_DIR = path2.resolve(process.cwd(), "data", "uploads");
+var DEFAULT_PUBLISH_LEASE_MS = 12e4;
+var PUBLISH_HEARTBEAT_INTERVAL_MS = 3e4;
 function getUploadsDir() {
   if (!fs2.existsSync(UPLOADS_DIR)) {
     fs2.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -827,12 +885,17 @@ function loadLocalUploadBuffer(mediaUrl) {
   }
   const buffer = fs2.readFileSync(resolved);
   const ext = path2.extname(filename).toLowerCase();
-  const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+  const mimeType = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : "image/jpeg";
   return { buffer, mimeType };
 }
-async function executePublishPost(postId, actor) {
+async function executePublishPost(postId, actor, options = {}) {
   const db = await getDb();
   const settings = await loadAppSettings();
+  const leaseMs = Math.max(options.leaseMs ?? DEFAULT_PUBLISH_LEASE_MS, 500);
+  const heartbeatIntervalMs = Math.max(
+    options.heartbeatIntervalMs ?? PUBLISH_HEARTBEAT_INTERVAL_MS,
+    100
+  );
   const post = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
   if (!post) {
     return { ok: false, postId, error: "Post not found." };
@@ -867,11 +930,28 @@ async function executePublishPost(postId, actor) {
       error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
     };
   }
+  const lockToken = crypto3.randomUUID();
+  const lockOwner = `${os.hostname()}:${process.pid}`;
+  const acquiredAt = /* @__PURE__ */ new Date();
   const lockRes = await db.run(
     `UPDATE posts
-     SET status = 'publishing', updated_at = ?
-     WHERE id = ? AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')`,
-    [(/* @__PURE__ */ new Date()).toISOString(), postId]
+     SET status = 'publishing',
+         publish_lock_token = ?,
+         publish_lock_owner = ?,
+         publish_lock_heartbeat_at = ?,
+         publish_lock_expires_at = ?,
+         updated_at = ?
+     WHERE id = ?
+       AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')
+       AND publish_lock_token = ''`,
+    [
+      lockToken,
+      lockOwner,
+      acquiredAt.toISOString(),
+      new Date(acquiredAt.getTime() + leaseMs).toISOString(),
+      acquiredAt.toISOString(),
+      postId
+    ]
   );
   if (lockRes.changes === 0) {
     return {
@@ -880,52 +960,82 @@ async function executePublishPost(postId, actor) {
       error: "Post is already publishing or has already been published."
     };
   }
-  let accessToken = "";
+  const renewLease = async () => {
+    const beatAt = /* @__PURE__ */ new Date();
+    const res = await db.run(
+      `UPDATE posts
+       SET publish_lock_heartbeat_at = ?,
+           publish_lock_expires_at = ?,
+           updated_at = ?
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+      [
+        beatAt.toISOString(),
+        new Date(beatAt.getTime() + leaseMs).toISOString(),
+        beatAt.toISOString(),
+        postId,
+        lockToken
+      ]
+    );
+    return res.changes > 0;
+  };
+  const heartbeatTimer = setInterval(() => {
+    void renewLease().catch(() => {
+    });
+  }, heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
   try {
-    accessToken = decryptSecret(account.encrypted_access_token);
-  } catch {
-    await markPublishFailure(db, post, account, actor, "Stored OAuth token could not be decrypted.");
-    return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
-  }
-  if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
-    if (account.encrypted_refresh_token) {
-      try {
-        const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-        const refreshed = await refreshLinkedInToken(refreshPlain);
-        accessToken = refreshed.access_token;
-        const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
-        await db.run(
-          `UPDATE social_accounts
-           SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-           WHERE id = ?`,
-          [
-            encryptSecret(refreshed.access_token),
-            refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
-            newExpires,
+    let accessToken = "";
+    try {
+      accessToken = decryptSecret(account.encrypted_access_token);
+    } catch {
+      await markPublishFailure(
+        db,
+        post,
+        account,
+        actor,
+        lockToken,
+        "Stored OAuth token could not be decrypted."
+      );
+      return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
+    }
+    if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
+      if (account.encrypted_refresh_token) {
+        try {
+          const refreshPlain = decryptSecret(account.encrypted_refresh_token);
+          const refreshed = await refreshLinkedInToken(refreshPlain);
+          accessToken = refreshed.access_token;
+          const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
+          await db.run(
+            `UPDATE social_accounts
+             SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+             WHERE id = ?`,
+            [
+              encryptSecret(refreshed.access_token),
+              refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
+              newExpires,
+              (/* @__PURE__ */ new Date()).toISOString(),
+              account.id
+            ]
+          );
+        } catch {
+          await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
             (/* @__PURE__ */ new Date()).toISOString(),
             account.id
-          ]
-        );
-      } catch {
+          ]);
+          const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
+          await markPublishFailure(db, post, account, actor, lockToken, msg);
+          return { ok: false, postId, error: msg };
+        }
+      } else {
         await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
           (/* @__PURE__ */ new Date()).toISOString(),
           account.id
         ]);
-        const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
-        await markPublishFailure(db, post, account, actor, msg);
+        const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
+        await markPublishFailure(db, post, account, actor, lockToken, msg);
         return { ok: false, postId, error: msg };
       }
-    } else {
-      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-        (/* @__PURE__ */ new Date()).toISOString(),
-        account.id
-      ]);
-      const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
-      await markPublishFailure(db, post, account, actor, msg);
-      return { ok: false, postId, error: msg };
     }
-  }
-  try {
     const hashtags = JSON.parse(post.hashtags_json || "[]");
     const mediaUrls = JSON.parse(post.media_urls_json || "[]");
     const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
@@ -957,6 +1067,14 @@ async function executePublishPost(postId, actor) {
         thumbnailImage: thumb
       };
     }
+    const lockActive = await renewLease();
+    if (!lockActive) {
+      return {
+        ok: false,
+        postId,
+        error: "Publishing lease expired or was reclaimed before LinkedIn request was sent."
+      };
+    }
     const result = await publishToLinkedInPostsApi({
       accessToken,
       personId: account.platform_account_id,
@@ -968,9 +1086,10 @@ async function executePublishPost(postId, actor) {
     await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', updated_at = ?
-       WHERE id = ?`,
-      [account.id, now, result.platformPostId, now, post.id]
+           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND publish_lock_token = ?`,
+      [account.id, now, result.platformPostId, now, post.id, lockToken]
     );
     await db.run(
       `INSERT INTO publishing_history (
@@ -1009,17 +1128,21 @@ async function executePublishPost(postId, actor) {
         account.id
       ]);
     }
-    await markPublishFailure(db, post, account, actor, message);
+    await markPublishFailure(db, post, account, actor, lockToken, message);
     return { ok: false, postId: post.id, error: message };
+  } finally {
+    clearInterval(heartbeatTimer);
   }
 }
-async function markPublishFailure(db, post, account, actor, errorMessage) {
+async function markPublishFailure(db, post, account, actor, lockToken, errorMessage) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
     `UPDATE posts
-     SET status = 'failed', error_message = ?, retry_count = ?, updated_at = ?
-     WHERE id = ?`,
-    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id]
+     SET status = 'failed', error_message = ?, retry_count = ?,
+         publish_lock_token = '', publish_lock_owner = '',
+         publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+     WHERE id = ? AND publish_lock_token = ?`,
+    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken]
   );
   await db.run(
     `INSERT INTO publishing_history (
@@ -1066,16 +1189,31 @@ async function runWorkerTick() {
     const db = await getDb();
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
-    const staleCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
+    await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
+    const legacyCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
     const stalePosts = await db.query(
-      `SELECT id FROM posts WHERE status = 'publishing' AND updated_at <= ?`,
-      [staleCutoff]
+      `SELECT id, publish_lock_token, publish_lock_owner
+       FROM posts
+       WHERE status = 'publishing'
+         AND (
+           (publish_lock_expires_at IS NOT NULL AND publish_lock_expires_at <= ?)
+           OR (publish_lock_expires_at IS NULL AND updated_at <= ?)
+         )`,
+      [nowIso, legacyCutoff]
     );
     for (const stale of stalePosts) {
-      const recoveryMsg = "Interrupted mid-publication (process restarted). Verify on LinkedIn before retrying to avoid duplicate posts.";
+      const recoveryMsg = "Publication lease expired after worker interruption. Verify on LinkedIn before retrying to avoid duplicate posts.";
       const res = await db.run(
-        `UPDATE posts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'publishing'`,
-        [recoveryMsg, nowIso, stale.id]
+        `UPDATE posts
+         SET status = 'failed',
+             error_message = ?,
+             publish_lock_token = '',
+             publish_lock_owner = '',
+             publish_lock_heartbeat_at = NULL,
+             publish_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+        [recoveryMsg, nowIso, stale.id, stale.publish_lock_token]
       );
       if (res.changes > 0) {
         recoveredLocks += 1;
@@ -1085,13 +1223,13 @@ async function runWorkerTick() {
           action: "post.lock_recovered",
           resourceType: "post",
           resourceId: stale.id,
-          details: recoveryMsg
+          details: `${recoveryMsg} (previous owner: ${stale.publish_lock_owner || "unknown"})`
         });
       }
     }
     const duePosts = await db.query(
       `SELECT id FROM posts
-       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? AND publish_lock_token = ''
        ORDER BY scheduled_at ASC
        LIMIT 10`,
       [nowIso]

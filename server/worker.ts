@@ -29,22 +29,43 @@ export async function runWorkerTick(): Promise<{
     const db = await getDb();
     const nowIso = new Date().toISOString();
 
-    // Purge expired user sessions
+    // Purge expired user sessions and expired OAuth states
     await db.run('DELETE FROM sessions WHERE expires_at <= ?', [nowIso]);
+    await db.run('DELETE FROM oauth_states WHERE expires_at <= ?', [nowIso]);
 
-    // Recover any post stuck in 'publishing' for more than 5 minutes after a process crash/restart.
-    // Transition safely to 'failed' so the admin can verify LinkedIn before retrying (prevents duplicate sends).
-    const staleCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-    const stalePosts = await db.query<{ id: string }>(
-      `SELECT id FROM posts WHERE status = 'publishing' AND updated_at <= ?`,
-      [staleCutoff],
+    // Recover only posts whose active lease has expired (or legacy rows without a lease > 5 min old).
+    // Active slow publications keep their heartbeat lease renewed, so they are never marked failed concurrently.
+    // Recovered rows always move safely to 'failed' (never blind-retrying uncertain external LinkedIn calls).
+    const legacyCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const stalePosts = await db.query<{
+      id: string;
+      publish_lock_token: string;
+      publish_lock_owner: string;
+    }>(
+      `SELECT id, publish_lock_token, publish_lock_owner
+       FROM posts
+       WHERE status = 'publishing'
+         AND (
+           (publish_lock_expires_at IS NOT NULL AND publish_lock_expires_at <= ?)
+           OR (publish_lock_expires_at IS NULL AND updated_at <= ?)
+         )`,
+      [nowIso, legacyCutoff],
     );
+
     for (const stale of stalePosts) {
       const recoveryMsg =
-        'Interrupted mid-publication (process restarted). Verify on LinkedIn before retrying to avoid duplicate posts.';
+        'Publication lease expired after worker interruption. Verify on LinkedIn before retrying to avoid duplicate posts.';
       const res = await db.run(
-        `UPDATE posts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'publishing'`,
-        [recoveryMsg, nowIso, stale.id],
+        `UPDATE posts
+         SET status = 'failed',
+             error_message = ?,
+             publish_lock_token = '',
+             publish_lock_owner = '',
+             publish_lock_heartbeat_at = NULL,
+             publish_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+        [recoveryMsg, nowIso, stale.id, stale.publish_lock_token],
       );
       if (res.changes > 0) {
         recoveredLocks += 1;
@@ -54,14 +75,14 @@ export async function runWorkerTick(): Promise<{
           action: 'post.lock_recovered',
           resourceType: 'post',
           resourceId: stale.id,
-          details: recoveryMsg,
+          details: `${recoveryMsg} (previous owner: ${stale.publish_lock_owner || 'unknown'})`,
         });
       }
     }
 
     const duePosts = await db.query<{ id: string }>(
       `SELECT id FROM posts
-       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? AND publish_lock_token = ''
        ORDER BY scheduled_at ASC
        LIMIT 10`,
       [nowIso],

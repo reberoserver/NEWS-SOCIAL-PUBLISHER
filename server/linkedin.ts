@@ -10,8 +10,78 @@ const LINKEDIN_IMAGES_INIT_URL = 'https://api.linkedin.com/rest/images?action=in
 // Official scopes combining Sign In with LinkedIn using OpenID Connect + Share on LinkedIn
 export const LINKEDIN_OAUTH_SCOPES = ['openid', 'profile', 'email', 'w_member_social'];
 
+export const DEFAULT_LINKEDIN_API_VERSION = '202611';
+
+// Official documented LinkedIn monthly REST API versions (supported 12 months from release).
+export const DOCUMENTED_LINKEDIN_API_VERSIONS = new Set([
+  '202512',
+  '202601',
+  '202602',
+  '202603',
+  '202604',
+  '202611',
+]);
+
+export interface LinkedInVersionCheck {
+  version: string;
+  valid: boolean;
+  documented: boolean;
+  note: string;
+}
+
+export function validateLinkedInApiVersion(
+  rawVersion: string | undefined,
+  referenceDate: Date = new Date(),
+): LinkedInVersionCheck {
+  const version = (rawVersion?.trim() || DEFAULT_LINKEDIN_API_VERSION);
+  const match = /^(20\d{2})(0[1-9]|1[0-2])(?:\.\d{2})?$/.exec(version);
+  if (!match) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Invalid format "${version}". Expected YYYYMM (e.g. 202611 or 202604).`,
+    };
+  }
+
+  const verYear = Number(match[1]);
+  const verMonth = Number(match[2]);
+  const baseYm = `${match[1]}${match[2]}`;
+  const refYear = referenceDate.getUTCFullYear();
+  const refMonth = referenceDate.getUTCMonth() + 1;
+  const ageMonths = (refYear - verYear) * 12 + (refMonth - verMonth);
+
+  if (ageMonths < 0) {
+    return {
+      version,
+      valid: false,
+      documented: false,
+      note: `Version ${version} is ahead of current UTC month (${refYear}${String(refMonth).padStart(2, '0')}).`,
+    };
+  }
+  if (ageMonths >= 12) {
+    return {
+      version,
+      valid: false,
+      documented: DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm),
+      note: `Version ${version} is ${ageMonths} months old and past LinkedIn's 12-month support window (sunsetted).`,
+    };
+  }
+
+  const documented = DOCUMENTED_LINKEDIN_API_VERSIONS.has(baseYm);
+  return {
+    version,
+    valid: true,
+    documented,
+    note: documented
+      ? `Active documented version ${version}`
+      : `Active calendar version ${version} (verify release in LinkedIn API docs)`,
+  };
+}
+
 export function getLinkedInApiVersion(): string {
-  return process.env['LINKEDIN_API_VERSION']?.trim() || '202611';
+  const check = validateLinkedInApiVersion(process.env['LINKEDIN_API_VERSION']);
+  return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 
 export function isLinkedInConfigured(): boolean {
@@ -163,7 +233,7 @@ export async function uploadImageBufferToLinkedIn(
     method: 'POST',
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      'Linkedin-Version': version,
+      'LinkedIn-Version': version,
       'X-Restli-Protocol-Version': '2.0.0',
       'Content-Type': 'application/json',
     },
@@ -180,8 +250,9 @@ export async function uploadImageBufferToLinkedIn(
   };
 
   if (!initResp.ok || !initBody.value?.uploadUrl || !initBody.value?.image) {
-    throw new Error(
+    throw new LinkedInApiError(
       initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`,
+      initResp.status,
     );
   }
 
@@ -196,7 +267,10 @@ export async function uploadImageBufferToLinkedIn(
 
   if (!uploadResp.ok) {
     const errText = await uploadResp.text().catch(() => '');
-    throw new Error(`LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`);
+    throw new LinkedInApiError(
+      `LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`,
+      uploadResp.status,
+    );
   }
 
   return initBody.value.image;
@@ -209,14 +283,16 @@ export async function fetchExternalImageBuffer(
     const parsed = validateExternalHttpUrl(imageUrl);
     const resp = await fetch(parsed.toString(), {
       signal: AbortSignal.timeout(10000),
-      headers: { Accept: 'image/*' },
+      headers: { Accept: 'image/jpeg,image/png,image/gif' },
     });
     if (!resp.ok) return null;
-    const ct = resp.headers.get('content-type') || 'image/jpeg';
-    if (!ct.startsWith('image/')) return null;
+    const rawCt = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    if (!['image/jpeg', 'image/jpg', 'image/png', 'image/gif'].includes(rawCt)) {
+      return null;
+    }
     const arr = await resp.arrayBuffer();
     if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
-    return { buffer: Buffer.from(arr), mimeType: ct.split(';')[0] };
+    return { buffer: Buffer.from(arr), mimeType: rawCt === 'image/jpg' ? 'image/jpeg' : rawCt };
   } catch {
     return null;
   }
@@ -250,7 +326,12 @@ export class LinkedInApiError extends Error {
     super(message);
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
-    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422;
+    this.isPermanent =
+      statusCode === 400 ||
+      statusCode === 401 ||
+      statusCode === 403 ||
+      statusCode === 422 ||
+      statusCode === 426;
     this.retryAfterSec = retryAfterSec;
   }
 }
@@ -337,7 +418,7 @@ export async function publishToLinkedInPostsApi(
     method: 'POST',
     headers: {
       Authorization: `Bearer ${input.accessToken}`,
-      'Linkedin-Version': version,
+      'LinkedIn-Version': version,
       'X-Restli-Protocol-Version': '2.0.0',
       'Content-Type': 'application/json',
     },

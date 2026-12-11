@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import type {
   AppSettingsMap,
   DashboardSummary,
@@ -548,7 +547,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/linkedin/auth-url', requireAuth('manage_accounts'), (req: AuthenticatedRequest, res) => {
+  app.get('/api/linkedin/auth-url', requireAuth('manage_accounts'), async (req: AuthenticatedRequest, res) => {
     if (!isLinkedInConfigured()) {
       res.status(400).json({
         error:
@@ -556,7 +555,7 @@ async function startServer() {
       });
       return;
     }
-    const { state, nonce } = createOAuthState(req.authUser!.id);
+    const { state, nonce } = await createOAuthState(req.authUser!.id);
     res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
       ...STATE_COOKIE_OPTIONS,
       maxAge: 10 * 60 * 1000,
@@ -576,7 +575,7 @@ async function startServer() {
 
     res.clearCookie(OAUTH_STATE_COOKIE_NAME, STATE_COOKIE_OPTIONS);
 
-    const stateCheck = consumeOAuthState(state, stateNonce);
+    const stateCheck = await consumeOAuthState(state, stateNonce);
     if (errorParam || !code || !stateCheck.valid || !stateCheck.userId) {
       res
         .status(400)
@@ -962,9 +961,9 @@ async function startServer() {
   // --------------------------------------------------------------------------
   app.post('/api/uploads', requireAuth('create_post'), async (req, res) => {
     const dataUrl = String(req.body?.dataUrl || '');
-    const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+    const match = /^data:(image\/(?:jpeg|jpg|png|gif));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
     if (!match) {
-      res.status(400).json({ error: 'Invalid image payload. Supported: JPEG, PNG, WEBP, GIF.' });
+      res.status(400).json({ error: 'Invalid image payload. LinkedIn Images API supports JPEG, PNG, and GIF.' });
       return;
     }
     const mime = match[1];
@@ -975,11 +974,9 @@ async function startServer() {
     }
     const ext = mime.includes('png')
       ? '.png'
-      : mime.includes('webp')
-        ? '.webp'
-        : mime.includes('gif')
-          ? '.gif'
-          : '.jpg';
+      : mime.includes('gif')
+        ? '.gif'
+        : '.jpg';
     const filename = `${crypto.randomUUID()}${ext}`;
     const uploadsDir = getUploadsDir();
     const targetPath = path.resolve(uploadsDir, filename);
@@ -1527,6 +1524,7 @@ async function startServer() {
   // Mount Vite middleware in development or static dist/ in production
   const port = Number(process.env['PORT'] || 3000);
   if (process.env['NODE_ENV'] !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
     app.use(vite.middlewares);
   } else {
