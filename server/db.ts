@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync as NodeSqliteDatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
+import { getConfiguredSqlitePath, setActiveSqlitePath } from './runtimeConfig.ts';
 
 export type DbDialect = 'postgres' | 'sqlite';
 
@@ -215,11 +216,16 @@ export async function getDb(): Promise<DbClient> {
 
   globalDb.__newsplusDbInit = (async () => {
     const pgUrl = process.env['DATABASE_URL']?.trim();
-    const client: DbClient = pgUrl
-      ? new PostgresDbClient(pgUrl)
-      : await SqliteDbClient.open(
-          path.resolve(process.cwd(), process.env['SQLITE_PATH'] || './data/newsplus_publisher.db'),
-        );
+    let client: DbClient;
+    if (pgUrl) {
+      client = new PostgresDbClient(pgUrl);
+      setActiveSqlitePath(undefined);
+    } else {
+      const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
+      const resolvedSqlitePath = path.resolve(process.cwd(), configured);
+      client = await SqliteDbClient.open(resolvedSqlitePath);
+      setActiveSqlitePath(resolvedSqlitePath);
+    }
 
     await runMigrations(client);
     globalDb.__newsplusDb = client;
@@ -235,5 +241,6 @@ export async function closeDb(): Promise<void> {
     globalDb.__newsplusDb = undefined;
   }
   globalDb.__newsplusDbInit = undefined;
+  setActiveSqlitePath(undefined);
 }
 

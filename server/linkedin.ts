@@ -1,4 +1,8 @@
 import { getLinkedInRedirectUri } from './oauthHelpers.ts';
+import {
+  getEffectiveLinkedInApiVersionRaw,
+  getEffectiveLinkedInCredentials,
+} from './runtimeConfig.ts';
 import { validateExternalHttpUrl } from './security.ts';
 
 const LINKEDIN_AUTHORIZE_URL = 'https://www.linkedin.com/oauth/v2/authorization';
@@ -80,18 +84,17 @@ export function validateLinkedInApiVersion(
 }
 
 export function getLinkedInApiVersion(): string {
-  const check = validateLinkedInApiVersion(process.env['LINKEDIN_API_VERSION']);
+  const check = validateLinkedInApiVersion(getEffectiveLinkedInApiVersionRaw());
   return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 
 export function isLinkedInConfigured(): boolean {
-  return Boolean(
-    process.env['LINKEDIN_CLIENT_ID']?.trim() && process.env['LINKEDIN_CLIENT_SECRET']?.trim(),
-  );
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
+  return Boolean(clientId && clientSecret);
 }
 
 export function buildLinkedInAuthorizeUrl(state: string): string {
-  const clientId = process.env['LINKEDIN_CLIENT_ID']?.trim();
+  const { clientId } = getEffectiveLinkedInCredentials();
   if (!clientId) {
     throw new Error('LINKEDIN_CLIENT_ID is not configured on the server.');
   }
@@ -114,8 +117,7 @@ export interface LinkedInTokenResponse {
 }
 
 export async function exchangeLinkedInCode(code: string): Promise<LinkedInTokenResponse> {
-  const clientId = process.env['LINKEDIN_CLIENT_ID']?.trim() || '';
-  const clientSecret = process.env['LINKEDIN_CLIENT_SECRET']?.trim() || '';
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   if (!clientId || !clientSecret) {
     throw new Error('LinkedIn client credentials are not configured.');
   }
@@ -152,8 +154,7 @@ export async function exchangeLinkedInCode(code: string): Promise<LinkedInTokenR
 }
 
 export async function refreshLinkedInToken(refreshToken: string): Promise<LinkedInTokenResponse> {
-  const clientId = process.env['LINKEDIN_CLIENT_ID']?.trim() || '';
-  const clientSecret = process.env['LINKEDIN_CLIENT_SECRET']?.trim() || '';
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   if (!clientId || !clientSecret) {
     throw new Error('LinkedIn client credentials are not configured.');
   }

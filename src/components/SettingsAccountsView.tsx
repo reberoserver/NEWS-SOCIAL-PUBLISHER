@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Copy, ExternalLink, Linkedin, Server, ShieldCheck, Unplug, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Copy, ExternalLink, Linkedin, RefreshCw, ShieldCheck, Unplug, UserPlus } from 'lucide-react';
 import type {
   AppSettingsMap,
+  ServiceConnectionDiagnostic,
   SocialAccountSummary,
   UserRole,
   WorkspaceUser,
 } from '../../shared/types';
 import { apiFetch, isTrustedOAuthOrigin } from '../lib/api';
 import { formatKigaliDateTime } from '../utils/timezone';
+import { AdminSettingsSection } from './AdminSettingsSection';
 import { AccountStatusText } from './StatusText';
 
 interface LinkedInConfigInfo {
@@ -16,25 +18,6 @@ interface LinkedInConfigInfo {
   apiVersion: string;
   scopes: string[];
   targetProfileUrl: string;
-}
-
-interface EnvStatusReport {
-  readyForProduction: boolean;
-  nodeVersion: string;
-  databaseDialect: 'postgres' | 'sqlite';
-  linkedinConfigured: boolean;
-  geminiConfigured: boolean;
-  appUrl: string;
-  linkedinApiVersion: string;
-  newsplusApiBase: string;
-  warnings: string[];
-  checks: Array<{
-    key: string;
-    requiredFor: string;
-    configured: boolean;
-    valid: boolean;
-    note: string;
-  }>;
 }
 
 interface SettingsAccountsViewProps {
@@ -52,11 +35,11 @@ export function SettingsAccountsView({
 }: SettingsAccountsViewProps) {
   const isAdmin = user.role === 'admin';
   const [config, setConfig] = useState<LinkedInConfigInfo | null>(null);
-  const [envStatus, setEnvStatus] = useState<EnvStatusReport | null>(null);
   const [teamUsers, setTeamUsers] = useState<WorkspaceUser[]>([]);
   const [localSettings, setLocalSettings] = useState<AppSettingsMap | null>(settings);
 
   const [connecting, setConnecting] = useState(false);
+  const [testingLinkedIn, setTestingLinkedIn] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -79,7 +62,7 @@ export function SettingsAccountsView({
     setLocalSettings(settings);
   }, [settings]);
 
-  useEffect(() => {
+  const loadConfigAndUsers = useCallback(() => {
     apiFetch<LinkedInConfigInfo>('/api/linkedin/config')
       .then(setConfig)
       .catch(() => {});
@@ -87,11 +70,12 @@ export function SettingsAccountsView({
       apiFetch<{ users: WorkspaceUser[] }>('/api/users')
         .then((res) => setTeamUsers(res.users))
         .catch(() => {});
-      apiFetch<EnvStatusReport>('/api/system/env-status')
-        .then(setEnvStatus)
-        .catch(() => {});
     }
   }, [isAdmin]);
+
+  useEffect(() => {
+    loadConfigAndUsers();
+  }, [loadConfigAndUsers]);
 
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
@@ -164,6 +148,31 @@ export function SettingsAccountsView({
     }
   };
 
+  const handleTestLinkedIn = async () => {
+    setFeedback(null);
+    setTestingLinkedIn(true);
+    try {
+      const res = await apiFetch<{ diagnostic: ServiceConnectionDiagnostic }>(
+        '/api/admin/test/linkedin',
+        { method: 'POST' },
+      );
+      const okDiag =
+        res.diagnostic.status === 'connected' || res.diagnostic.status === 'ready';
+      setFeedback({
+        type: okDiag ? 'success' : 'error',
+        message: res.diagnostic.message,
+      });
+      await onRefreshAll();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'LinkedIn connection test failed',
+      });
+    } finally {
+      setTestingLinkedIn(false);
+    }
+  };
+
   const handleSaveSettings = async () => {
     if (!localSettings) return;
     setFeedback(null);
@@ -228,7 +237,7 @@ export function SettingsAccountsView({
     }
   };
 
-  const effectiveCallbackUri = `${window.location.origin}/auth/callback`;
+  const effectiveCallbackUri = config?.redirectUri || `${window.location.origin}/auth/callback`;
 
   return (
     <div className="space-y-6">
@@ -261,22 +270,33 @@ export function SettingsAccountsView({
               </div>
             </div>
             {isAdmin && (
-              <button
-                type="button"
-                disabled={connecting}
-                onClick={handleConnectLinkedIn}
-                className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {connecting ? 'Waiting for LinkedIn...' : accounts.some((a) => a.status === 'connected') ? 'Reconnect LinkedIn' : 'Connect LinkedIn'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={testingLinkedIn}
+                  onClick={() => void handleTestLinkedIn()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingLinkedIn ? 'animate-spin' : ''}`} />
+                  {testingLinkedIn ? 'Testing...' : 'Test Connection'}
+                </button>
+                <button
+                  type="button"
+                  disabled={connecting}
+                  onClick={handleConnectLinkedIn}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg whitespace-nowrap cursor-pointer"
+                >
+                  {connecting ? 'Waiting for LinkedIn...' : accounts.some((a) => a.status === 'connected') ? 'Reconnect LinkedIn' : 'Connect LinkedIn'}
+                </button>
+              </div>
             )}
           </div>
 
           {!config?.configured && (
             <div className="p-3.5 rounded-lg bg-amber-950/30 border border-amber-500/25 text-xs text-amber-200 leading-relaxed">
               Server credentials <span className="font-mono">LINKEDIN_CLIENT_ID</span> and{' '}
-              <span className="font-mono">LINKEDIN_CLIENT_SECRET</span> are not set yet. Add them in
-              AI Studio Settings &gt; Secrets (or cPanel environment variables) before clicking Connect.
+              <span className="font-mono">LINKEDIN_CLIENT_SECRET</span> are not set yet. Enter and save
+              them in <span className="font-medium text-amber-100">Admin Runtime &amp; Secrets Configuration</span> below before clicking Connect LinkedIn.
             </div>
           )}
 
@@ -556,40 +576,14 @@ export function SettingsAccountsView({
         </section>
       )}
 
-      {/* Environment & Runtime Readiness */}
-      {isAdmin && envStatus && (
-        <section className="bg-[#111827] border border-white/10 rounded-xl p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
-            <div className="flex items-center gap-2">
-              <Server className="w-4 h-4 text-blue-400" />
-              <h2 className="text-base font-semibold text-white">Environment &amp; Runtime Status</h2>
-            </div>
-            <span className="text-xs font-mono text-slate-400">
-              {envStatus.nodeVersion} · {envStatus.databaseDialect.toUpperCase()} · API v{envStatus.linkedinApiVersion}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {envStatus.checks.map((chk) => (
-              <div
-                key={chk.key}
-                className="p-3 rounded-lg bg-[#090d16] border border-white/10 flex items-start justify-between gap-3"
-              >
-                <div className="min-w-0">
-                  <p className="font-mono text-slate-200 truncate">{chk.key}</p>
-                  <p className="text-slate-400 mt-0.5">{chk.note}</p>
-                </div>
-                <span
-                  className={`font-medium whitespace-nowrap ${
-                    chk.configured && chk.valid ? 'text-emerald-400' : 'text-amber-400'
-                  }`}
-                >
-                  {chk.configured && chk.valid ? 'Ready' : 'Action needed'}
-                </span>
-              </div>
-            ))}
-          </div>
-        </section>
+      {/* Editable Admin Settings & Service Connections */}
+      {isAdmin && (
+        <AdminSettingsSection
+          onSettingsChanged={async () => {
+            loadConfigAndUsers();
+            await onRefreshAll();
+          }}
+        />
       )}
     </div>
   );

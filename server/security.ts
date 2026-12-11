@@ -1,66 +1,28 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import { getDb } from './db.ts';
+import {
+  decryptWithKey,
+  encryptWithKey,
+  getEffectiveAppUrl,
+  getEffectiveEncryptionKeyBuffer,
+  getEffectiveSessionSecret,
+} from './runtimeConfig.ts';
 
 const globalSec = globalThis as typeof globalThis & {
-  __ephemeralSessionSecret?: string;
-  __ephemeralEncKey?: Buffer;
   __rateBuckets?: Map<string, { count: number; resetAt: number }>;
 };
 
 export function getSessionSecret(): string {
-  const configured = process.env['SESSION_SECRET']?.trim();
-  if (configured && configured.length >= 16) return configured;
-  if (!globalSec.__ephemeralSessionSecret) {
-    globalSec.__ephemeralSessionSecret = crypto.randomBytes(32).toString('hex');
-  }
-  return globalSec.__ephemeralSessionSecret;
-}
-
-function getEncryptionKey(): Buffer {
-  const raw = process.env['TOKEN_ENCRYPTION_KEY']?.trim();
-  if (raw) {
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
-      return Buffer.from(raw, 'hex');
-    }
-    const b64 = Buffer.from(raw, 'base64');
-    if (b64.length === 32) return b64;
-    return crypto.createHash('sha256').update(raw, 'utf8').digest();
-  }
-  if (!globalSec.__ephemeralEncKey) {
-    globalSec.__ephemeralEncKey = crypto.scryptSync(
-      getSessionSecret(),
-      'newsplus-social-publisher-token-salt',
-      32,
-    );
-  }
-  return globalSec.__ephemeralEncKey;
+  return getEffectiveSessionSecret();
 }
 
 export function encryptSecret(plaintext: string): string {
-  if (!plaintext) return '';
-  const key = getEncryptionKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return `v1:${iv.toString('base64')}:${authTag.toString('base64')}:${encrypted.toString('base64')}`;
+  return encryptWithKey(plaintext, getEffectiveEncryptionKeyBuffer(), 'v1');
 }
 
 export function decryptSecret(ciphertext: string): string {
-  if (!ciphertext) return '';
-  const parts = ciphertext.split(':');
-  if (parts.length !== 4 || parts[0] !== 'v1') {
-    throw new Error('Invalid encrypted token format');
-  }
-  const key = getEncryptionKey();
-  const iv = Buffer.from(parts[1], 'base64');
-  const authTag = Buffer.from(parts[2], 'base64');
-  const data = Buffer.from(parts[3], 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-  return decrypted.toString('utf8');
+  return decryptWithKey(ciphertext, getEffectiveEncryptionKeyBuffer(), 'v1');
 }
 
 export async function hashPassword(password: string): Promise<string> {
@@ -94,11 +56,7 @@ export function hashToken(token: string): string {
 }
 
 export function getAppUrl(): string {
-  const raw = process.env['APP_URL']?.trim();
-  if (raw && raw !== 'MY_APP_URL') {
-    return raw.replace(/\/+$/, '');
-  }
-  return `http://localhost:${process.env['PORT'] || '3000'}`;
+  return getEffectiveAppUrl();
 }
 
 export function getExpectedOrigin(): string {

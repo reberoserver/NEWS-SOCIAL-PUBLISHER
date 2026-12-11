@@ -1,22 +1,64 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { getEffectiveGeminiApiKey } from './runtimeConfig.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+export const GEMINI_MODEL_NAME = 'gemini-4-hydrogen';
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env['GEMINI_API_KEY']?.trim();
+function getAiClient(overrideApiKey?: string): GoogleGenAI {
+  const apiKey = (overrideApiKey !== undefined ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or .env to use AI Content Studio.',
+      'GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio.',
     );
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 10000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
+}
+
+export async function pingGeminiConnection(overrideApiKey?: string): Promise<{
+  model: string;
+  reply: string;
+  latencyMs: number;
+}> {
+  const ai = getAiClient(overrideApiKey);
+  const start = Date.now();
+  const timeoutMs = 12000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const response = await Promise.race([
+    ai.models.generateContent({
+      model: GEMINI_MODEL_NAME,
+      contents: 'Reply with OK',
+      config: {
+        systemInstruction: 'Reply with exactly OK.',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    }),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Gemini API request timed out after ${timeoutMs / 1000}s.`));
+      }, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+
+  const latencyMs = Date.now() - start;
+  const reply = (response.text ?? '').trim();
+  if (!reply) {
+    throw new Error('Gemini API responded without text content.');
+  }
+  return {
+    model: GEMINI_MODEL_NAME,
+    reply,
+    latencyMs,
+  };
 }
 
 export async function generateLinkedInDraftFromArticle(input: {
@@ -44,7 +86,7 @@ export async function generateLinkedInDraftFromArticle(input: {
   ].join('\n');
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction:
@@ -99,7 +141,7 @@ export async function generateTopicLinkedInPost(input: {
     .join('\n');
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction:
@@ -146,7 +188,7 @@ export async function transformPostContent(input: {
   };
 
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: `${instructionMap[input.mode]}\n\nOriginal Post:\n${input.content}`,
     config: {
       systemInstruction:

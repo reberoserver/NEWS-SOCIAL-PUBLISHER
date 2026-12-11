@@ -2,9 +2,242 @@
 import "dotenv/config";
 
 // server/db.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { Pool } from "pg";
+
+// server/runtimeConfig.ts
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Pool } from "pg";
+var globalCfg = globalThis;
+function getState() {
+  if (!globalCfg.__newsplusRuntimeConfig) {
+    globalCfg.__newsplusRuntimeConfig = {
+      overrides: {},
+      hydrated: false
+    };
+  }
+  return globalCfg.__newsplusRuntimeConfig;
+}
+function getBootstrapConfigPath() {
+  const custom = process.env["BOOTSTRAP_CONFIG_PATH"]?.trim();
+  if (custom) return path.resolve(process.cwd(), custom);
+  return path.resolve(process.cwd(), "data", ".bootstrap-config.json");
+}
+function getKekFilePath() {
+  return path.join(path.dirname(getBootstrapConfigPath()), ".kek");
+}
+function ensurePrivateDir(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 448 });
+  }
+}
+function getKeyEncryptionKey() {
+  const envKek = process.env["MASTER_ENCRYPTION_KEY"]?.trim();
+  if (envKek) {
+    return derive32ByteKey(envKek);
+  }
+  const kekPath = getKekFilePath();
+  if (fs.existsSync(kekPath)) {
+    const raw = fs.readFileSync(kekPath, "utf8").trim();
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      return Buffer.from(raw, "hex");
+    }
+    if (raw.length >= 16) {
+      return derive32ByteKey(raw);
+    }
+  }
+  const dir = path.dirname(kekPath);
+  ensurePrivateDir(dir);
+  const generated = crypto.randomBytes(32);
+  fs.writeFileSync(kekPath, `${generated.toString("hex")}
+`, { mode: 384 });
+  try {
+    fs.chmodSync(kekPath, 384);
+  } catch {
+  }
+  return generated;
+}
+function derive32ByteKey(raw) {
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, "hex");
+  }
+  const b64 = Buffer.from(trimmed, "base64");
+  if (b64.length === 32) {
+    return b64;
+  }
+  return crypto.createHash("sha256").update(trimmed, "utf8").digest();
+}
+function encryptWithKey(plaintext, key, prefix = "v1") {
+  if (!plaintext) return "";
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${prefix}:${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+function decryptWithKey(ciphertext, key, expectedPrefix = "v1") {
+  if (!ciphertext) return "";
+  const parts = ciphertext.split(":");
+  if (parts.length !== 4 || parts[0] !== expectedPrefix) {
+    throw new Error("Invalid encrypted secret format");
+  }
+  const iv = Buffer.from(parts[1], "base64");
+  const authTag = Buffer.from(parts[2], "base64");
+  const data = Buffer.from(parts[3], "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+  return decrypted.toString("utf8");
+}
+function readBootstrapConfig() {
+  const cfgPath = getBootstrapConfigPath();
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function isEnvPlaceholder(val, placeholders = []) {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return !trimmed || placeholders.includes(trimmed);
+}
+function setRuntimeOverride(key, entry) {
+  const state = getState();
+  if (!entry) {
+    delete state.overrides[key];
+  } else {
+    state.overrides[key] = entry;
+  }
+}
+function getRuntimeOverride(key) {
+  return getState().overrides[key];
+}
+function clearAllRuntimeOverrides() {
+  const state = getState();
+  state.overrides = {};
+  state.hydrated = false;
+  state.activeSqlitePath = void 0;
+  state.ephemeralEncKey = void 0;
+  state.ephemeralSessionSecret = void 0;
+}
+function markRuntimeCacheHydrated(value) {
+  getState().hydrated = value;
+}
+function isRuntimeCacheHydrated() {
+  return getState().hydrated;
+}
+function setActiveSqlitePath(resolvedPath) {
+  getState().activeSqlitePath = resolvedPath;
+}
+function getActiveSqlitePath() {
+  return getState().activeSqlitePath;
+}
+function getConfiguredSqlitePath() {
+  const bootstrap = readBootstrapConfig();
+  if (bootstrap.sqlitePath && bootstrap.sqlitePath.trim()) {
+    return {
+      value: bootstrap.sqlitePath.trim(),
+      source: "admin",
+      updatedAt: bootstrap.sqlitePathUpdatedAt ?? null,
+      updatedBy: bootstrap.sqlitePathUpdatedBy ?? ""
+    };
+  }
+  const envVal = process.env["SQLITE_PATH"]?.trim();
+  if (envVal) {
+    return { value: envVal, source: "env", updatedAt: null, updatedBy: "" };
+  }
+  return {
+    value: "./data/newsplus_publisher.db",
+    source: "default",
+    updatedAt: null,
+    updatedBy: ""
+  };
+}
+function resolveSettingValue(key, placeholders = [], defaultValue = "") {
+  if (key === "SQLITE_PATH") {
+    return getConfiguredSqlitePath();
+  }
+  if (key === "TOKEN_ENCRYPTION_KEY") {
+    const bootstrap = readBootstrapConfig();
+    if (bootstrap.wrappedTokenEncryptionKey) {
+      const kek = getKeyEncryptionKey();
+      const plain = decryptWithKey(bootstrap.wrappedTokenEncryptionKey, kek, "kek1");
+      return {
+        value: plain,
+        source: "admin",
+        updatedAt: bootstrap.tokenKeyUpdatedAt ?? null,
+        updatedBy: bootstrap.tokenKeyUpdatedBy ?? ""
+      };
+    }
+    const envRaw2 = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
+    if (envRaw2) {
+      return { value: envRaw2, source: "env", updatedAt: null, updatedBy: "" };
+    }
+    return { value: "", source: "default", updatedAt: null, updatedBy: "" };
+  }
+  const override = getRuntimeOverride(key);
+  if (override && override.value) {
+    return override;
+  }
+  const envRaw = process.env[key]?.trim();
+  if (!isEnvPlaceholder(envRaw, placeholders)) {
+    return { value: envRaw, source: "env", updatedAt: null, updatedBy: "" };
+  }
+  return {
+    value: defaultValue,
+    source: defaultValue ? "default" : "unset",
+    updatedAt: null,
+    updatedBy: ""
+  };
+}
+function getEffectiveLinkedInCredentials() {
+  return {
+    clientId: resolveSettingValue("LINKEDIN_CLIENT_ID").value,
+    clientSecret: resolveSettingValue("LINKEDIN_CLIENT_SECRET").value
+  };
+}
+function getEffectiveLinkedInApiVersionRaw() {
+  return resolveSettingValue("LINKEDIN_API_VERSION", [], "202611").value;
+}
+function getEffectiveSessionSecret() {
+  const res = resolveSettingValue("SESSION_SECRET");
+  if (res.value && res.value.length >= 16) return res.value;
+  const state = getState();
+  if (!state.ephemeralSessionSecret) {
+    state.ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return state.ephemeralSessionSecret;
+}
+function getEffectiveEncryptionKeyBuffer() {
+  const res = resolveSettingValue("TOKEN_ENCRYPTION_KEY");
+  if (res.value) {
+    return derive32ByteKey(res.value);
+  }
+  const state = getState();
+  if (!state.ephemeralEncKey) {
+    state.ephemeralEncKey = crypto.scryptSync(
+      getEffectiveSessionSecret(),
+      "newsplus-social-publisher-token-salt",
+      32
+    );
+  }
+  return state.ephemeralEncKey;
+}
+function getEffectiveGeminiApiKey() {
+  return resolveSettingValue("GEMINI_API_KEY", ["MY_GEMINI_API_KEY"]).value;
+}
+function getEffectiveNewsPlusBaseUrl() {
+  const val = resolveSettingValue("NEWSPLUS_API_BASE", [], "https://newsplus.ink").value;
+  return (val || "https://newsplus.ink").replace(/\/+$/, "");
+}
+
+// server/db.ts
 function toPgPlaceholders(sql) {
   let index = 0;
   let inSingleQuote = false;
@@ -38,9 +271,9 @@ var SqliteDbClient = class _SqliteDbClient {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
   static async open(filePath) {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    const dir = path2.dirname(filePath);
+    if (!fs2.existsSync(dir)) {
+      fs2.mkdirSync(dir, { recursive: true });
     }
     let sqliteMod;
     try {
@@ -103,13 +336,13 @@ var PostgresDbClient = class {
 };
 var globalDb = globalThis;
 async function runMigrations(db) {
-  const dir = path.resolve(
+  const dir = path2.resolve(
     process.cwd(),
     "migrations",
     db.dialect === "postgres" ? "postgres" : "sqlite"
   );
-  if (!fs.existsSync(dir)) return;
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  if (!fs2.existsSync(dir)) return;
+  const files = fs2.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
   if (db.dialect === "postgres") {
     await db.exec(
       `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`
@@ -125,7 +358,7 @@ async function runMigrations(db) {
       [file]
     );
     if (existing) continue;
-    const sql = fs.readFileSync(path.join(dir, file), "utf8");
+    const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
     await db.exec("BEGIN");
     try {
       await db.exec(sql);
@@ -160,9 +393,16 @@ async function getDb() {
   if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
   globalDb.__newsplusDbInit = (async () => {
     const pgUrl = process.env["DATABASE_URL"]?.trim();
-    const client = pgUrl ? new PostgresDbClient(pgUrl) : await SqliteDbClient.open(
-      path.resolve(process.cwd(), process.env["SQLITE_PATH"] || "./data/newsplus_publisher.db")
-    );
+    let client;
+    if (pgUrl) {
+      client = new PostgresDbClient(pgUrl);
+      setActiveSqlitePath(void 0);
+    } else {
+      const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
+      const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
+      client = await SqliteDbClient.open(resolvedSqlitePath);
+      setActiveSqlitePath(resolvedSqlitePath);
+    }
     await runMigrations(client);
     globalDb.__newsplusDb = client;
     return client;
@@ -175,24 +415,26 @@ async function closeDb() {
     globalDb.__newsplusDb = void 0;
   }
   globalDb.__newsplusDbInit = void 0;
+  setActiveSqlitePath(void 0);
 }
 
 // server/newsplus.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 
 // server/ai.ts
-import { GoogleGenAI, Type } from "@google/genai";
-var MODEL_NAME = "gemini-4-hydrogen";
-function getAiClient() {
-  const apiKey = process.env["GEMINI_API_KEY"]?.trim();
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+var GEMINI_MODEL_NAME = "gemini-4-hydrogen";
+function getAiClient(overrideApiKey) {
+  const apiKey = (overrideApiKey !== void 0 ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or .env to use AI Content Studio."
+      "GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio."
     );
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 1e4,
       headers: {
         "User-Agent": "aistudio-build"
       }
@@ -215,7 +457,7 @@ async function generateLinkedInDraftFromArticle(input) {
     `- Provide 3-5 relevant LinkedIn hashtags separately in the hashtags array.`
   ].join("\n");
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction: "You are a senior digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write crisp, factual, high-signal LinkedIn posts without hype or hallucinated claims.",
@@ -307,58 +549,12 @@ function validateApprovalForPublish(post, settings) {
 }
 
 // server/security.ts
-import crypto from "node:crypto";
-var globalSec = globalThis;
-function getSessionSecret() {
-  const configured = process.env["SESSION_SECRET"]?.trim();
-  if (configured && configured.length >= 16) return configured;
-  if (!globalSec.__ephemeralSessionSecret) {
-    globalSec.__ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
-  }
-  return globalSec.__ephemeralSessionSecret;
-}
-function getEncryptionKey() {
-  const raw = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
-  if (raw) {
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
-      return Buffer.from(raw, "hex");
-    }
-    const b64 = Buffer.from(raw, "base64");
-    if (b64.length === 32) return b64;
-    return crypto.createHash("sha256").update(raw, "utf8").digest();
-  }
-  if (!globalSec.__ephemeralEncKey) {
-    globalSec.__ephemeralEncKey = crypto.scryptSync(
-      getSessionSecret(),
-      "newsplus-social-publisher-token-salt",
-      32
-    );
-  }
-  return globalSec.__ephemeralEncKey;
-}
+import crypto2 from "node:crypto";
 function encryptSecret(plaintext) {
-  if (!plaintext) return "";
-  const key = getEncryptionKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return `v1:${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
+  return encryptWithKey(plaintext, getEffectiveEncryptionKeyBuffer(), "v1");
 }
 function decryptSecret(ciphertext) {
-  if (!ciphertext) return "";
-  const parts = ciphertext.split(":");
-  if (parts.length !== 4 || parts[0] !== "v1") {
-    throw new Error("Invalid encrypted token format");
-  }
-  const key = getEncryptionKey();
-  const iv = Buffer.from(parts[1], "base64");
-  const authTag = Buffer.from(parts[2], "base64");
-  const data = Buffer.from(parts[3], "base64");
-  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-  return decrypted.toString("utf8");
+  return decryptWithKey(ciphertext, getEffectiveEncryptionKeyBuffer(), "v1");
 }
 function isPrivateOrLoopbackIp(hostname) {
   const lower = hostname.toLowerCase();
@@ -392,7 +588,7 @@ async function recordAuditLog(entry) {
       `INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, details, ip_address)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        crypto.randomUUID(),
+        crypto2.randomUUID(),
         entry.actorId ?? "",
         entry.actorEmail ?? "",
         entry.action,
@@ -409,7 +605,7 @@ async function recordAuditLog(entry) {
 
 // server/newsplus.ts
 function getNewsPlusBaseUrl() {
-  return (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
+  return getEffectiveNewsPlusBaseUrl();
 }
 function decodeHtmlEntities(input) {
   return input.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10))).replace(/\s+/g, " ").trim();
@@ -471,7 +667,7 @@ async function syncNewsPlusArticles(limit = 25) {
            category, region, publisher_name, published_at, fetched_at, status
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
         [
-          crypto2.randomUUID(),
+          crypto3.randomUUID(),
           raw.id,
           cleanTitle,
           articleUrl,
@@ -542,8 +738,8 @@ Read full coverage on News+: ${article.article_url}`;
     );
     targetAccountId = defaultAcc?.id ?? null;
   }
-  const postId = crypto2.randomUUID();
-  const idempotencyKey = `article-${article.external_id}-${crypto2.randomBytes(6).toString("hex")}`;
+  const postId = crypto3.randomUUID();
+  const idempotencyKey = `article-${article.external_id}-${crypto3.randomBytes(6).toString("hex")}`;
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
     `INSERT INTO posts (
@@ -583,10 +779,10 @@ Read full coverage on News+: ${article.article_url}`;
 }
 
 // server/publisher.ts
-import crypto3 from "node:crypto";
-import fs2 from "node:fs";
+import crypto4 from "node:crypto";
+import fs3 from "node:fs";
 import os from "node:os";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // server/oauthHelpers.ts
 var STATE_TTL_MS = 10 * 60 * 1e3;
@@ -646,12 +842,11 @@ function validateLinkedInApiVersion(rawVersion, referenceDate = /* @__PURE__ */ 
   };
 }
 function getLinkedInApiVersion() {
-  const check = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  const check = validateLinkedInApiVersion(getEffectiveLinkedInApiVersionRaw());
   return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 async function refreshLinkedInToken(refreshToken) {
-  const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim() || "";
-  const clientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim() || "";
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   if (!clientId || !clientSecret) {
     throw new Error("LinkedIn client credentials are not configured.");
   }
@@ -848,12 +1043,12 @@ async function publishToLinkedInPostsApi(input) {
 }
 
 // server/publisher.ts
-var UPLOADS_DIR = path2.resolve(process.cwd(), "data", "uploads");
+var UPLOADS_DIR = path3.resolve(process.cwd(), "data", "uploads");
 var DEFAULT_PUBLISH_LEASE_MS = 12e4;
 var PUBLISH_HEARTBEAT_INTERVAL_MS = 3e4;
 function getUploadsDir() {
-  if (!fs2.existsSync(UPLOADS_DIR)) {
-    fs2.mkdirSync(UPLOADS_DIR, { recursive: true });
+  if (!fs3.existsSync(UPLOADS_DIR)) {
+    fs3.mkdirSync(UPLOADS_DIR, { recursive: true });
   }
   return UPLOADS_DIR;
 }
@@ -879,12 +1074,12 @@ function loadLocalUploadBuffer(mediaUrl) {
   const filename = mediaUrl.slice(prefix.length);
   if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
   const baseDir = getUploadsDir();
-  const resolved = path2.resolve(baseDir, filename);
-  if (!resolved.startsWith(baseDir + path2.sep) || !fs2.existsSync(resolved)) {
+  const resolved = path3.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path3.sep) || !fs3.existsSync(resolved)) {
     return null;
   }
-  const buffer = fs2.readFileSync(resolved);
-  const ext = path2.extname(filename).toLowerCase();
+  const buffer = fs3.readFileSync(resolved);
+  const ext = path3.extname(filename).toLowerCase();
   const mimeType = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : "image/jpeg";
   return { buffer, mimeType };
 }
@@ -930,7 +1125,7 @@ async function executePublishPost(postId, actor, options = {}) {
       error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
     };
   }
-  const lockToken = crypto3.randomUUID();
+  const lockToken = crypto4.randomUUID();
   const lockOwner = `${os.hostname()}:${process.pid}`;
   const acquiredAt = /* @__PURE__ */ new Date();
   const lockRes = await db.run(
@@ -1098,7 +1293,7 @@ async function executePublishPost(postId, actor, options = {}) {
          approved_by, published_at, created_at
        ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
       [
-        crypto3.randomUUID(),
+        crypto4.randomUUID(),
         post.id,
         account.id,
         account.display_name,
@@ -1151,7 +1346,7 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
        approved_by, published_at, created_at
      ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
     [
-      crypto3.randomUUID(),
+      crypto4.randomUUID(),
       post.id,
       account.id,
       account.display_name,
@@ -1174,6 +1369,199 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
   });
 }
 
+// server/settingsStore.ts
+var ENCRYPTED_DB_SECRET_KEYS = /* @__PURE__ */ new Set([
+  "LINKEDIN_CLIENT_SECRET",
+  "GEMINI_API_KEY",
+  "SESSION_SECRET"
+]);
+var ADMIN_SETTINGS_CATALOG = [
+  {
+    key: "APP_URL",
+    label: "Application URL (APP_URL)",
+    description: "Canonical origin used for LinkedIn OAuth redirect callbacks (<APP_URL>/auth/callback) and CSRF origin checks.",
+    group: "runtime",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true,
+    placeholders: ["MY_APP_URL"]
+  },
+  {
+    key: "SQLITE_PATH",
+    label: "SQLite Database Path (SQLITE_PATH)",
+    description: "Filesystem location for the local SQLite database file (when DATABASE_URL is not set). Changes require an application restart.",
+    group: "runtime",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: true,
+    requiresConfirmation: true,
+    defaultValue: "./data/newsplus_publisher.db"
+  },
+  {
+    key: "LINKEDIN_CLIENT_ID",
+    label: "LinkedIn App Client ID (LINKEDIN_CLIENT_ID)",
+    description: "OAuth 2.0 Client ID from your Rebero / News+ app in the LinkedIn Developer Portal.",
+    group: "linkedin",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "LINKEDIN_CLIENT_SECRET",
+    label: "LinkedIn App Client Secret (LINKEDIN_CLIENT_SECRET)",
+    description: "OAuth 2.0 Client Secret encrypted at rest using AES-256-GCM. Never exposed back to the browser.",
+    group: "linkedin",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "LINKEDIN_API_VERSION",
+    label: "LinkedIn API Version (LINKEDIN_API_VERSION)",
+    description: "Monthly YYYYMM version header sent to /rest/posts and /rest/images (validated against LinkedIn 12-month lifecycle).",
+    group: "linkedin",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: DEFAULT_LINKEDIN_API_VERSION
+  },
+  {
+    key: "SESSION_SECRET",
+    label: "Session Signing Secret (SESSION_SECRET)",
+    description: "HMAC signing key (32+ characters) for session cookies. Rotating immediately invalidates previous active sessions.",
+    group: "security",
+    isSecret: true,
+    canGenerate: true,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true
+  },
+  {
+    key: "TOKEN_ENCRYPTION_KEY",
+    label: "Token Encryption Key \u2014 DEK (TOKEN_ENCRYPTION_KEY)",
+    description: "32-byte AES-256-GCM key protecting LinkedIn OAuth tokens and stored secrets. Wrapped independently by a persistent KEK and atomically re-encrypted during rotation.",
+    group: "security",
+    isSecret: true,
+    canGenerate: true,
+    canReset: false,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true
+  },
+  {
+    key: "GEMINI_API_KEY",
+    label: "Gemini API Key (GEMINI_API_KEY)",
+    description: "Server-side Google Gemini API key powering AI Content Studio drafting, rewriting, and hashtag generation.",
+    group: "services",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    placeholders: ["MY_GEMINI_API_KEY"]
+  },
+  {
+    key: "NEWSPLUS_API_BASE",
+    label: "News+ API Endpoint (NEWSPLUS_API_BASE)",
+    description: "Base URL for syncing News+ articles (/api/articles) and generating canonical article links.",
+    group: "services",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: "https://newsplus.ink"
+  },
+  {
+    key: "ADMIN_EMAIL",
+    label: "Primary Administrator Email (ADMIN_EMAIL)",
+    description: "Primary administrator email identity used for workspace login and governance approvals.",
+    group: "admin_access",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: "reberoedu@gmail.com"
+  },
+  {
+    key: "ADMIN_PASSCODE",
+    label: "Administrator Passcode (ADMIN_PASSCODE)",
+    description: "Primary administrator login passcode stored exclusively as a salted scrypt hash. Never stored or displayed in plaintext.",
+    group: "admin_access",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  }
+];
+var CATALOG_BY_KEY = new Map(
+  ADMIN_SETTINGS_CATALOG.map((m) => [m.key, m])
+);
+function isValidAdminSettingKey(key) {
+  return CATALOG_BY_KEY.has(key);
+}
+async function hydrateRuntimeConfigCache() {
+  const db = await getDb();
+  const rows = await db.query("SELECT key, value, is_secret, source, updated_by, updated_at FROM system_settings");
+  const prevActiveSqlitePath = getActiveSqlitePath();
+  clearAllRuntimeOverrides();
+  if (prevActiveSqlitePath) {
+    setActiveSqlitePath(prevActiveSqlitePath);
+  }
+  const encKey = getEffectiveEncryptionKeyBuffer();
+  for (const row of rows) {
+    if (!isValidAdminSettingKey(row.key)) continue;
+    if (row.key === "TOKEN_ENCRYPTION_KEY" || row.key === "SQLITE_PATH") {
+      continue;
+    }
+    if (row.key === "ADMIN_PASSCODE") {
+      if (row.value && row.value.startsWith("scrypt:")) {
+        setRuntimeOverride("ADMIN_PASSCODE", {
+          value: row.value,
+          source: "admin",
+          updatedAt: row.updated_at || null,
+          updatedBy: row.updated_by || ""
+        });
+      }
+      continue;
+    }
+    if (ENCRYPTED_DB_SECRET_KEYS.has(row.key)) {
+      if (!row.value) continue;
+      try {
+        const plain = decryptWithKey(row.value, encKey, "v1");
+        setRuntimeOverride(row.key, {
+          value: plain,
+          source: "admin",
+          updatedAt: row.updated_at || null,
+          updatedBy: row.updated_by || ""
+        });
+      } catch {
+        console.warn(
+          `[News+ Social Publisher] Could not decrypt stored admin setting ${row.key} with active DEK.`
+        );
+      }
+      continue;
+    }
+    setRuntimeOverride(row.key, {
+      value: row.value,
+      source: "admin",
+      updatedAt: row.updated_at || null,
+      updatedBy: row.updated_by || ""
+    });
+  }
+  markRuntimeCacheHydrated(true);
+}
+
 // server/worker.ts
 var globalWorker = globalThis;
 async function runWorkerTick() {
@@ -1187,6 +1575,9 @@ async function runWorkerTick() {
   let recoveredLocks = 0;
   try {
     const db = await getDb();
+    if (!isRuntimeCacheHydrated()) {
+      await hydrateRuntimeConfigCache();
+    }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
     await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
@@ -1260,7 +1651,7 @@ async function runWorkerTick() {
                 articleId: art.id,
                 actorId: "system-worker",
                 actorEmail: "automation@newsplus.ink",
-                useAi: Boolean(process.env["GEMINI_API_KEY"] && process.env["GEMINI_API_KEY"] !== "MY_GEMINI_API_KEY")
+                useAi: Boolean(getEffectiveGeminiApiKey())
               });
             }
           }

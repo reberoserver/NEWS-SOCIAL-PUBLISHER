@@ -1,29 +1,385 @@
 // server.ts
 import "dotenv/config";
-import crypto5 from "node:crypto";
-import fs3 from "node:fs";
-import path3 from "node:path";
+import crypto7 from "node:crypto";
+import fs5 from "node:fs";
+import path6 from "node:path";
 import cookieParser from "cookie-parser";
 import express from "express";
 
 // server/ai.ts
-import { GoogleGenAI, Type } from "@google/genai";
-var MODEL_NAME = "gemini-4-hydrogen";
-function getAiClient() {
-  const apiKey = process.env["GEMINI_API_KEY"]?.trim();
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+
+// server/runtimeConfig.ts
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+var globalCfg = globalThis;
+function getState() {
+  if (!globalCfg.__newsplusRuntimeConfig) {
+    globalCfg.__newsplusRuntimeConfig = {
+      overrides: {},
+      hydrated: false
+    };
+  }
+  return globalCfg.__newsplusRuntimeConfig;
+}
+function getBootstrapConfigPath() {
+  const custom = process.env["BOOTSTRAP_CONFIG_PATH"]?.trim();
+  if (custom) return path.resolve(process.cwd(), custom);
+  return path.resolve(process.cwd(), "data", ".bootstrap-config.json");
+}
+function getKekFilePath() {
+  return path.join(path.dirname(getBootstrapConfigPath()), ".kek");
+}
+function ensurePrivateDir(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 448 });
+  }
+}
+function getKeyEncryptionKey() {
+  const envKek = process.env["MASTER_ENCRYPTION_KEY"]?.trim();
+  if (envKek) {
+    return derive32ByteKey(envKek);
+  }
+  const kekPath = getKekFilePath();
+  if (fs.existsSync(kekPath)) {
+    const raw = fs.readFileSync(kekPath, "utf8").trim();
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      return Buffer.from(raw, "hex");
+    }
+    if (raw.length >= 16) {
+      return derive32ByteKey(raw);
+    }
+  }
+  const dir = path.dirname(kekPath);
+  ensurePrivateDir(dir);
+  const generated = crypto.randomBytes(32);
+  fs.writeFileSync(kekPath, `${generated.toString("hex")}
+`, { mode: 384 });
+  try {
+    fs.chmodSync(kekPath, 384);
+  } catch {
+  }
+  return generated;
+}
+function derive32ByteKey(raw) {
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, "hex");
+  }
+  const b64 = Buffer.from(trimmed, "base64");
+  if (b64.length === 32) {
+    return b64;
+  }
+  return crypto.createHash("sha256").update(trimmed, "utf8").digest();
+}
+function isStrongEncryptionKeyFormat(raw) {
+  const trimmed = raw.trim();
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) return true;
+  if (Buffer.from(trimmed, "base64").length === 32 && trimmed.length >= 43) return true;
+  return trimmed.length >= 32;
+}
+function encryptWithKey(plaintext, key, prefix = "v1") {
+  if (!plaintext) return "";
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${prefix}:${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+function decryptWithKey(ciphertext, key, expectedPrefix = "v1") {
+  if (!ciphertext) return "";
+  const parts = ciphertext.split(":");
+  if (parts.length !== 4 || parts[0] !== expectedPrefix) {
+    throw new Error("Invalid encrypted secret format");
+  }
+  const iv = Buffer.from(parts[1], "base64");
+  const authTag = Buffer.from(parts[2], "base64");
+  const data = Buffer.from(parts[3], "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+  return decrypted.toString("utf8");
+}
+function readBootstrapConfig() {
+  const cfgPath = getBootstrapConfigPath();
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function writeBootstrapConfig(data) {
+  const cfgPath = getBootstrapConfigPath();
+  const dir = path.dirname(cfgPath);
+  ensurePrivateDir(dir);
+  const tmpPath = `${cfgPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}
+`, { mode: 384 });
+  fs.renameSync(tmpPath, cfgPath);
+  try {
+    fs.chmodSync(cfgPath, 384);
+  } catch {
+  }
+}
+function maskSecretValue(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= 4) return "\u2022\u2022\u2022\u2022";
+  return `\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`;
+}
+function computeKeyFingerprint(keyBuf) {
+  return crypto.createHash("sha256").update(keyBuf).digest("hex").slice(0, 12);
+}
+function isEnvPlaceholder(val, placeholders = []) {
+  if (!val) return true;
+  const trimmed = val.trim();
+  return !trimmed || placeholders.includes(trimmed);
+}
+function setRuntimeOverride(key, entry) {
+  const state = getState();
+  if (!entry) {
+    delete state.overrides[key];
+  } else {
+    state.overrides[key] = entry;
+  }
+}
+function getRuntimeOverride(key) {
+  return getState().overrides[key];
+}
+function clearAllRuntimeOverrides() {
+  const state = getState();
+  state.overrides = {};
+  state.hydrated = false;
+  state.activeSqlitePath = void 0;
+  state.ephemeralEncKey = void 0;
+  state.ephemeralSessionSecret = void 0;
+}
+function markRuntimeCacheHydrated(value) {
+  getState().hydrated = value;
+}
+function isRuntimeCacheHydrated() {
+  return getState().hydrated;
+}
+function setActiveSqlitePath(resolvedPath) {
+  getState().activeSqlitePath = resolvedPath;
+}
+function getActiveSqlitePath() {
+  return getState().activeSqlitePath;
+}
+function getConfiguredSqlitePath() {
+  const bootstrap = readBootstrapConfig();
+  if (bootstrap.sqlitePath && bootstrap.sqlitePath.trim()) {
+    return {
+      value: bootstrap.sqlitePath.trim(),
+      source: "admin",
+      updatedAt: bootstrap.sqlitePathUpdatedAt ?? null,
+      updatedBy: bootstrap.sqlitePathUpdatedBy ?? ""
+    };
+  }
+  const envVal = process.env["SQLITE_PATH"]?.trim();
+  if (envVal) {
+    return { value: envVal, source: "env", updatedAt: null, updatedBy: "" };
+  }
+  return {
+    value: "./data/newsplus_publisher.db",
+    source: "default",
+    updatedAt: null,
+    updatedBy: ""
+  };
+}
+function resolveSettingValue(key, placeholders = [], defaultValue = "") {
+  if (key === "SQLITE_PATH") {
+    return getConfiguredSqlitePath();
+  }
+  if (key === "TOKEN_ENCRYPTION_KEY") {
+    const bootstrap = readBootstrapConfig();
+    if (bootstrap.wrappedTokenEncryptionKey) {
+      const kek = getKeyEncryptionKey();
+      const plain = decryptWithKey(bootstrap.wrappedTokenEncryptionKey, kek, "kek1");
+      return {
+        value: plain,
+        source: "admin",
+        updatedAt: bootstrap.tokenKeyUpdatedAt ?? null,
+        updatedBy: bootstrap.tokenKeyUpdatedBy ?? ""
+      };
+    }
+    const envRaw2 = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
+    if (envRaw2) {
+      return { value: envRaw2, source: "env", updatedAt: null, updatedBy: "" };
+    }
+    return { value: "", source: "default", updatedAt: null, updatedBy: "" };
+  }
+  const override = getRuntimeOverride(key);
+  if (override && override.value) {
+    return override;
+  }
+  const envRaw = process.env[key]?.trim();
+  if (!isEnvPlaceholder(envRaw, placeholders)) {
+    return { value: envRaw, source: "env", updatedAt: null, updatedBy: "" };
+  }
+  return {
+    value: defaultValue,
+    source: defaultValue ? "default" : "unset",
+    updatedAt: null,
+    updatedBy: ""
+  };
+}
+function getEffectiveAppUrl() {
+  const res = resolveSettingValue("APP_URL", ["MY_APP_URL"]);
+  if (res.value) {
+    return res.value.replace(/\/+$/, "");
+  }
+  return `http://localhost:${process.env["PORT"] || "3000"}`;
+}
+function getEffectiveLinkedInCredentials() {
+  return {
+    clientId: resolveSettingValue("LINKEDIN_CLIENT_ID").value,
+    clientSecret: resolveSettingValue("LINKEDIN_CLIENT_SECRET").value
+  };
+}
+function getEffectiveLinkedInApiVersionRaw() {
+  return resolveSettingValue("LINKEDIN_API_VERSION", [], "202611").value;
+}
+function getEffectiveSessionSecret() {
+  const res = resolveSettingValue("SESSION_SECRET");
+  if (res.value && res.value.length >= 16) return res.value;
+  const state = getState();
+  if (!state.ephemeralSessionSecret) {
+    state.ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return state.ephemeralSessionSecret;
+}
+function getEffectiveEncryptionKeyBuffer() {
+  const res = resolveSettingValue("TOKEN_ENCRYPTION_KEY");
+  if (res.value) {
+    return derive32ByteKey(res.value);
+  }
+  const state = getState();
+  if (!state.ephemeralEncKey) {
+    state.ephemeralEncKey = crypto.scryptSync(
+      getEffectiveSessionSecret(),
+      "newsplus-social-publisher-token-salt",
+      32
+    );
+  }
+  return state.ephemeralEncKey;
+}
+function getEffectiveGeminiApiKey() {
+  return resolveSettingValue("GEMINI_API_KEY", ["MY_GEMINI_API_KEY"]).value;
+}
+function getEffectiveNewsPlusBaseUrl() {
+  const val = resolveSettingValue("NEWSPLUS_API_BASE", [], "https://newsplus.ink").value;
+  return (val || "https://newsplus.ink").replace(/\/+$/, "");
+}
+function getEffectiveAdminEmail() {
+  return resolveSettingValue("ADMIN_EMAIL", [], "reberoedu@gmail.com").value.toLowerCase();
+}
+function getEffectiveAdminPasscodeStatus() {
+  const override = getRuntimeOverride("ADMIN_PASSCODE");
+  if (override && override.value) {
+    return {
+      source: "admin",
+      hash: override.value,
+      updatedAt: override.updatedAt,
+      updatedBy: override.updatedBy
+    };
+  }
+  const envPlain = process.env["ADMIN_PASSCODE"]?.trim();
+  if (envPlain) {
+    return { source: "env", envPlain, updatedAt: null, updatedBy: "" };
+  }
+  return { source: "unset", updatedAt: null, updatedBy: "" };
+}
+function wrapTokenEncryptionKeyWithKek(plainKeyRaw, actorEmail) {
+  const kek = getKeyEncryptionKey();
+  const keyBuf = derive32ByteKey(plainKeyRaw);
+  const existing = readBootstrapConfig();
+  const updated = {
+    ...existing,
+    wrappedTokenEncryptionKey: encryptWithKey(plainKeyRaw, kek, "kek1"),
+    tokenKeyId: computeKeyFingerprint(keyBuf),
+    tokenKeyMask: maskSecretValue(plainKeyRaw),
+    tokenKeyUpdatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    tokenKeyUpdatedBy: actorEmail
+  };
+  writeBootstrapConfig(updated);
+  return updated;
+}
+function stageSqlitePathInBootstrap(targetPath, actorEmail) {
+  const existing = readBootstrapConfig();
+  const updated = {
+    ...existing,
+    sqlitePath: targetPath,
+    sqlitePathUpdatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    sqlitePathUpdatedBy: actorEmail
+  };
+  writeBootstrapConfig(updated);
+  return updated;
+}
+function clearStagedSqlitePathInBootstrap() {
+  const existing = readBootstrapConfig();
+  const updated = { ...existing };
+  delete updated.sqlitePath;
+  delete updated.sqlitePathUpdatedAt;
+  delete updated.sqlitePathUpdatedBy;
+  writeBootstrapConfig(updated);
+  return updated;
+}
+
+// server/ai.ts
+var GEMINI_MODEL_NAME = "gemini-4-hydrogen";
+function getAiClient(overrideApiKey) {
+  const apiKey = (overrideApiKey !== void 0 ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     throw new Error(
-      "GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or .env to use AI Content Studio."
+      "GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio."
     );
   }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      timeout: 1e4,
       headers: {
         "User-Agent": "aistudio-build"
       }
     }
   });
+}
+async function pingGeminiConnection(overrideApiKey) {
+  const ai = getAiClient(overrideApiKey);
+  const start = Date.now();
+  const timeoutMs = 12e3;
+  let timer;
+  const response = await Promise.race([
+    ai.models.generateContent({
+      model: GEMINI_MODEL_NAME,
+      contents: "Reply with OK",
+      config: {
+        systemInstruction: "Reply with exactly OK.",
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+      }
+    }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Gemini API request timed out after ${timeoutMs / 1e3}s.`));
+      }, timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  const latencyMs = Date.now() - start;
+  const reply = (response.text ?? "").trim();
+  if (!reply) {
+    throw new Error("Gemini API responded without text content.");
+  }
+  return {
+    model: GEMINI_MODEL_NAME,
+    reply,
+    latencyMs
+  };
 }
 async function generateLinkedInDraftFromArticle(input) {
   const ai = getAiClient();
@@ -41,7 +397,7 @@ async function generateLinkedInDraftFromArticle(input) {
     `- Provide 3-5 relevant LinkedIn hashtags separately in the hashtags array.`
   ].join("\n");
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction: "You are a senior digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write crisp, factual, high-signal LinkedIn posts without hype or hallucinated claims.",
@@ -82,7 +438,7 @@ async function generateTopicLinkedInPost(input) {
     input.includeUrl ? `Include this link naturally: ${input.includeUrl}` : ""
   ].filter(Boolean).join("\n");
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction: "You are a senior LinkedIn editorial writer for Rebero Incorporated Tech Ltd. Produce clear, scannable, human-sounding posts under 1,800 characters.",
@@ -118,7 +474,7 @@ async function transformPostContent(input) {
     hashtags: "Keep the post text unchanged and generate 4 to 6 high-signal, relevant LinkedIn hashtags."
   };
   const response = await ai.models.generateContent({
-    model: MODEL_NAME,
+    model: GEMINI_MODEL_NAME,
     contents: `${instructionMap[input.mode]}
 
 Original Post:
@@ -146,12 +502,15 @@ ${input.content}`,
   };
 }
 
+// server/config.ts
+import path3 from "node:path";
+
 // server/oauthHelpers.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 
 // server/db.ts
-import fs from "node:fs";
-import path from "node:path";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import { Pool } from "pg";
 function toPgPlaceholders(sql) {
   let index = 0;
@@ -186,9 +545,9 @@ var SqliteDbClient = class _SqliteDbClient {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
   static async open(filePath) {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    const dir = path2.dirname(filePath);
+    if (!fs2.existsSync(dir)) {
+      fs2.mkdirSync(dir, { recursive: true });
     }
     let sqliteMod;
     try {
@@ -251,13 +610,13 @@ var PostgresDbClient = class {
 };
 var globalDb = globalThis;
 async function runMigrations(db) {
-  const dir = path.resolve(
+  const dir = path2.resolve(
     process.cwd(),
     "migrations",
     db.dialect === "postgres" ? "postgres" : "sqlite"
   );
-  if (!fs.existsSync(dir)) return;
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  if (!fs2.existsSync(dir)) return;
+  const files = fs2.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
   if (db.dialect === "postgres") {
     await db.exec(
       `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`
@@ -273,7 +632,7 @@ async function runMigrations(db) {
       [file]
     );
     if (existing) continue;
-    const sql = fs.readFileSync(path.join(dir, file), "utf8");
+    const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
     await db.exec("BEGIN");
     try {
       await db.exec(sql);
@@ -308,9 +667,16 @@ async function getDb() {
   if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
   globalDb.__newsplusDbInit = (async () => {
     const pgUrl = process.env["DATABASE_URL"]?.trim();
-    const client = pgUrl ? new PostgresDbClient(pgUrl) : await SqliteDbClient.open(
-      path.resolve(process.cwd(), process.env["SQLITE_PATH"] || "./data/newsplus_publisher.db")
-    );
+    let client;
+    if (pgUrl) {
+      client = new PostgresDbClient(pgUrl);
+      setActiveSqlitePath(void 0);
+    } else {
+      const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
+      const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
+      client = await SqliteDbClient.open(resolvedSqlitePath);
+      setActiveSqlitePath(resolvedSqlitePath);
+    }
     await runMigrations(client);
     globalDb.__newsplusDb = client;
     return client;
@@ -323,66 +689,25 @@ async function closeDb() {
     globalDb.__newsplusDb = void 0;
   }
   globalDb.__newsplusDbInit = void 0;
+  setActiveSqlitePath(void 0);
 }
 
 // server/security.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 var globalSec = globalThis;
 function getSessionSecret() {
-  const configured = process.env["SESSION_SECRET"]?.trim();
-  if (configured && configured.length >= 16) return configured;
-  if (!globalSec.__ephemeralSessionSecret) {
-    globalSec.__ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
-  }
-  return globalSec.__ephemeralSessionSecret;
-}
-function getEncryptionKey() {
-  const raw = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
-  if (raw) {
-    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
-      return Buffer.from(raw, "hex");
-    }
-    const b64 = Buffer.from(raw, "base64");
-    if (b64.length === 32) return b64;
-    return crypto.createHash("sha256").update(raw, "utf8").digest();
-  }
-  if (!globalSec.__ephemeralEncKey) {
-    globalSec.__ephemeralEncKey = crypto.scryptSync(
-      getSessionSecret(),
-      "newsplus-social-publisher-token-salt",
-      32
-    );
-  }
-  return globalSec.__ephemeralEncKey;
+  return getEffectiveSessionSecret();
 }
 function encryptSecret(plaintext) {
-  if (!plaintext) return "";
-  const key = getEncryptionKey();
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
-  const authTag = cipher.getAuthTag();
-  return `v1:${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
+  return encryptWithKey(plaintext, getEffectiveEncryptionKeyBuffer(), "v1");
 }
 function decryptSecret(ciphertext) {
-  if (!ciphertext) return "";
-  const parts = ciphertext.split(":");
-  if (parts.length !== 4 || parts[0] !== "v1") {
-    throw new Error("Invalid encrypted token format");
-  }
-  const key = getEncryptionKey();
-  const iv = Buffer.from(parts[1], "base64");
-  const authTag = Buffer.from(parts[2], "base64");
-  const data = Buffer.from(parts[3], "base64");
-  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
-  return decrypted.toString("utf8");
+  return decryptWithKey(ciphertext, getEffectiveEncryptionKeyBuffer(), "v1");
 }
 async function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
+  const salt = crypto2.randomBytes(16).toString("hex");
   const derived = await new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, 64, (err, key) => {
+    crypto2.scrypt(password, salt, 64, (err, key) => {
       if (err) reject(err);
       else resolve(key);
     });
@@ -394,24 +719,20 @@ async function verifyPassword(password, storedHash) {
   if (parts.length !== 3 || parts[0] !== "scrypt") return false;
   const [, salt, hexHash] = parts;
   const derived = await new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, 64, (err, key) => {
+    crypto2.scrypt(password, salt, 64, (err, key) => {
       if (err) reject(err);
       else resolve(key);
     });
   });
   const expected = Buffer.from(hexHash, "hex");
   if (expected.length !== derived.length) return false;
-  return crypto.timingSafeEqual(expected, derived);
+  return crypto2.timingSafeEqual(expected, derived);
 }
 function hashToken(token) {
-  return crypto.createHmac("sha256", getSessionSecret()).update(token, "utf8").digest("hex");
+  return crypto2.createHmac("sha256", getSessionSecret()).update(token, "utf8").digest("hex");
 }
 function getAppUrl() {
-  const raw = process.env["APP_URL"]?.trim();
-  if (raw && raw !== "MY_APP_URL") {
-    return raw.replace(/\/+$/, "");
-  }
-  return `http://localhost:${process.env["PORT"] || "3000"}`;
+  return getEffectiveAppUrl();
 }
 function getExpectedOrigin() {
   return new URL(getAppUrl()).origin;
@@ -495,9 +816,9 @@ function sanitizeSafeHttpUrl(rawUrl) {
   return parsed.toString();
 }
 function timingSafeEqualStrings(a, b) {
-  const digestA = crypto.createHash("sha256").update(a, "utf8").digest();
-  const digestB = crypto.createHash("sha256").update(b, "utf8").digest();
-  return crypto.timingSafeEqual(digestA, digestB);
+  const digestA = crypto2.createHash("sha256").update(a, "utf8").digest();
+  const digestB = crypto2.createHash("sha256").update(b, "utf8").digest();
+  return crypto2.timingSafeEqual(digestA, digestB);
 }
 async function recordAuditLog(entry) {
   try {
@@ -506,7 +827,7 @@ async function recordAuditLog(entry) {
       `INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, details, ip_address)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
-        crypto.randomUUID(),
+        crypto2.randomUUID(),
         entry.actorId ?? "",
         entry.actorEmail ?? "",
         entry.action,
@@ -529,14 +850,14 @@ function getLinkedInRedirectUri() {
   return `${getAppUrl()}/auth/callback`;
 }
 function sha256Hex(value) {
-  return crypto2.createHash("sha256").update(value, "utf8").digest("hex");
+  return crypto3.createHash("sha256").update(value, "utf8").digest("hex");
 }
 async function createOAuthState(userId) {
   const db = await getDb();
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
-  const state = crypto2.randomBytes(32).toString("hex");
-  const nonce = crypto2.randomBytes(32).toString("hex");
+  const state = crypto3.randomBytes(32).toString("hex");
+  const nonce = crypto3.randomBytes(32).toString("hex");
   const expiresAt = new Date(Date.now() + STATE_TTL_MS).toISOString();
   await db.run(
     `INSERT INTO oauth_states (state_hash, nonce_hash, user_id, expires_at, created_at)
@@ -558,7 +879,7 @@ async function consumeOAuthState(incomingState, cookieNonce) {
   }
   const expectedBuf = Buffer.from(entry.nonce_hash, "utf8");
   const actualBuf = Buffer.from(sha256Hex(cookieNonce), "utf8");
-  const matched = expectedBuf.length === actualBuf.length && crypto2.timingSafeEqual(expectedBuf, actualBuf);
+  const matched = expectedBuf.length === actualBuf.length && crypto3.timingSafeEqual(expectedBuf, actualBuf);
   if (!matched) return { valid: false };
   return { valid: true, userId: entry.user_id };
 }
@@ -650,16 +971,15 @@ function validateLinkedInApiVersion(rawVersion, referenceDate = /* @__PURE__ */ 
   };
 }
 function getLinkedInApiVersion() {
-  const check = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  const check = validateLinkedInApiVersion(getEffectiveLinkedInApiVersionRaw());
   return check.valid ? check.version : DEFAULT_LINKEDIN_API_VERSION;
 }
 function isLinkedInConfigured() {
-  return Boolean(
-    process.env["LINKEDIN_CLIENT_ID"]?.trim() && process.env["LINKEDIN_CLIENT_SECRET"]?.trim()
-  );
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
+  return Boolean(clientId && clientSecret);
 }
 function buildLinkedInAuthorizeUrl(state) {
-  const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim();
+  const { clientId } = getEffectiveLinkedInCredentials();
   if (!clientId) {
     throw new Error("LINKEDIN_CLIENT_ID is not configured on the server.");
   }
@@ -673,8 +993,7 @@ function buildLinkedInAuthorizeUrl(state) {
   return `${LINKEDIN_AUTHORIZE_URL}?${params.toString()}`;
 }
 async function exchangeLinkedInCode(code) {
-  const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim() || "";
-  const clientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim() || "";
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   if (!clientId || !clientSecret) {
     throw new Error("LinkedIn client credentials are not configured.");
   }
@@ -705,8 +1024,7 @@ async function exchangeLinkedInCode(code) {
   };
 }
 async function refreshLinkedInToken(refreshToken) {
-  const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim() || "";
-  const clientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim() || "";
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
   if (!clientId || !clientSecret) {
     throw new Error("LinkedIn client credentials are not configured.");
   }
@@ -921,11 +1239,6 @@ async function publishToLinkedInPostsApi(input) {
 }
 
 // server/config.ts
-function isPlaceholder(val, placeholders) {
-  if (!val) return true;
-  const trimmed = val.trim();
-  return !trimmed || placeholders.includes(trimmed);
-}
 function isValidHttpUrl(raw) {
   if (!raw) return false;
   try {
@@ -938,81 +1251,109 @@ function isValidHttpUrl(raw) {
 function getEnvironmentStatus() {
   const isProd = process.env["NODE_ENV"] === "production";
   const warnings = [];
-  const geminiKey = process.env["GEMINI_API_KEY"];
-  const geminiConfigured = !isPlaceholder(geminiKey, ["MY_GEMINI_API_KEY"]);
-  const appUrlRaw = process.env["APP_URL"]?.trim();
-  const appUrlConfigured = !isPlaceholder(appUrlRaw, ["MY_APP_URL"]);
-  const appUrlValid = appUrlConfigured && isValidHttpUrl(appUrlRaw);
-  if (isProd && (!appUrlValid || !appUrlRaw?.startsWith("https://"))) {
-    warnings.push("APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink).");
+  const geminiResolved = resolveSettingValue("GEMINI_API_KEY", ["MY_GEMINI_API_KEY"]);
+  const geminiKey = getEffectiveGeminiApiKey();
+  const geminiConfigured = Boolean(geminiKey);
+  const appUrlResolved = resolveSettingValue("APP_URL", ["MY_APP_URL"]);
+  const appUrlConfigured = Boolean(appUrlResolved.value);
+  const appUrlValid = !appUrlConfigured || isValidHttpUrl(appUrlResolved.value);
+  const effectiveAppUrl = getEffectiveAppUrl();
+  if (isProd && (!appUrlConfigured || !appUrlValid || !effectiveAppUrl.startsWith("https://"))) {
+    warnings.push(
+      "APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink)."
+    );
   }
-  const liClientId = process.env["LINKEDIN_CLIENT_ID"]?.trim();
-  const liClientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim();
+  const { clientId: liClientId, clientSecret: liClientSecret } = getEffectiveLinkedInCredentials();
+  const liIdResolved = resolveSettingValue("LINKEDIN_CLIENT_ID");
+  const liSecretResolved = resolveSettingValue("LINKEDIN_CLIENT_SECRET");
   const linkedinConfigured = Boolean(liClientId && liClientSecret);
   if (!linkedinConfigured) {
-    warnings.push("LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.");
+    warnings.push(
+      "LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth."
+    );
   }
-  const liVersionCheck = validateLinkedInApiVersion(process.env["LINKEDIN_API_VERSION"]);
+  const liVerResolved = resolveSettingValue("LINKEDIN_API_VERSION", [], "202611");
+  const liVersionCheck = validateLinkedInApiVersion(liVerResolved.value);
   const liVersion = liVersionCheck.version;
   const liVersionValid = liVersionCheck.valid;
   if (!liVersionValid) {
     warnings.push(`LINKEDIN_API_VERSION issue: ${liVersionCheck.note}`);
   } else if (!liVersionCheck.documented) {
-    warnings.push(`LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512\u2013202611); verify in LinkedIn Developer docs.`);
+    warnings.push(
+      `LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512\u2013202611); verify in LinkedIn Developer docs.`
+    );
   }
   const dbUrl = process.env["DATABASE_URL"]?.trim();
-  const sqlitePath = process.env["SQLITE_PATH"]?.trim() || "./data/newsplus_publisher.db";
+  const sqliteMeta = getConfiguredSqlitePath();
+  const configuredSqlitePath = path3.resolve(process.cwd(), sqliteMeta.value);
+  const activeSqlitePath = getActiveSqlitePath() || configuredSqlitePath;
   const databaseDialect = dbUrl ? "postgres" : "sqlite";
   const dbUrlValid = dbUrl ? /^postgres(ql)?:\/\/.+/i.test(dbUrl) : true;
+  const sqliteRestartRequired = databaseDialect === "sqlite" && Boolean(getActiveSqlitePath()) && path3.resolve(activeSqlitePath) !== path3.resolve(configuredSqlitePath);
   if (dbUrl && !dbUrlValid) {
     warnings.push("DATABASE_URL must be a valid postgres:// or postgresql:// connection URI.");
   }
-  const sessionSecret = process.env["SESSION_SECRET"]?.trim();
+  if (sqliteRestartRequired) {
+    warnings.push(
+      `SQLITE_PATH staged (${sqliteMeta.value}). Application restart is required before opening the new database file.`
+    );
+  }
+  const sessionResolved = resolveSettingValue("SESSION_SECRET");
+  const sessionSecret = sessionResolved.value;
   const sessionSecretValid = Boolean(sessionSecret && sessionSecret.length >= 32);
   if (isProd && !sessionSecretValid) {
-    warnings.push("SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts.");
+    warnings.push(
+      "SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts."
+    );
   }
-  const encKey = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
-  const encKeyValid = Boolean(
-    encKey && (/^[0-9a-fA-F]{64}$/.test(encKey) || Buffer.from(encKey, "base64").length === 32)
-  );
+  const encKeyResolved = resolveSettingValue("TOKEN_ENCRYPTION_KEY");
+  const encKey = encKeyResolved.value;
+  const encKeyValid = Boolean(encKey && isStrongEncryptionKeyFormat(encKey));
   if (isProd && !encKeyValid) {
-    warnings.push("TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs.");
+    warnings.push(
+      "TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs."
+    );
   }
-  const newsplusBase = (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
+  const newsplusResolved = resolveSettingValue("NEWSPLUS_API_BASE", [], "https://newsplus.ink");
+  const newsplusBase = getEffectiveNewsPlusBaseUrl();
   const newsplusValid = isValidHttpUrl(newsplusBase);
   if (!newsplusValid) {
     warnings.push("NEWSPLUS_API_BASE must be a valid HTTP/HTTPS URL.");
   }
-  const adminEmail = process.env["ADMIN_EMAIL"]?.trim() || "reberoedu@gmail.com";
-  const adminPasscode = process.env["ADMIN_PASSCODE"]?.trim();
+  const adminEmailResolved = resolveSettingValue("ADMIN_EMAIL", [], "reberoedu@gmail.com");
+  const adminEmail = getEffectiveAdminEmail();
+  const passcodeStatus = getEffectiveAdminPasscodeStatus();
   const checks = [
     {
       key: "APP_URL",
       requiredFor: "OAuth callbacks & origin verification",
       configured: appUrlConfigured,
-      valid: !appUrlConfigured || appUrlValid,
-      note: appUrlConfigured ? appUrlValid ? "Configured" : "Invalid URL format" : "Using local runtime fallback"
+      valid: appUrlValid,
+      source: appUrlResolved.source,
+      note: appUrlConfigured ? appUrlValid ? `${effectiveAppUrl} (${appUrlResolved.source})` : "Invalid URL format" : `Runtime fallback (${effectiveAppUrl})`
     },
     {
       key: "LINKEDIN_CLIENT_ID",
       requiredFor: "LinkedIn OAuth 2.0 client",
       configured: Boolean(liClientId),
       valid: Boolean(liClientId),
-      note: liClientId ? "Configured" : "Pending LinkedIn Developer App ID"
+      source: liIdResolved.source,
+      note: liClientId ? `Configured (${liIdResolved.source})` : "Pending LinkedIn Developer App ID"
     },
     {
       key: "LINKEDIN_CLIENT_SECRET",
       requiredFor: "LinkedIn OAuth token exchange",
       configured: Boolean(liClientSecret),
       valid: Boolean(liClientSecret),
-      note: liClientSecret ? "Configured (hidden)" : "Pending LinkedIn Developer App Secret"
+      source: liSecretResolved.source,
+      note: liClientSecret ? `Configured & encrypted (${liSecretResolved.source})` : "Pending LinkedIn Developer App Secret"
     },
     {
       key: "LINKEDIN_API_VERSION",
       requiredFor: "Versioned /rest/posts header",
       configured: true,
       valid: liVersionValid,
+      source: liVerResolved.source,
       note: liVersionCheck.note
     },
     {
@@ -1020,52 +1361,62 @@ function getEnvironmentStatus() {
       requiredFor: "Primary persistent datastore",
       configured: true,
       valid: dbUrlValid,
-      note: databaseDialect === "postgres" ? "PostgreSQL configured" : `SQLite (${sqlitePath})`
+      source: databaseDialect === "postgres" ? "env" : sqliteMeta.source,
+      pendingRestart: sqliteRestartRequired,
+      note: databaseDialect === "postgres" ? "PostgreSQL configured" : sqliteRestartRequired ? `Restart required: staged ${sqliteMeta.value} (active: ${activeSqlitePath})` : `SQLite (${sqliteMeta.value})`
     },
     {
       key: "SESSION_SECRET",
       requiredFor: "Cookie & token HMAC signing",
       configured: Boolean(sessionSecret),
       valid: !isProd || sessionSecretValid,
-      note: sessionSecret ? sessionSecretValid ? "Configured (32+ chars)" : "Configured (short \u2014 recommend 32+ chars)" : isProd ? "Missing in production (ephemeral fallback)" : "Dev ephemeral fallback active"
+      source: sessionResolved.source,
+      note: sessionSecret ? sessionSecretValid ? `Configured 32+ chars (${sessionResolved.source})` : `Configured (short \u2014 recommend 32+ chars, ${sessionResolved.source})` : isProd ? "Missing in production (ephemeral fallback)" : "Dev ephemeral fallback active"
     },
     {
       key: "TOKEN_ENCRYPTION_KEY",
       requiredFor: "AES-256-GCM OAuth token encryption",
       configured: Boolean(encKey),
       valid: !isProd || encKeyValid,
-      note: encKey ? encKeyValid ? "Configured (32-byte key)" : "Configured (derived key \u2014 recommend 64-char hex)" : isProd ? "Missing in production" : "Dev fallback active"
+      source: encKeyResolved.source,
+      note: encKey ? encKeyValid ? `Configured 32-byte DEK (${encKeyResolved.source}, KEK-wrapped)` : `Configured (derived key \u2014 recommend 64-char hex, ${encKeyResolved.source})` : isProd ? "Missing in production" : "Dev ephemeral fallback active"
     },
     {
       key: "GEMINI_API_KEY",
       requiredFor: "AI Content Studio & article drafting",
       configured: geminiConfigured,
       valid: true,
-      note: geminiConfigured ? "Configured" : "Unconfigured (manual studio remains available)"
+      source: geminiResolved.source,
+      note: geminiConfigured ? `Configured (${geminiResolved.source})` : "Unconfigured (manual studio remains available)"
     },
     {
       key: "NEWSPLUS_API_BASE",
       requiredFor: "News+ article feed sync",
       configured: true,
       valid: newsplusValid,
-      note: newsplusBase
+      source: newsplusResolved.source,
+      note: `${newsplusBase} (${newsplusResolved.source})`
     },
     {
       key: "ADMIN_EMAIL / ADMIN_PASSCODE",
-      requiredFor: "Administrator identity & optional boot passcode",
+      requiredFor: "Administrator identity & passcode",
       configured: Boolean(adminEmail),
       valid: true,
-      note: adminPasscode ? `${adminEmail} (env passcode active)` : `${adminEmail} (DB claim auth)`
+      source: passcodeStatus.source !== "unset" ? passcodeStatus.source : adminEmailResolved.source,
+      note: passcodeStatus.source !== "unset" ? `${adminEmail} (${passcodeStatus.source} hashed passcode)` : `${adminEmail} (DB claim password)`
     }
   ];
-  const readyForProduction = linkedinConfigured && dbUrlValid && liVersionValid && newsplusValid && (!isProd || sessionSecretValid && encKeyValid && appUrlValid);
+  const readyForProduction = linkedinConfigured && dbUrlValid && liVersionValid && newsplusValid && !sqliteRestartRequired && (!isProd || sessionSecretValid && encKeyValid && appUrlConfigured && appUrlValid);
   return {
     readyForProduction,
     nodeVersion: process.version,
     databaseDialect,
+    activeSqlitePath,
+    configuredSqlitePath,
+    sqliteRestartRequired,
     linkedinConfigured,
     geminiConfigured,
-    appUrl: appUrlConfigured ? appUrlRaw : `http://localhost:${process.env["PORT"] || "3000"}`,
+    appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,
     newsplusApiBase: newsplusBase,
     warnings,
@@ -1084,7 +1435,7 @@ function logStartupConfigWarnings() {
 }
 
 // server/newsplus.ts
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 
 // server/rules.ts
 var ROLE_PERMISSIONS = {
@@ -1185,7 +1536,7 @@ function resolvePostStatusAfterEdit(currentStatus, contentChanged) {
 
 // server/newsplus.ts
 function getNewsPlusBaseUrl() {
-  return (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
+  return getEffectiveNewsPlusBaseUrl();
 }
 function decodeHtmlEntities(input) {
   return input.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10))).replace(/\s+/g, " ").trim();
@@ -1247,7 +1598,7 @@ async function syncNewsPlusArticles(limit = 25) {
            category, region, publisher_name, published_at, fetched_at, status
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
         [
-          crypto3.randomUUID(),
+          crypto4.randomUUID(),
           raw.id,
           cleanTitle,
           articleUrl,
@@ -1318,8 +1669,8 @@ Read full coverage on News+: ${article.article_url}`;
     );
     targetAccountId = defaultAcc?.id ?? null;
   }
-  const postId = crypto3.randomUUID();
-  const idempotencyKey = `article-${article.external_id}-${crypto3.randomBytes(6).toString("hex")}`;
+  const postId = crypto4.randomUUID();
+  const idempotencyKey = `article-${article.external_id}-${crypto4.randomBytes(6).toString("hex")}`;
   const now = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
     `INSERT INTO posts (
@@ -1359,16 +1710,16 @@ Read full coverage on News+: ${article.article_url}`;
 }
 
 // server/publisher.ts
-import crypto4 from "node:crypto";
-import fs2 from "node:fs";
+import crypto5 from "node:crypto";
+import fs3 from "node:fs";
 import os from "node:os";
-import path2 from "node:path";
-var UPLOADS_DIR = path2.resolve(process.cwd(), "data", "uploads");
+import path4 from "node:path";
+var UPLOADS_DIR = path4.resolve(process.cwd(), "data", "uploads");
 var DEFAULT_PUBLISH_LEASE_MS = 12e4;
 var PUBLISH_HEARTBEAT_INTERVAL_MS = 3e4;
 function getUploadsDir() {
-  if (!fs2.existsSync(UPLOADS_DIR)) {
-    fs2.mkdirSync(UPLOADS_DIR, { recursive: true });
+  if (!fs3.existsSync(UPLOADS_DIR)) {
+    fs3.mkdirSync(UPLOADS_DIR, { recursive: true });
   }
   return UPLOADS_DIR;
 }
@@ -1394,12 +1745,12 @@ function loadLocalUploadBuffer(mediaUrl) {
   const filename = mediaUrl.slice(prefix.length);
   if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
   const baseDir = getUploadsDir();
-  const resolved = path2.resolve(baseDir, filename);
-  if (!resolved.startsWith(baseDir + path2.sep) || !fs2.existsSync(resolved)) {
+  const resolved = path4.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path4.sep) || !fs3.existsSync(resolved)) {
     return null;
   }
-  const buffer = fs2.readFileSync(resolved);
-  const ext = path2.extname(filename).toLowerCase();
+  const buffer = fs3.readFileSync(resolved);
+  const ext = path4.extname(filename).toLowerCase();
   const mimeType = ext === ".png" ? "image/png" : ext === ".gif" ? "image/gif" : "image/jpeg";
   return { buffer, mimeType };
 }
@@ -1445,7 +1796,7 @@ async function executePublishPost(postId, actor, options = {}) {
       error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
     };
   }
-  const lockToken = crypto4.randomUUID();
+  const lockToken = crypto5.randomUUID();
   const lockOwner = `${os.hostname()}:${process.pid}`;
   const acquiredAt = /* @__PURE__ */ new Date();
   const lockRes = await db.run(
@@ -1613,7 +1964,7 @@ async function executePublishPost(postId, actor, options = {}) {
          approved_by, published_at, created_at
        ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
       [
-        crypto4.randomUUID(),
+        crypto5.randomUUID(),
         post.id,
         account.id,
         account.display_name,
@@ -1666,7 +2017,7 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
        approved_by, published_at, created_at
      ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
     [
-      crypto4.randomUUID(),
+      crypto5.randomUUID(),
       post.id,
       account.id,
       account.display_name,
@@ -1689,6 +2040,1513 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
   });
 }
 
+// server/settingsStore.ts
+import crypto6 from "node:crypto";
+import fs4 from "node:fs";
+import path5 from "node:path";
+var ENCRYPTED_DB_SECRET_KEYS = /* @__PURE__ */ new Set([
+  "LINKEDIN_CLIENT_SECRET",
+  "GEMINI_API_KEY",
+  "SESSION_SECRET"
+]);
+var ADMIN_SETTINGS_CATALOG = [
+  {
+    key: "APP_URL",
+    label: "Application URL (APP_URL)",
+    description: "Canonical origin used for LinkedIn OAuth redirect callbacks (<APP_URL>/auth/callback) and CSRF origin checks.",
+    group: "runtime",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true,
+    placeholders: ["MY_APP_URL"]
+  },
+  {
+    key: "SQLITE_PATH",
+    label: "SQLite Database Path (SQLITE_PATH)",
+    description: "Filesystem location for the local SQLite database file (when DATABASE_URL is not set). Changes require an application restart.",
+    group: "runtime",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: true,
+    requiresConfirmation: true,
+    defaultValue: "./data/newsplus_publisher.db"
+  },
+  {
+    key: "LINKEDIN_CLIENT_ID",
+    label: "LinkedIn App Client ID (LINKEDIN_CLIENT_ID)",
+    description: "OAuth 2.0 Client ID from your Rebero / News+ app in the LinkedIn Developer Portal.",
+    group: "linkedin",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "LINKEDIN_CLIENT_SECRET",
+    label: "LinkedIn App Client Secret (LINKEDIN_CLIENT_SECRET)",
+    description: "OAuth 2.0 Client Secret encrypted at rest using AES-256-GCM. Never exposed back to the browser.",
+    group: "linkedin",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  },
+  {
+    key: "LINKEDIN_API_VERSION",
+    label: "LinkedIn API Version (LINKEDIN_API_VERSION)",
+    description: "Monthly YYYYMM version header sent to /rest/posts and /rest/images (validated against LinkedIn 12-month lifecycle).",
+    group: "linkedin",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: DEFAULT_LINKEDIN_API_VERSION
+  },
+  {
+    key: "SESSION_SECRET",
+    label: "Session Signing Secret (SESSION_SECRET)",
+    description: "HMAC signing key (32+ characters) for session cookies. Rotating immediately invalidates previous active sessions.",
+    group: "security",
+    isSecret: true,
+    canGenerate: true,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true
+  },
+  {
+    key: "TOKEN_ENCRYPTION_KEY",
+    label: "Token Encryption Key \u2014 DEK (TOKEN_ENCRYPTION_KEY)",
+    description: "32-byte AES-256-GCM key protecting LinkedIn OAuth tokens and stored secrets. Wrapped independently by a persistent KEK and atomically re-encrypted during rotation.",
+    group: "security",
+    isSecret: true,
+    canGenerate: true,
+    canReset: false,
+    requiresRestartOnChange: false,
+    requiresConfirmation: true
+  },
+  {
+    key: "GEMINI_API_KEY",
+    label: "Gemini API Key (GEMINI_API_KEY)",
+    description: "Server-side Google Gemini API key powering AI Content Studio drafting, rewriting, and hashtag generation.",
+    group: "services",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    placeholders: ["MY_GEMINI_API_KEY"]
+  },
+  {
+    key: "NEWSPLUS_API_BASE",
+    label: "News+ API Endpoint (NEWSPLUS_API_BASE)",
+    description: "Base URL for syncing News+ articles (/api/articles) and generating canonical article links.",
+    group: "services",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: "https://newsplus.ink"
+  },
+  {
+    key: "ADMIN_EMAIL",
+    label: "Primary Administrator Email (ADMIN_EMAIL)",
+    description: "Primary administrator email identity used for workspace login and governance approvals.",
+    group: "admin_access",
+    isSecret: false,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false,
+    defaultValue: "reberoedu@gmail.com"
+  },
+  {
+    key: "ADMIN_PASSCODE",
+    label: "Administrator Passcode (ADMIN_PASSCODE)",
+    description: "Primary administrator login passcode stored exclusively as a salted scrypt hash. Never stored or displayed in plaintext.",
+    group: "admin_access",
+    isSecret: true,
+    canGenerate: false,
+    canReset: true,
+    requiresRestartOnChange: false,
+    requiresConfirmation: false
+  }
+];
+var CATALOG_BY_KEY = new Map(
+  ADMIN_SETTINGS_CATALOG.map((m) => [m.key, m])
+);
+function isValidAdminSettingKey(key) {
+  return CATALOG_BY_KEY.has(key);
+}
+async function hydrateRuntimeConfigCache() {
+  const db = await getDb();
+  const rows = await db.query("SELECT key, value, is_secret, source, updated_by, updated_at FROM system_settings");
+  const prevActiveSqlitePath = getActiveSqlitePath();
+  clearAllRuntimeOverrides();
+  if (prevActiveSqlitePath) {
+    setActiveSqlitePath(prevActiveSqlitePath);
+  }
+  const encKey = getEffectiveEncryptionKeyBuffer();
+  for (const row of rows) {
+    if (!isValidAdminSettingKey(row.key)) continue;
+    if (row.key === "TOKEN_ENCRYPTION_KEY" || row.key === "SQLITE_PATH") {
+      continue;
+    }
+    if (row.key === "ADMIN_PASSCODE") {
+      if (row.value && row.value.startsWith("scrypt:")) {
+        setRuntimeOverride("ADMIN_PASSCODE", {
+          value: row.value,
+          source: "admin",
+          updatedAt: row.updated_at || null,
+          updatedBy: row.updated_by || ""
+        });
+      }
+      continue;
+    }
+    if (ENCRYPTED_DB_SECRET_KEYS.has(row.key)) {
+      if (!row.value) continue;
+      try {
+        const plain = decryptWithKey(row.value, encKey, "v1");
+        setRuntimeOverride(row.key, {
+          value: plain,
+          source: "admin",
+          updatedAt: row.updated_at || null,
+          updatedBy: row.updated_by || ""
+        });
+      } catch {
+        console.warn(
+          `[News+ Social Publisher] Could not decrypt stored admin setting ${row.key} with active DEK.`
+        );
+      }
+      continue;
+    }
+    setRuntimeOverride(row.key, {
+      value: row.value,
+      source: "admin",
+      updatedAt: row.updated_at || null,
+      updatedBy: row.updated_by || ""
+    });
+  }
+  markRuntimeCacheHydrated(true);
+}
+function inspectSqliteTargetPath(candidatePath) {
+  const inputPath = candidatePath.trim();
+  const activePath = getActiveSqlitePath() || path5.resolve(process.cwd(), getConfiguredSqlitePath().value);
+  if (!inputPath || inputPath.includes("\0")) {
+    return {
+      inputPath,
+      resolvedPath: "",
+      activePath,
+      sameAsActive: false,
+      valid: false,
+      error: "SQLite path cannot be empty or contain null bytes.",
+      fileExists: false,
+      isDirectory: false,
+      sizeBytes: 0,
+      parentDir: "",
+      parentDirExists: false,
+      writable: false,
+      warning: "Provide a valid file path ending in .db or .sqlite."
+    };
+  }
+  const resolvedPath = path5.resolve(process.cwd(), inputPath);
+  const parentDir = path5.dirname(resolvedPath);
+  const sameAsActive = path5.resolve(activePath) === resolvedPath;
+  const fileExists = fs4.existsSync(resolvedPath);
+  let isDirectory = false;
+  let sizeBytes = 0;
+  if (fileExists) {
+    const stat = fs4.statSync(resolvedPath);
+    isDirectory = stat.isDirectory();
+    sizeBytes = isDirectory ? 0 : stat.size;
+  }
+  if (isDirectory) {
+    return {
+      inputPath,
+      resolvedPath,
+      activePath,
+      sameAsActive,
+      valid: false,
+      error: "Target SQLITE_PATH points to a directory rather than a database file.",
+      fileExists: true,
+      isDirectory: true,
+      sizeBytes: 0,
+      parentDir,
+      parentDirExists: fs4.existsSync(parentDir),
+      writable: false,
+      warning: "Choose a file path such as ./data/newsplus_publisher.db."
+    };
+  }
+  const ext = path5.extname(resolvedPath).toLowerCase();
+  if (![".db", ".sqlite", ".sqlite3"].includes(ext)) {
+    return {
+      inputPath,
+      resolvedPath,
+      activePath,
+      sameAsActive,
+      valid: false,
+      error: "SQLite database filenames should end with .db, .sqlite, or .sqlite3.",
+      fileExists,
+      isDirectory: false,
+      sizeBytes,
+      parentDir,
+      parentDirExists: fs4.existsSync(parentDir),
+      writable: false,
+      warning: "Use a standard SQLite extension (.db, .sqlite, or .sqlite3)."
+    };
+  }
+  const parentDirExists = fs4.existsSync(parentDir);
+  let checkTarget = fileExists ? resolvedPath : parentDir;
+  while (!fs4.existsSync(checkTarget)) {
+    const next = path5.dirname(checkTarget);
+    if (next === checkTarget) break;
+    checkTarget = next;
+  }
+  let writable = false;
+  try {
+    fs4.accessSync(checkTarget, fs4.constants.W_OK);
+    writable = true;
+  } catch {
+    writable = false;
+  }
+  let warning = "";
+  if (!writable) {
+    warning = `Target path or parent directory (${checkTarget}) is not writable by this process.`;
+  } else if (sameAsActive) {
+    warning = "Matches the currently active SQLite database file.";
+  } else if (fileExists) {
+    warning = `Existing database file found (${sizeBytes.toLocaleString()} bytes). Switching requires an application restart and will load that file instead of the current database.`;
+  } else {
+    warning = "No database file exists at this path yet. Saving will NOT switch immediately; after restarting, a brand-new empty database will be initialized unless you copy your current .db file there first.";
+  }
+  return {
+    inputPath,
+    resolvedPath,
+    activePath,
+    sameAsActive,
+    valid: writable,
+    error: writable ? void 0 : warning,
+    fileExists,
+    isDirectory,
+    sizeBytes,
+    parentDir,
+    parentDirExists,
+    writable,
+    warning
+  };
+}
+function statusToLabel(status) {
+  switch (status) {
+    case "ready":
+      return "Ready";
+    case "missing":
+      return "Missing configuration";
+    case "invalid":
+      return "Invalid configuration";
+    case "connected":
+      return "Connected";
+    case "connection_failed":
+      return "Connection failed";
+    case "restart_required":
+      return "Restart required";
+  }
+}
+async function getAdminSettingsSummaries() {
+  const db = await getDb();
+  const dbRows = await db.query(
+    "SELECT key, updated_at, updated_by FROM system_settings"
+  );
+  const dbMetaMap = new Map(dbRows.map((r) => [r.key, r]));
+  const bootstrap = readBootstrapConfig();
+  const envReport = getEnvironmentStatus();
+  return ADMIN_SETTINGS_CATALOG.map((meta) => {
+    const dbMeta = dbMetaMap.get(meta.key);
+    if (meta.key === "ADMIN_PASSCODE") {
+      const pStatus = getEffectiveAdminPasscodeStatus();
+      const configured2 = pStatus.source !== "unset";
+      const status2 = configured2 ? "ready" : "missing";
+      return {
+        key: meta.key,
+        label: meta.label,
+        description: meta.description,
+        group: meta.group,
+        isSecret: true,
+        canGenerate: false,
+        canReset: pStatus.source === "admin",
+        requiresRestartOnChange: false,
+        requiresConfirmation: false,
+        pendingRestart: false,
+        source: pStatus.source,
+        configured: configured2,
+        valid: true,
+        status: status2,
+        statusLabel: configured2 ? "Ready" : "DB claim password active",
+        value: "",
+        maskedValue: configured2 ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022 (scrypt/protected)" : "Not configured",
+        validationMessage: pStatus.source === "admin" ? "Salted scrypt passcode hash stored in Admin Settings." : pStatus.source === "env" ? "Environment ADMIN_PASSCODE active." : "Uses workspace user account password.",
+        updatedAt: pStatus.updatedAt ?? dbMeta?.updated_at ?? null,
+        updatedBy: pStatus.updatedBy || dbMeta?.updated_by || ""
+      };
+    }
+    if (meta.key === "TOKEN_ENCRYPTION_KEY") {
+      const resolved2 = resolveSettingValue("TOKEN_ENCRYPTION_KEY");
+      const configured2 = Boolean(resolved2.value);
+      const valid2 = configured2 ? isStrongEncryptionKeyFormat(resolved2.value) : false;
+      let status2 = "missing";
+      let validationMessage2 = "Using ephemeral dev fallback. Generate or set a persistent 32-byte key.";
+      if (configured2 && valid2) {
+        status2 = "ready";
+        const keyId = bootstrap.tokenKeyId || computeKeyFingerprint(derive32ByteKey(resolved2.value));
+        validationMessage2 = `Active 32-byte AES-256-GCM DEK (Key ID: ${keyId}${resolved2.source === "admin" ? ", wrapped by persistent KEK" : ""}).`;
+      } else if (configured2 && !valid2) {
+        status2 = "invalid";
+        validationMessage2 = "Key is short \u2014 recommend 64 hex chars or 32-byte base64.";
+      }
+      return {
+        key: meta.key,
+        label: meta.label,
+        description: meta.description,
+        group: meta.group,
+        isSecret: true,
+        canGenerate: true,
+        canReset: false,
+        requiresRestartOnChange: false,
+        requiresConfirmation: true,
+        pendingRestart: false,
+        source: resolved2.source,
+        configured: configured2,
+        valid: valid2 || !configured2,
+        status: status2,
+        statusLabel: statusToLabel(status2),
+        value: "",
+        maskedValue: configured2 ? bootstrap.tokenKeyMask || maskSecretValue(resolved2.value) : "Not configured",
+        validationMessage: validationMessage2,
+        updatedAt: resolved2.updatedAt ?? dbMeta?.updated_at ?? null,
+        updatedBy: resolved2.updatedBy || dbMeta?.updated_by || ""
+      };
+    }
+    const resolved = resolveSettingValue(meta.key, meta.placeholders || [], meta.defaultValue || "");
+    let configured = Boolean(resolved.value);
+    let valid = true;
+    let status = configured ? "ready" : "missing";
+    let validationMessage = "";
+    let pendingRestart = false;
+    if (meta.key === "APP_URL") {
+      const effective = getEffectiveAppUrl();
+      if (resolved.value) {
+        try {
+          const parsed = new URL(resolved.value);
+          valid = parsed.protocol === "https:" || parsed.protocol === "http:";
+          validationMessage = valid ? `OAuth callback: ${effective}/auth/callback` : "Invalid URL format.";
+        } catch {
+          valid = false;
+          validationMessage = "Must be a valid http:// or https:// URL.";
+        }
+      } else {
+        configured = false;
+        valid = true;
+        validationMessage = `Using runtime fallback (${effective}). Set explicit https:// URL for production.`;
+      }
+      status = !configured ? "missing" : valid ? "ready" : "invalid";
+    } else if (meta.key === "SQLITE_PATH") {
+      const inspection = inspectSqliteTargetPath(resolved.value);
+      valid = inspection.valid;
+      pendingRestart = envReport.sqliteRestartRequired;
+      status = pendingRestart ? "restart_required" : valid ? "ready" : "invalid";
+      validationMessage = pendingRestart ? `Staged ${resolved.value} \u2014 application restart required (active: ${inspection.activePath}).` : inspection.warning;
+    } else if (meta.key === "LINKEDIN_API_VERSION") {
+      const check = validateLinkedInApiVersion(resolved.value);
+      valid = check.valid;
+      status = valid ? "ready" : "invalid";
+      validationMessage = check.note;
+    } else if (meta.key === "SESSION_SECRET") {
+      valid = configured ? resolved.value.length >= 32 : true;
+      status = !configured ? "missing" : valid ? "ready" : "invalid";
+      validationMessage = !configured ? "Using ephemeral session secret; generate a 32+ character secret for persistence." : valid ? "32+ character HMAC session secret active." : "Secret is shorter than 32 characters.";
+    } else if (meta.key === "NEWSPLUS_API_BASE") {
+      try {
+        validateExternalHttpUrl(resolved.value);
+        valid = true;
+        validationMessage = `Endpoint: ${resolved.value}/api/articles`;
+      } catch (err) {
+        valid = false;
+        validationMessage = err instanceof Error ? err.message : "Invalid News+ URL";
+      }
+      status = valid ? "ready" : "invalid";
+    } else if (meta.key === "ADMIN_EMAIL") {
+      valid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolved.value);
+      status = valid ? "ready" : "invalid";
+      validationMessage = valid ? `Primary admin: ${resolved.value}` : "Invalid email address.";
+    } else if (meta.key === "GEMINI_API_KEY") {
+      status = configured ? "ready" : "missing";
+      validationMessage = configured ? `Server key configured (${resolved.source}). Run Test Connection to verify Gemini API reachability.` : "Not configured \u2014 manual post editing remains active.";
+    } else {
+      status = configured ? "ready" : "missing";
+      validationMessage = configured ? `Configured (${resolved.source}).` : "Pending configuration.";
+    }
+    return {
+      key: meta.key,
+      label: meta.label,
+      description: meta.description,
+      group: meta.group,
+      isSecret: meta.isSecret,
+      canGenerate: meta.canGenerate,
+      canReset: meta.canReset && resolved.source === "admin",
+      requiresRestartOnChange: meta.requiresRestartOnChange,
+      requiresConfirmation: meta.requiresConfirmation,
+      pendingRestart,
+      source: resolved.source,
+      configured,
+      valid,
+      status,
+      statusLabel: statusToLabel(status),
+      value: meta.isSecret ? "" : resolved.value,
+      maskedValue: meta.isSecret ? configured ? maskSecretValue(resolved.value) : "Not configured" : "",
+      validationMessage,
+      updatedAt: resolved.updatedAt ?? dbMeta?.updated_at ?? null,
+      updatedBy: resolved.updatedBy || dbMeta?.updated_by || ""
+    };
+  });
+}
+async function upsertDbSetting(key, value, isSecret, actorEmail) {
+  const db = await getDb();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = await db.get("SELECT key FROM system_settings WHERE key = ?", [key]);
+  if (existing) {
+    await db.run(
+      `UPDATE system_settings SET value = ?, is_secret = ?, source = 'admin', updated_by = ?, updated_at = ? WHERE key = ?`,
+      [value, isSecret ? 1 : 0, actorEmail, now, key]
+    );
+  } else {
+    await db.run(
+      `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at)
+       VALUES (?, ?, ?, 'admin', ?, ?)`,
+      [key, value, isSecret ? 1 : 0, actorEmail, now]
+    );
+  }
+  return now;
+}
+async function rotateTokenEncryptionKey(candidateKeyRaw, generate, actor, ipAddress = "") {
+  const nextRaw = generate ? crypto6.randomBytes(32).toString("hex") : (candidateKeyRaw || "").trim();
+  if (!nextRaw || !isStrongEncryptionKeyFormat(nextRaw)) {
+    throw new Error(
+      "TOKEN_ENCRYPTION_KEY must be a 64-character hex string, 32-byte base64 key, or 32+ character secret."
+    );
+  }
+  const oldKeyBuf = getEffectiveEncryptionKeyBuffer();
+  const newKeyBuf = derive32ByteKey(nextRaw);
+  const db = await getDb();
+  const accounts = await db.query("SELECT id, display_name, encrypted_access_token, encrypted_refresh_token FROM social_accounts");
+  const reEncryptedAccountRows = [];
+  for (const acc of accounts) {
+    let nextAccess = "";
+    let nextRefresh = "";
+    if (acc.encrypted_access_token) {
+      try {
+        const plainAccess = decryptWithKey(acc.encrypted_access_token, oldKeyBuf, "v1");
+        nextAccess = encryptWithKey(plainAccess, newKeyBuf, "v1");
+      } catch {
+        throw new Error(
+          `Cannot rotate TOKEN_ENCRYPTION_KEY: failed to decrypt access token for account "${acc.display_name || acc.id}".`
+        );
+      }
+    }
+    if (acc.encrypted_refresh_token) {
+      try {
+        const plainRefresh = decryptWithKey(acc.encrypted_refresh_token, oldKeyBuf, "v1");
+        nextRefresh = encryptWithKey(plainRefresh, newKeyBuf, "v1");
+      } catch {
+        throw new Error(
+          `Cannot rotate TOKEN_ENCRYPTION_KEY: failed to decrypt refresh token for account "${acc.display_name || acc.id}".`
+        );
+      }
+    }
+    reEncryptedAccountRows.push({ id: acc.id, access: nextAccess, refresh: nextRefresh });
+  }
+  const secretRows = await db.query(
+    `SELECT key, value FROM system_settings WHERE is_secret = 1 AND key IN ('LINKEDIN_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`
+  );
+  const reEncryptedSettingRows = [];
+  for (const row of secretRows) {
+    if (!row.value) continue;
+    try {
+      const plain = decryptWithKey(row.value, oldKeyBuf, "v1");
+      reEncryptedSettingRows.push({
+        key: row.key,
+        value: encryptWithKey(plain, newKeyBuf, "v1")
+      });
+    } catch {
+      throw new Error(
+        `Cannot rotate TOKEN_ENCRYPTION_KEY: failed to decrypt existing stored secret "${row.key}".`
+      );
+    }
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const keyId = computeKeyFingerprint(newKeyBuf);
+  const maskedValue = maskSecretValue(nextRaw);
+  await db.exec("BEGIN");
+  try {
+    for (const acc of reEncryptedAccountRows) {
+      await db.run(
+        `UPDATE social_accounts SET encrypted_access_token = ?, encrypted_refresh_token = ?, updated_at = ? WHERE id = ?`,
+        [acc.access, acc.refresh, now, acc.id]
+      );
+    }
+    for (const s of reEncryptedSettingRows) {
+      await db.run(`UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`, [
+        s.value,
+        now,
+        s.key
+      ]);
+    }
+    const existingMeta = await db.get(
+      `SELECT key FROM system_settings WHERE key = 'TOKEN_ENCRYPTION_KEY'`
+    );
+    const metaPayload = `kek-wrapped:${keyId}`;
+    if (existingMeta) {
+      await db.run(
+        `UPDATE system_settings SET value = ?, is_secret = 1, source = 'admin', updated_by = ?, updated_at = ? WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
+        [metaPayload, actor.email, now]
+      );
+    } else {
+      await db.run(
+        `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at) VALUES ('TOKEN_ENCRYPTION_KEY', ?, 1, 'admin', ?, ?)`,
+        [metaPayload, actor.email, now]
+      );
+    }
+    await db.exec("COMMIT");
+  } catch (err) {
+    await db.exec("ROLLBACK").catch(() => {
+    });
+    throw err;
+  }
+  wrapTokenEncryptionKeyWithKek(nextRaw, actor.email);
+  await recordAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    action: "admin_setting.encryption_key_rotated",
+    resourceType: "system_settings",
+    resourceId: "TOKEN_ENCRYPTION_KEY",
+    details: `Rotated DEK (Key ID ${keyId}); re-encrypted ${reEncryptedAccountRows.length} account(s) and ${reEncryptedSettingRows.length} secret(s).`,
+    ipAddress
+  });
+  return {
+    keyId,
+    maskedValue,
+    reEncryptedAccounts: reEncryptedAccountRows.length,
+    reEncryptedSettings: reEncryptedSettingRows.length
+  };
+}
+async function updateAdminSetting(key, input, actor, ipAddress = "") {
+  const meta = CATALOG_BY_KEY.get(key);
+  if (!meta) {
+    throw new Error(`Unknown setting key: ${key}`);
+  }
+  const rawValue = typeof input.value === "string" ? input.value.trim() : "";
+  const db = await getDb();
+  if (key === "TOKEN_ENCRYPTION_KEY") {
+    const res = await rotateTokenEncryptionKey(rawValue, Boolean(input.generate), actor, ipAddress);
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "TOKEN_ENCRYPTION_KEY"),
+      message: `TOKEN_ENCRYPTION_KEY rotated safely (${res.reEncryptedAccounts} LinkedIn account(s) and ${res.reEncryptedSettings} secret(s) re-encrypted under Key ID ${res.keyId}).`
+    };
+  }
+  if (key === "SQLITE_PATH") {
+    const inspection = inspectSqliteTargetPath(rawValue);
+    if (!inspection.valid) {
+      throw new Error(inspection.error || "Invalid SQLITE_PATH target.");
+    }
+    if (!inspection.sameAsActive && input.confirmSwitch !== true) {
+      throw new Error(
+        "Switching SQLITE_PATH requires explicit confirmation (confirmSwitch=true) because the application will point to a different database file on next restart."
+      );
+    }
+    stageSqlitePathInBootstrap(rawValue, actor.email);
+    await upsertDbSetting("SQLITE_PATH", rawValue, false, actor.email);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "SQLITE_PATH",
+      details: `Staged SQLITE_PATH=${rawValue} (restart required=${!inspection.sameAsActive})`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "SQLITE_PATH"),
+      pendingRestart: !inspection.sameAsActive,
+      message: inspection.sameAsActive ? "SQLITE_PATH saved (matches active database)." : "SQLITE_PATH staged safely. Restart the application for the new database path to take effect."
+    };
+  }
+  if (key === "SESSION_SECRET") {
+    const nextSecret = input.generate ? crypto6.randomBytes(32).toString("hex") : rawValue;
+    if (nextSecret.length < 32) {
+      throw new Error("SESSION_SECRET must be at least 32 characters long.");
+    }
+    const encrypted = encryptSecret(nextSecret);
+    const updatedAt = await upsertDbSetting("SESSION_SECRET", encrypted, true, actor.email);
+    setRuntimeOverride("SESSION_SECRET", {
+      value: nextSecret,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await db.run("DELETE FROM sessions");
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.session_secret_rotated",
+      resourceType: "system_settings",
+      resourceId: "SESSION_SECRET",
+      details: "SESSION_SECRET updated; all previous sessions invalidated.",
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "SESSION_SECRET"),
+      sessionRotated: true,
+      message: "SESSION_SECRET rotated. All prior active sessions have been invalidated."
+    };
+  }
+  if (key === "ADMIN_PASSCODE") {
+    if (rawValue.length < 8) {
+      throw new Error("ADMIN_PASSCODE must be at least 8 characters long.");
+    }
+    const hashed = await hashPassword(rawValue);
+    const updatedAt = await upsertDbSetting("ADMIN_PASSCODE", hashed, true, actor.email);
+    setRuntimeOverride("ADMIN_PASSCODE", {
+      value: hashed,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    const adminEmail = getEffectiveAdminEmail();
+    await db.run(`UPDATE users SET password_hash = ?, updated_at = ? WHERE LOWER(email) = ?`, [
+      hashed,
+      (/* @__PURE__ */ new Date()).toISOString(),
+      adminEmail
+    ]);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.passcode_updated",
+      resourceType: "system_settings",
+      resourceId: "ADMIN_PASSCODE",
+      details: `Updated scrypt passcode hash for ${adminEmail}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "ADMIN_PASSCODE"),
+      message: "Administrator passcode securely hashed with scrypt and saved."
+    };
+  }
+  if (key === "ADMIN_EMAIL") {
+    const normalized = rawValue.toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+      throw new Error("Please enter a valid administrator email address.");
+    }
+    const prevEmail = getEffectiveAdminEmail();
+    if (normalized !== prevEmail) {
+      const conflict = await db.get(
+        "SELECT id FROM users WHERE LOWER(email) = ? AND LOWER(email) <> ?",
+        [normalized, prevEmail]
+      );
+      if (conflict) {
+        throw new Error(`Another workspace user already uses ${normalized}.`);
+      }
+      await db.run(`UPDATE users SET email = ?, updated_at = ? WHERE LOWER(email) = ?`, [
+        normalized,
+        (/* @__PURE__ */ new Date()).toISOString(),
+        prevEmail
+      ]);
+    }
+    const updatedAt = await upsertDbSetting("ADMIN_EMAIL", normalized, false, actor.email);
+    setRuntimeOverride("ADMIN_EMAIL", {
+      value: normalized,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "ADMIN_EMAIL",
+      details: `Updated primary ADMIN_EMAIL to ${normalized}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "ADMIN_EMAIL"),
+      message: `Administrator email updated to ${normalized}.`
+    };
+  }
+  if (key === "APP_URL") {
+    if (!rawValue) {
+      throw new Error("APP_URL cannot be empty. Use Reset to revert to runtime fallback.");
+    }
+    const normalized = sanitizeSafeHttpUrl(rawValue).replace(/\/+$/, "");
+    const updatedAt = await upsertDbSetting("APP_URL", normalized, false, actor.email);
+    setRuntimeOverride("APP_URL", {
+      value: normalized,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "APP_URL",
+      details: `Updated APP_URL=${normalized}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "APP_URL"),
+      message: `APP_URL saved (${normalized}). Remember to add ${normalized}/auth/callback in LinkedIn Developer Portal.`
+    };
+  }
+  if (key === "LINKEDIN_API_VERSION") {
+    const check = validateLinkedInApiVersion(rawValue);
+    if (!check.valid) {
+      throw new Error(check.note);
+    }
+    const updatedAt = await upsertDbSetting("LINKEDIN_API_VERSION", check.version, false, actor.email);
+    setRuntimeOverride("LINKEDIN_API_VERSION", {
+      value: check.version,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "LINKEDIN_API_VERSION",
+      details: `Updated LINKEDIN_API_VERSION=${check.version}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "LINKEDIN_API_VERSION"),
+      message: check.documented ? `LinkedIn API version set to ${check.version}.` : `LinkedIn API version set to ${check.version} (${check.note}).`
+    };
+  }
+  if (key === "NEWSPLUS_API_BASE") {
+    if (!rawValue) {
+      throw new Error("NEWSPLUS_API_BASE cannot be empty.");
+    }
+    const normalized = sanitizeSafeHttpUrl(rawValue).replace(/\/+$/, "");
+    validateExternalHttpUrl(normalized);
+    const updatedAt = await upsertDbSetting("NEWSPLUS_API_BASE", normalized, false, actor.email);
+    setRuntimeOverride("NEWSPLUS_API_BASE", {
+      value: normalized,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "NEWSPLUS_API_BASE",
+      details: `Updated NEWSPLUS_API_BASE=${normalized}`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "NEWSPLUS_API_BASE"),
+      message: `News+ API endpoint saved (${normalized}).`
+    };
+  }
+  if (key === "LINKEDIN_CLIENT_ID") {
+    if (rawValue.length < 6) {
+      throw new Error("LINKEDIN_CLIENT_ID appears invalid (too short).");
+    }
+    const updatedAt = await upsertDbSetting("LINKEDIN_CLIENT_ID", rawValue, false, actor.email);
+    setRuntimeOverride("LINKEDIN_CLIENT_ID", {
+      value: rawValue,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.updated",
+      resourceType: "system_settings",
+      resourceId: "LINKEDIN_CLIENT_ID",
+      details: "Updated LINKEDIN_CLIENT_ID",
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === "LINKEDIN_CLIENT_ID"),
+      message: "LinkedIn Client ID saved."
+    };
+  }
+  if (key === "LINKEDIN_CLIENT_SECRET" || key === "GEMINI_API_KEY") {
+    if (rawValue.length < 8) {
+      throw new Error(`${key} must be at least 8 characters.`);
+    }
+    const encrypted = encryptSecret(rawValue);
+    const updatedAt = await upsertDbSetting(key, encrypted, true, actor.email);
+    setRuntimeOverride(key, {
+      value: rawValue,
+      source: "admin",
+      updatedAt,
+      updatedBy: actor.email
+    });
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin_setting.secret_updated",
+      resourceType: "system_settings",
+      resourceId: key,
+      details: `Encrypted & updated ${key} (${maskSecretValue(rawValue)})`,
+      ipAddress
+    });
+    const summaries = await getAdminSettingsSummaries();
+    return {
+      setting: summaries.find((s) => s.key === key),
+      message: `${key} encrypted and saved securely.`
+    };
+  }
+  throw new Error(`Unhandled setting key: ${key}`);
+}
+async function resetAdminSetting(key, actor, ipAddress = "") {
+  const meta = CATALOG_BY_KEY.get(key);
+  if (!meta) {
+    throw new Error(`Unknown setting key: ${key}`);
+  }
+  if (!meta.canReset) {
+    throw new Error(
+      `${key} cannot be deleted directly because stored OAuth tokens depend on it. Use Rotate Key instead.`
+    );
+  }
+  const db = await getDb();
+  await db.run("DELETE FROM system_settings WHERE key = ?", [key]);
+  setRuntimeOverride(key, void 0);
+  if (key === "SQLITE_PATH") {
+    clearStagedSqlitePathInBootstrap();
+  }
+  await recordAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    action: "admin_setting.reset",
+    resourceType: "system_settings",
+    resourceId: key,
+    details: `Cleared Admin Dashboard override for ${key}; reverted to env/default.`,
+    ipAddress
+  });
+  const summaries = await getAdminSettingsSummaries();
+  return {
+    setting: summaries.find((s) => s.key === key),
+    message: `${key} reverted to environment / default configuration.`
+  };
+}
+async function bulkUpdateSafeAdminSettings(updates, actor, ipAddress = "") {
+  const blockedKeys = [
+    "SQLITE_PATH",
+    "TOKEN_ENCRYPTION_KEY",
+    "SESSION_SECRET",
+    "ADMIN_PASSCODE"
+  ];
+  const entries = Object.entries(updates).filter(
+    ([, val]) => typeof val === "string" && val.trim().length > 0
+  );
+  if (entries.length === 0) {
+    throw new Error("No changed settings were provided.");
+  }
+  for (const [key] of entries) {
+    if (!isValidAdminSettingKey(key)) {
+      throw new Error(`Invalid setting key: ${key}`);
+    }
+    if (blockedKeys.includes(key)) {
+      throw new Error(
+        `${key} requires explicit confirmation/action and cannot be saved inside batch updates.`
+      );
+    }
+  }
+  const updatedKeys = [];
+  for (const [key, val] of entries) {
+    await updateAdminSetting(key, { value: val }, actor, ipAddress);
+    updatedKeys.push(key);
+  }
+  return {
+    updatedKeys,
+    message: `Saved ${updatedKeys.length} setting(s): ${updatedKeys.join(", ")}.`
+  };
+}
+async function saveServiceDiagnostic(diag) {
+  const db = await getDb();
+  const existing = await db.get(
+    "SELECT service FROM service_diagnostics WHERE service = ?",
+    [diag.service]
+  );
+  const detailsJson = JSON.stringify(diag.details || {});
+  if (existing) {
+    await db.run(
+      `UPDATE service_diagnostics
+       SET status = ?, config_saved = ?, config_valid = ?, service_reachable = ?, account_connected = ?,
+           message = ?, latency_ms = ?, details_json = ?, checked_at = ?, checked_by = ?
+       WHERE service = ?`,
+      [
+        diag.status,
+        diag.configSaved ? 1 : 0,
+        diag.configValid ? 1 : 0,
+        diag.serviceReachable === null ? null : diag.serviceReachable ? 1 : 0,
+        diag.accountConnected === null ? null : diag.accountConnected ? 1 : 0,
+        diag.message,
+        diag.latencyMs,
+        detailsJson,
+        diag.checkedAt,
+        diag.checkedBy,
+        diag.service
+      ]
+    );
+  } else {
+    await db.run(
+      `INSERT INTO service_diagnostics (
+         service, status, config_saved, config_valid, service_reachable, account_connected,
+         message, latency_ms, details_json, checked_at, checked_by
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        diag.service,
+        diag.status,
+        diag.configSaved ? 1 : 0,
+        diag.configValid ? 1 : 0,
+        diag.serviceReachable === null ? null : diag.serviceReachable ? 1 : 0,
+        diag.accountConnected === null ? null : diag.accountConnected ? 1 : 0,
+        diag.message,
+        diag.latencyMs,
+        detailsJson,
+        diag.checkedAt,
+        diag.checkedBy
+      ]
+    );
+  }
+}
+async function testLinkedInConnection(actor, ipAddress = "") {
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
+  const verCheck = validateLinkedInApiVersion(resolveSettingValue("LINKEDIN_API_VERSION", [], DEFAULT_LINKEDIN_API_VERSION).value);
+  const configSaved = Boolean(clientId && clientSecret);
+  const configValid = configSaved && verCheck.valid;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const db = await getDb();
+  const account = await db.get(
+    `SELECT id, display_name, platform_account_id, encrypted_access_token, status, token_expires_at
+     FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`
+  );
+  if (!configSaved) {
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "missing",
+      statusLabel: statusToLabel("missing"),
+      configSaved: false,
+      configValid: false,
+      serviceReachable: null,
+      accountConnected: false,
+      message: "Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET before connecting LinkedIn.",
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { apiVersion: verCheck.version }
+    };
+    await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  if (!verCheck.valid) {
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "invalid",
+      statusLabel: statusToLabel("invalid"),
+      configSaved: true,
+      configValid: false,
+      serviceReachable: null,
+      accountConnected: account?.status === "connected",
+      message: verCheck.note,
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { apiVersion: verCheck.version }
+    };
+    await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  if (!account || account.status === "disconnected" || !account.encrypted_access_token) {
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "ready",
+      statusLabel: statusToLabel("ready"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: null,
+      accountConnected: false,
+      message: "LinkedIn app credentials & API version are valid. Click Connect LinkedIn to authorize your personal profile.",
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { apiVersion: verCheck.version }
+    };
+    await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  let accessToken = "";
+  try {
+    accessToken = decryptWithKey(account.encrypted_access_token, getEffectiveEncryptionKeyBuffer(), "v1");
+  } catch {
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "connection_failed",
+      statusLabel: statusToLabel("connection_failed"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: false,
+      accountConnected: false,
+      message: "Stored LinkedIn OAuth token could not be decrypted with the current TOKEN_ENCRYPTION_KEY. Reconnect LinkedIn.",
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { apiVersion: verCheck.version, accountName: account.display_name }
+    };
+    await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  const start = Date.now();
+  try {
+    const profile = await fetchLinkedInMemberProfile(accessToken);
+    const latencyMs = Date.now() - start;
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "connected",
+      statusLabel: statusToLabel("connected"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: true,
+      accountConnected: true,
+      message: `Verified member token for ${profile.name} (${profile.sub}) via /v2/userinfo.`,
+      latencyMs,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: {
+        apiVersion: verCheck.version,
+        memberName: profile.name,
+        memberSub: profile.sub
+      }
+    };
+    await saveServiceDiagnostic(diag);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_linkedin",
+      resourceType: "service",
+      resourceId: "linkedin",
+      details: `Connected (${profile.name}, ${latencyMs}ms)`,
+      ipAddress
+    });
+    return diag;
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const errMsg = err instanceof Error ? err.message : "LinkedIn verification failed";
+    if (errMsg.includes("(401)")) {
+      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
+        now,
+        account.id
+      ]);
+    }
+    const diag = {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: "connection_failed",
+      statusLabel: statusToLabel("connection_failed"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: false,
+      accountConnected: false,
+      message: `LinkedIn API probe failed: ${errMsg}`,
+      latencyMs,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { apiVersion: verCheck.version, accountName: account.display_name }
+    };
+    await saveServiceDiagnostic(diag);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_linkedin_failed",
+      resourceType: "service",
+      resourceId: "linkedin",
+      details: errMsg,
+      ipAddress
+    });
+    return diag;
+  }
+}
+async function testGeminiConnection(actor, overrideApiKey, ipAddress = "") {
+  const effectiveKey = overrideApiKey !== void 0 ? overrideApiKey.trim() : getEffectiveGeminiApiKey();
+  const isTestingUnsaved = overrideApiKey !== void 0 && overrideApiKey.trim().length > 0;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!effectiveKey || effectiveKey === "MY_GEMINI_API_KEY") {
+    const diag = {
+      service: "gemini",
+      label: "Google Gemini AI Studio",
+      status: "missing",
+      statusLabel: statusToLabel("missing"),
+      configSaved: false,
+      configValid: false,
+      serviceReachable: null,
+      accountConnected: null,
+      message: "GEMINI_API_KEY is not configured yet.",
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { model: GEMINI_MODEL_NAME }
+    };
+    if (!isTestingUnsaved) await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  try {
+    const result = await pingGeminiConnection(effectiveKey);
+    const diag = {
+      service: "gemini",
+      label: "Google Gemini AI Studio",
+      status: "connected",
+      statusLabel: statusToLabel("connected"),
+      configSaved: !isTestingUnsaved || Boolean(getEffectiveGeminiApiKey()),
+      configValid: true,
+      serviceReachable: true,
+      accountConnected: null,
+      message: `Gemini reachable (${result.model}) in ${result.latencyMs}ms.`,
+      latencyMs: result.latencyMs,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { model: result.model }
+    };
+    if (!isTestingUnsaved) {
+      await saveServiceDiagnostic(diag);
+    }
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_gemini",
+      resourceType: "service",
+      resourceId: "gemini",
+      details: `Reachable (${result.model}, ${result.latencyMs}ms)`,
+      ipAddress
+    });
+    return diag;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "Gemini API test failed";
+    const diag = {
+      service: "gemini",
+      label: "Google Gemini AI Studio",
+      status: "connection_failed",
+      statusLabel: statusToLabel("connection_failed"),
+      configSaved: !isTestingUnsaved || Boolean(getEffectiveGeminiApiKey()),
+      configValid: false,
+      serviceReachable: false,
+      accountConnected: null,
+      message: `Gemini API check failed: ${errMsg}`,
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { model: GEMINI_MODEL_NAME }
+    };
+    if (!isTestingUnsaved) {
+      await saveServiceDiagnostic(diag);
+    }
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_gemini_failed",
+      resourceType: "service",
+      resourceId: "gemini",
+      details: errMsg.slice(0, 200),
+      ipAddress
+    });
+    return diag;
+  }
+}
+async function testNewsPlusConnection(actor, overrideBaseUrl, ipAddress = "") {
+  const isTestingUnsaved = overrideBaseUrl !== void 0 && overrideBaseUrl.trim().length > 0;
+  const rawBase = isTestingUnsaved ? overrideBaseUrl.trim() : getEffectiveNewsPlusBaseUrl();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  let normalizedBase = "";
+  try {
+    normalizedBase = sanitizeSafeHttpUrl(rawBase).replace(/\/+$/, "");
+    validateExternalHttpUrl(normalizedBase);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Invalid NEWSPLUS_API_BASE URL";
+    const diag = {
+      service: "newsplus",
+      label: "News+ Editorial API",
+      status: "invalid",
+      statusLabel: statusToLabel("invalid"),
+      configSaved: Boolean(getEffectiveNewsPlusBaseUrl()),
+      configValid: false,
+      serviceReachable: false,
+      accountConnected: null,
+      message: msg,
+      latencyMs: null,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { baseUrl: rawBase }
+    };
+    if (!isTestingUnsaved) await saveServiceDiagnostic(diag);
+    return diag;
+  }
+  const endpoint = `${normalizedBase}/api/articles?limit=1`;
+  const start = Date.now();
+  try {
+    const resp = await fetch(endpoint, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(1e4)
+    });
+    const latencyMs = Date.now() - start;
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} from ${endpoint}`);
+    }
+    const payload = await resp.json();
+    if (!Array.isArray(payload.articles)) {
+      throw new Error("Endpoint responded without an articles array.");
+    }
+    const sampleTitle = payload.articles[0]?.title ? String(payload.articles[0].title).slice(0, 120) : "";
+    const diag = {
+      service: "newsplus",
+      label: "News+ Editorial API",
+      status: "connected",
+      statusLabel: statusToLabel("connected"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: true,
+      accountConnected: null,
+      message: `News+ feed reachable (${payload.articles.length} sample article returned in ${latencyMs}ms).`,
+      latencyMs,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: {
+        baseUrl: normalizedBase,
+        sampleCount: payload.articles.length,
+        sampleTitle
+      }
+    };
+    if (!isTestingUnsaved) await saveServiceDiagnostic(diag);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_newsplus",
+      resourceType: "service",
+      resourceId: "newsplus",
+      details: `Reachable (${normalizedBase}, ${latencyMs}ms)`,
+      ipAddress
+    });
+    return diag;
+  } catch (err) {
+    const latencyMs = Date.now() - start;
+    const msg = err instanceof Error ? err.message : "News+ connectivity check failed";
+    const diag = {
+      service: "newsplus",
+      label: "News+ Editorial API",
+      status: "connection_failed",
+      statusLabel: statusToLabel("connection_failed"),
+      configSaved: true,
+      configValid: true,
+      serviceReachable: false,
+      accountConnected: null,
+      message: `News+ API unreachable: ${msg}`,
+      latencyMs,
+      checkedAt: now,
+      checkedBy: actor.email,
+      details: { baseUrl: normalizedBase }
+    };
+    if (!isTestingUnsaved) await saveServiceDiagnostic(diag);
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "admin.test_newsplus_failed",
+      resourceType: "service",
+      resourceId: "newsplus",
+      details: msg.slice(0, 200),
+      ipAddress
+    });
+    return diag;
+  }
+}
+async function getAdminSettingsPayload() {
+  const db = await getDb();
+  const settings = await getAdminSettingsSummaries();
+  const environment = getEnvironmentStatus();
+  const sqliteInspection = inspectSqliteTargetPath(getConfiguredSqlitePath().value);
+  const storedDiags = await db.query("SELECT * FROM service_diagnostics");
+  const diagMap = new Map(storedDiags.map((r) => [r.service, r]));
+  const latestLinkedInAccount = await db.get(
+    `SELECT status, display_name FROM social_accounts WHERE platform = 'linkedin' ORDER BY updated_at DESC LIMIT 1`
+  );
+  const { clientId, clientSecret } = getEffectiveLinkedInCredentials();
+  const liVer = validateLinkedInApiVersion(
+    resolveSettingValue("LINKEDIN_API_VERSION", [], DEFAULT_LINKEDIN_API_VERSION).value
+  );
+  const liSaved = Boolean(clientId && clientSecret);
+  const liValid = liSaved && liVer.valid;
+  const liConnected = latestLinkedInAccount?.status === "connected";
+  const storedLi = diagMap.get("linkedin");
+  let liStatus = "missing";
+  let liMessage = "Enter LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET to enable OAuth.";
+  if (!liSaved) {
+    liStatus = "missing";
+  } else if (!liValid) {
+    liStatus = "invalid";
+    liMessage = liVer.note;
+  } else if (liConnected) {
+    if (storedLi?.service_reachable === 0 || storedLi?.service_reachable === false) {
+      liStatus = "connection_failed";
+      liMessage = storedLi.message;
+    } else {
+      liStatus = "connected";
+      liMessage = `Connected as ${latestLinkedInAccount?.display_name || "LinkedIn Member"} (API v${liVer.version}).`;
+    }
+  } else if (latestLinkedInAccount?.status === "expired") {
+    liStatus = "connection_failed";
+    liMessage = "LinkedIn token expired. Reconnect LinkedIn OAuth.";
+  } else {
+    liStatus = "ready";
+    liMessage = "App credentials valid. Click Connect LinkedIn to authorize personal profile.";
+  }
+  const geminiKey = getEffectiveGeminiApiKey();
+  const storedGemini = diagMap.get("gemini");
+  let geminiStatus = "missing";
+  let geminiMessage = "Add GEMINI_API_KEY to enable AI Content Studio.";
+  if (geminiKey) {
+    if (storedGemini?.service_reachable === 1 || storedGemini?.service_reachable === true) {
+      geminiStatus = "connected";
+      geminiMessage = storedGemini.message;
+    } else if (storedGemini?.service_reachable === 0 || storedGemini?.service_reachable === false) {
+      geminiStatus = "connection_failed";
+      geminiMessage = storedGemini.message;
+    } else {
+      geminiStatus = "ready";
+      geminiMessage = "API key saved. Run Test Connection to verify reachability.";
+    }
+  }
+  const newsBase = getEffectiveNewsPlusBaseUrl();
+  let newsValid = false;
+  let newsErr = "";
+  try {
+    validateExternalHttpUrl(newsBase);
+    newsValid = true;
+  } catch (e) {
+    newsErr = e instanceof Error ? e.message : "Invalid News+ URL";
+  }
+  const storedNews = diagMap.get("newsplus");
+  let newsStatus = newsValid ? "ready" : "invalid";
+  let newsMessage = newsValid ? `Configured: ${newsBase}/api/articles` : newsErr;
+  if (newsValid && storedNews) {
+    if (storedNews.service_reachable === 1 || storedNews.service_reachable === true) {
+      newsStatus = "connected";
+      newsMessage = storedNews.message;
+    } else if (storedNews.service_reachable === 0 || storedNews.service_reachable === false) {
+      newsStatus = "connection_failed";
+      newsMessage = storedNews.message;
+    }
+  }
+  const dbStatus = environment.sqliteRestartRequired ? "restart_required" : "connected";
+  const dbMessage = environment.sqliteRestartRequired ? `Restart required to switch SQLite database from ${environment.activeSqlitePath} to ${environment.configuredSqlitePath}.` : environment.databaseDialect === "postgres" ? "PostgreSQL connection active and migrations verified." : `SQLite active at ${environment.activeSqlitePath}`;
+  const services = [
+    {
+      service: "linkedin",
+      label: "LinkedIn API & Personal OAuth",
+      status: liStatus,
+      statusLabel: statusToLabel(liStatus),
+      configSaved: liSaved,
+      configValid: liValid,
+      serviceReachable: storedLi?.service_reachable === null || storedLi?.service_reachable === void 0 ? null : Boolean(storedLi.service_reachable),
+      accountConnected: liConnected,
+      message: liMessage,
+      latencyMs: storedLi?.latency_ms ?? null,
+      checkedAt: storedLi?.checked_at ?? null,
+      checkedBy: storedLi?.checked_by ?? "",
+      details: { apiVersion: liVer.version }
+    },
+    {
+      service: "gemini",
+      label: "Google Gemini AI Studio",
+      status: geminiStatus,
+      statusLabel: statusToLabel(geminiStatus),
+      configSaved: Boolean(geminiKey),
+      configValid: Boolean(geminiKey),
+      serviceReachable: storedGemini?.service_reachable === null || storedGemini?.service_reachable === void 0 ? null : Boolean(storedGemini.service_reachable),
+      accountConnected: null,
+      message: geminiMessage,
+      latencyMs: storedGemini?.latency_ms ?? null,
+      checkedAt: storedGemini?.checked_at ?? null,
+      checkedBy: storedGemini?.checked_by ?? "",
+      details: { model: GEMINI_MODEL_NAME }
+    },
+    {
+      service: "newsplus",
+      label: "News+ Editorial API",
+      status: newsStatus,
+      statusLabel: statusToLabel(newsStatus),
+      configSaved: Boolean(newsBase),
+      configValid: newsValid,
+      serviceReachable: storedNews?.service_reachable === null || storedNews?.service_reachable === void 0 ? null : Boolean(storedNews.service_reachable),
+      accountConnected: null,
+      message: newsMessage,
+      latencyMs: storedNews?.latency_ms ?? null,
+      checkedAt: storedNews?.checked_at ?? null,
+      checkedBy: storedNews?.checked_by ?? "",
+      details: { baseUrl: newsBase }
+    },
+    {
+      service: "database",
+      label: environment.databaseDialect === "postgres" ? "PostgreSQL Database" : "SQLite Database",
+      status: dbStatus,
+      statusLabel: statusToLabel(dbStatus),
+      configSaved: true,
+      configValid: sqliteInspection.valid || environment.databaseDialect === "postgres",
+      serviceReachable: true,
+      accountConnected: null,
+      message: dbMessage,
+      latencyMs: null,
+      checkedAt: null,
+      checkedBy: "system",
+      details: {
+        dialect: environment.databaseDialect,
+        activePath: environment.activeSqlitePath,
+        configuredPath: environment.configuredSqlitePath
+      }
+    }
+  ];
+  const restartRequiredKeys = settings.filter((s) => s.pendingRestart).map((s) => s.key);
+  return {
+    settings,
+    services,
+    environment,
+    sqliteInspection,
+    restartRequiredKeys
+  };
+}
+
 // server/worker.ts
 import "dotenv/config";
 var globalWorker = globalThis;
@@ -1703,6 +3561,9 @@ async function runWorkerTick() {
   let recoveredLocks = 0;
   try {
     const db = await getDb();
+    if (!isRuntimeCacheHydrated()) {
+      await hydrateRuntimeConfigCache();
+    }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
     await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
@@ -1776,7 +3637,7 @@ async function runWorkerTick() {
                 articleId: art.id,
                 actorId: "system-worker",
                 actorEmail: "automation@newsplus.ink",
-                useAi: Boolean(process.env["GEMINI_API_KEY"] && process.env["GEMINI_API_KEY"] !== "MY_GEMINI_API_KEY")
+                useAi: Boolean(getEffectiveGeminiApiKey())
               });
             }
           }
@@ -1880,11 +3741,11 @@ function requireAuth(action) {
 }
 async function createSessionForUser(userId) {
   const db = await getDb();
-  const rawToken = crypto5.randomBytes(32).toString("hex");
+  const rawToken = crypto7.randomBytes(32).toString("hex");
   const expiresAt = new Date(Date.now() + SESSION_DURATION_MS).toISOString();
   await db.run(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)`,
-    [crypto5.randomUUID(), userId, hashToken(rawToken), expiresAt]
+    [crypto7.randomUUID(), userId, hashToken(rawToken), expiresAt]
   );
   return rawToken;
 }
@@ -1949,9 +3810,12 @@ function mapAccountRow(row) {
     updatedAt: String(row["updated_at"] || "")
   };
 }
-async function startServer() {
+async function createApp() {
   await getDb();
-  logStartupConfigWarnings();
+  await hydrateRuntimeConfigCache();
+  if (process.env["NEWSPLUS_NO_AUTOSTART"] !== "1") {
+    logStartupConfigWarnings();
+  }
   const app = express();
   app.set("trust proxy", 1);
   app.use((_req, res, next) => {
@@ -1980,14 +3844,15 @@ async function startServer() {
     const db = await getDb();
     const userCountRow = await db.get("SELECT COUNT(*) as cnt FROM users");
     const userCount = Number(userCountRow?.cnt ?? 0);
-    const envPasscodeSet = Boolean(process.env["ADMIN_PASSCODE"]?.trim());
+    const passcodeStatus = getEffectiveAdminPasscodeStatus();
+    const passcodeConfigured = passcodeStatus.source !== "unset";
     const user = await resolveSessionUser(req);
     res.json({
-      needsSetup: userCount === 0 && !envPasscodeSet,
-      envPasscodeConfigured: envPasscodeSet,
+      needsSetup: userCount === 0 && !passcodeConfigured,
+      envPasscodeConfigured: passcodeConfigured,
       authenticated: Boolean(user),
       user,
-      defaultAdminEmail: process.env["ADMIN_EMAIL"]?.trim() || "reberoedu@gmail.com"
+      defaultAdminEmail: getEffectiveAdminEmail()
     });
   });
   app.post("/api/auth/setup", async (req, res) => {
@@ -1996,7 +3861,7 @@ async function startServer() {
       res.status(429).json({ error: "Too many setup attempts. Try again shortly." });
       return;
     }
-    if (process.env["ADMIN_PASSCODE"]?.trim()) {
+    if (getEffectiveAdminPasscodeStatus().source !== "unset") {
       res.status(403).json({ error: "Setup is locked because ADMIN_PASSCODE is configured." });
       return;
     }
@@ -2021,7 +3886,7 @@ async function startServer() {
       res.status(400).json({ error: "Admin password must be at least 8 characters." });
       return;
     }
-    const userId = crypto5.randomUUID();
+    const userId = crypto7.randomUUID();
     const passwordHash = await hashPassword(password);
     await db.run(
       `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, 'admin', ?, 1)`,
@@ -2064,18 +3929,29 @@ async function startServer() {
       return;
     }
     const db = await getDb();
-    const envPasscode = process.env["ADMIN_PASSCODE"]?.trim();
-    const envAdminEmail = (process.env["ADMIN_EMAIL"]?.trim() || "reberoedu@gmail.com").toLowerCase();
+    const passcodeStatus = getEffectiveAdminPasscodeStatus();
+    const effectiveAdminEmail = getEffectiveAdminEmail();
     let user = await db.get("SELECT * FROM users WHERE LOWER(email) = ?", [email]);
-    if (envPasscode && email === envAdminEmail && timingSafeEqualStrings(password, envPasscode)) {
+    let passcodeMatched = false;
+    if (email === effectiveAdminEmail) {
+      if (passcodeStatus.source === "admin" && passcodeStatus.hash) {
+        passcodeMatched = await verifyPassword(password, passcodeStatus.hash);
+      } else if (passcodeStatus.source === "env" && passcodeStatus.envPlain) {
+        passcodeMatched = timingSafeEqualStrings(password, passcodeStatus.envPlain);
+      }
+    }
+    if (passcodeMatched) {
       if (!user) {
-        const adminId = crypto5.randomUUID();
+        const adminId = crypto7.randomUUID();
         const pwHash = await hashPassword(password);
         await db.run(
           `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, 'Julius Musoni', 'admin', ?, 1)`,
           [adminId, email, pwHash]
         );
         user = await db.get("SELECT * FROM users WHERE id = ?", [adminId]);
+      } else if (!user.active) {
+        res.status(401).json({ error: "Invalid credentials." });
+        return;
       }
     } else {
       if (!user || !user.active) {
@@ -2160,7 +4036,7 @@ async function startServer() {
       res.status(409).json({ error: "A user with that email already exists." });
       return;
     }
-    const id = crypto5.randomUUID();
+    const id = crypto7.randomUUID();
     const passwordHash = await hashPassword(password);
     await db.run(
       "INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, ?, ?, ?, ?, 1)",
@@ -2288,7 +4164,7 @@ async function startServer() {
           ]
         );
       } else {
-        accountId = crypto5.randomUUID();
+        accountId = crypto7.randomUUID();
         await db.run(
           `INSERT INTO social_accounts (
              id, platform, account_type, platform_account_id, profile_url,
@@ -2603,14 +4479,14 @@ async function startServer() {
       return;
     }
     const ext = mime.includes("png") ? ".png" : mime.includes("gif") ? ".gif" : ".jpg";
-    const filename = `${crypto5.randomUUID()}${ext}`;
+    const filename = `${crypto7.randomUUID()}${ext}`;
     const uploadsDir = getUploadsDir();
-    const targetPath = path3.resolve(uploadsDir, filename);
-    if (!targetPath.startsWith(uploadsDir + path3.sep)) {
+    const targetPath = path6.resolve(uploadsDir, filename);
+    if (!targetPath.startsWith(uploadsDir + path6.sep)) {
       res.status(400).json({ error: "Invalid upload path." });
       return;
     }
-    fs3.writeFileSync(targetPath, buffer);
+    fs5.writeFileSync(targetPath, buffer);
     res.status(201).json({ url: `/api/uploads/${filename}` });
   });
   app.get("/api/uploads/:filename", requireAuth("view_workspace"), (req, res) => {
@@ -2620,8 +4496,8 @@ async function startServer() {
       return;
     }
     const uploadsDir = getUploadsDir();
-    const resolved = path3.resolve(uploadsDir, filename);
-    if (!resolved.startsWith(uploadsDir + path3.sep) || !fs3.existsSync(resolved)) {
+    const resolved = path6.resolve(uploadsDir, filename);
+    if (!resolved.startsWith(uploadsDir + path6.sep) || !fs5.existsSync(resolved)) {
       res.status(404).json({ error: "Image not found" });
       return;
     }
@@ -2686,7 +4562,7 @@ async function startServer() {
     }
     const settings = await loadAppSettings();
     const approvalRequired = settings.require_approval_for_all || aiGenerated && settings.require_approval_for_ai;
-    const postId = crypto5.randomUUID();
+    const postId = crypto7.randomUUID();
     const now = (/* @__PURE__ */ new Date()).toISOString();
     const status = submitForApproval ? "pending_approval" : "draft";
     await db.run(
@@ -2711,7 +4587,7 @@ async function startServer() {
         status,
         aiGenerated ? 1 : 0,
         approvalRequired ? 1 : 0,
-        `post-${crypto5.randomUUID()}`,
+        `post-${crypto7.randomUUID()}`,
         req.authUser.email,
         now,
         now
@@ -3072,6 +4948,166 @@ async function startServer() {
     const settings = await loadAppSettings();
     res.json({ settings });
   });
+  app.get("/api/admin/settings", requireAuth("manage_settings"), async (_req, res) => {
+    try {
+      const payload = await getAdminSettingsPayload();
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to load admin settings" });
+    }
+  });
+  app.post(
+    "/api/admin/settings/sqlite/inspect",
+    requireAuth("manage_settings"),
+    (req, res) => {
+      const targetPath = String(req.body?.path || "");
+      const inspection = inspectSqliteTargetPath(targetPath);
+      res.json({ inspection });
+    }
+  );
+  app.post(
+    "/api/admin/settings/bulk",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const updates = req.body?.updates && typeof req.body.updates === "object" ? req.body.updates : {};
+      try {
+        const result = await bulkUpdateSafeAdminSettings(
+          updates,
+          { id: req.authUser.id, email: req.authUser.email },
+          getClientIp(req)
+        );
+        const payload = await getAdminSettingsPayload();
+        res.json({ ...result, ...payload });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Bulk update failed" });
+      }
+    }
+  );
+  app.put(
+    "/api/admin/settings/:key",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const key = String(req.params["key"] || "");
+      if (!isValidAdminSettingKey(key)) {
+        res.status(400).json({ error: `Invalid admin setting key: ${key}` });
+        return;
+      }
+      try {
+        const result = await updateAdminSetting(
+          key,
+          {
+            value: typeof req.body?.value === "string" ? req.body.value : void 0,
+            generate: Boolean(req.body?.generate),
+            confirmSwitch: Boolean(req.body?.confirmSwitch)
+          },
+          { id: req.authUser.id, email: req.authUser.email },
+          getClientIp(req)
+        );
+        if (result.sessionRotated) {
+          const freshToken = await createSessionForUser(req.authUser.id);
+          res.cookie(SESSION_COOKIE_NAME, freshToken, {
+            ...BASE_COOKIE_OPTIONS,
+            maxAge: SESSION_DURATION_MS
+          });
+        }
+        const payload = await getAdminSettingsPayload();
+        res.json({
+          setting: result.setting,
+          message: result.message,
+          sessionRotated: Boolean(result.sessionRotated),
+          pendingRestart: Boolean(result.pendingRestart),
+          ...payload
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Failed to update setting" });
+      }
+    }
+  );
+  app.post(
+    "/api/admin/settings/:key/reset",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const key = String(req.params["key"] || "");
+      if (!isValidAdminSettingKey(key)) {
+        res.status(400).json({ error: `Invalid admin setting key: ${key}` });
+        return;
+      }
+      try {
+        const result = await resetAdminSetting(
+          key,
+          { id: req.authUser.id, email: req.authUser.email },
+          getClientIp(req)
+        );
+        const payload = await getAdminSettingsPayload();
+        res.json({
+          setting: result.setting,
+          message: result.message,
+          ...payload
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : "Failed to reset setting" });
+      }
+    }
+  );
+  app.post(
+    "/api/admin/test/linkedin",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const limit = checkRateLimit(`test-li:${req.authUser.id}`, 20, 6e4);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const diagnostic = await testLinkedInConnection(
+        { id: req.authUser.id, email: req.authUser.email },
+        getClientIp(req)
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    }
+  );
+  app.post(
+    "/api/admin/test/gemini",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const limit = checkRateLimit(`test-gem:${req.authUser.id}`, 15, 6e4);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const overrideApiKey = typeof req.body?.apiKey === "string" && req.body.apiKey.trim() ? req.body.apiKey.trim() : void 0;
+      const diagnostic = await testGeminiConnection(
+        { id: req.authUser.id, email: req.authUser.email },
+        overrideApiKey,
+        getClientIp(req)
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    }
+  );
+  app.post(
+    "/api/admin/test/newsplus",
+    requireAuth("manage_settings"),
+    async (req, res) => {
+      const limit = checkRateLimit(`test-np:${req.authUser.id}`, 20, 6e4);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const overrideBaseUrl = typeof req.body?.baseUrl === "string" && req.body.baseUrl.trim() ? req.body.baseUrl.trim() : void 0;
+      const diagnostic = await testNewsPlusConnection(
+        { id: req.authUser.id, email: req.authUser.email },
+        overrideBaseUrl,
+        getClientIp(req)
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    }
+  );
+  return app;
+}
+async function startServer() {
+  const app = await createApp();
   startBackgroundWorker();
   const port = Number(process.env["PORT"] || 3e3);
   if (process.env["NODE_ENV"] !== "production") {
@@ -3079,17 +5115,23 @@ async function startServer() {
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     app.use(vite.middlewares);
   } else {
-    const distPath = path3.resolve(process.cwd(), "dist");
+    const distPath = path6.resolve(process.cwd(), "dist");
     app.use(express.static(distPath));
     app.get(/.*/, (_req, res) => {
-      res.sendFile(path3.join(distPath, "index.html"));
+      res.sendFile(path6.join(distPath, "index.html"));
     });
   }
   app.listen(port, "0.0.0.0", () => {
     console.log(`News+ Social Publisher listening on http://0.0.0.0:${port}`);
   });
 }
-startServer().catch((err) => {
-  console.error("Fatal server startup error:", err);
-  process.exit(1);
-});
+var isTestRunner = process.env["NEWSPLUS_NO_AUTOSTART"] === "1" || Boolean(process.env["NODE_TEST_CONTEXT"]) || process.argv.some((arg) => arg === "--test" || arg.endsWith(".test.ts"));
+if (!isTestRunner) {
+  startServer().catch((err) => {
+    console.error("Fatal server startup error:", err);
+    process.exit(1);
+  });
+}
+export {
+  createApp
+};

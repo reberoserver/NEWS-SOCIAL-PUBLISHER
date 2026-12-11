@@ -2,7 +2,9 @@ import 'dotenv/config';
 import { closeDb, getDb } from './db.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { executePublishPost, loadAppSettings } from './publisher.ts';
+import { getEffectiveGeminiApiKey, isRuntimeCacheHydrated } from './runtimeConfig.ts';
 import { recordAuditLog } from './security.ts';
+import { hydrateRuntimeConfigCache } from './settingsStore.ts';
 
 const globalWorker = globalThis as typeof globalThis & {
   __workerTimer?: ReturnType<typeof setInterval>;
@@ -27,6 +29,9 @@ export async function runWorkerTick(): Promise<{
 
   try {
     const db = await getDb();
+    if (!isRuntimeCacheHydrated()) {
+      await hydrateRuntimeConfigCache();
+    }
     const nowIso = new Date().toISOString();
 
     // Purge expired user sessions and expired OAuth states
@@ -116,7 +121,7 @@ export async function runWorkerTick(): Promise<{
                 articleId: art.id,
                 actorId: 'system-worker',
                 actorEmail: 'automation@newsplus.ink',
-                useAi: Boolean(process.env['GEMINI_API_KEY'] && process.env['GEMINI_API_KEY'] !== 'MY_GEMINI_API_KEY'),
+                useAi: Boolean(getEffectiveGeminiApiKey()),
               });
             }
           }

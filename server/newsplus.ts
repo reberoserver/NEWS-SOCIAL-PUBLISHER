@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { getDb } from './db.ts';
 import { generateLinkedInDraftFromArticle } from './ai.ts';
 import { normalizeHashtags } from './rules.ts';
+import { getEffectiveNewsPlusBaseUrl } from './runtimeConfig.ts';
 import { recordAuditLog } from './security.ts';
 
 interface RawNewsPlusArticle {
@@ -19,7 +20,7 @@ interface RawNewsPlusArticle {
 }
 
 export function getNewsPlusBaseUrl(): string {
-  return (process.env['NEWSPLUS_API_BASE']?.trim() || 'https://newsplus.ink').replace(/\/+$/, '');
+  return getEffectiveNewsPlusBaseUrl();
 }
 
 export function decodeHtmlEntities(input: string): string {

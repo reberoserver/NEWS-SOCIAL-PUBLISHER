@@ -2,9 +2,64 @@
 import "dotenv/config";
 
 // server/db.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+import { Pool } from "pg";
+
+// server/runtimeConfig.ts
 import fs from "node:fs";
 import path from "node:path";
-import { Pool } from "pg";
+var globalCfg = globalThis;
+function getState() {
+  if (!globalCfg.__newsplusRuntimeConfig) {
+    globalCfg.__newsplusRuntimeConfig = {
+      overrides: {},
+      hydrated: false
+    };
+  }
+  return globalCfg.__newsplusRuntimeConfig;
+}
+function getBootstrapConfigPath() {
+  const custom = process.env["BOOTSTRAP_CONFIG_PATH"]?.trim();
+  if (custom) return path.resolve(process.cwd(), custom);
+  return path.resolve(process.cwd(), "data", ".bootstrap-config.json");
+}
+function readBootstrapConfig() {
+  const cfgPath = getBootstrapConfigPath();
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function setActiveSqlitePath(resolvedPath) {
+  getState().activeSqlitePath = resolvedPath;
+}
+function getConfiguredSqlitePath() {
+  const bootstrap = readBootstrapConfig();
+  if (bootstrap.sqlitePath && bootstrap.sqlitePath.trim()) {
+    return {
+      value: bootstrap.sqlitePath.trim(),
+      source: "admin",
+      updatedAt: bootstrap.sqlitePathUpdatedAt ?? null,
+      updatedBy: bootstrap.sqlitePathUpdatedBy ?? ""
+    };
+  }
+  const envVal = process.env["SQLITE_PATH"]?.trim();
+  if (envVal) {
+    return { value: envVal, source: "env", updatedAt: null, updatedBy: "" };
+  }
+  return {
+    value: "./data/newsplus_publisher.db",
+    source: "default",
+    updatedAt: null,
+    updatedBy: ""
+  };
+}
+
+// server/db.ts
 function toPgPlaceholders(sql) {
   let index = 0;
   let inSingleQuote = false;
@@ -38,9 +93,9 @@ var SqliteDbClient = class _SqliteDbClient {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
   static async open(filePath) {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    const dir = path2.dirname(filePath);
+    if (!fs2.existsSync(dir)) {
+      fs2.mkdirSync(dir, { recursive: true });
     }
     let sqliteMod;
     try {
@@ -103,13 +158,13 @@ var PostgresDbClient = class {
 };
 var globalDb = globalThis;
 async function runMigrations(db) {
-  const dir = path.resolve(
+  const dir = path2.resolve(
     process.cwd(),
     "migrations",
     db.dialect === "postgres" ? "postgres" : "sqlite"
   );
-  if (!fs.existsSync(dir)) return;
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  if (!fs2.existsSync(dir)) return;
+  const files = fs2.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
   if (db.dialect === "postgres") {
     await db.exec(
       `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`
@@ -125,7 +180,7 @@ async function runMigrations(db) {
       [file]
     );
     if (existing) continue;
-    const sql = fs.readFileSync(path.join(dir, file), "utf8");
+    const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
     await db.exec("BEGIN");
     try {
       await db.exec(sql);
@@ -160,9 +215,16 @@ async function getDb() {
   if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
   globalDb.__newsplusDbInit = (async () => {
     const pgUrl = process.env["DATABASE_URL"]?.trim();
-    const client = pgUrl ? new PostgresDbClient(pgUrl) : await SqliteDbClient.open(
-      path.resolve(process.cwd(), process.env["SQLITE_PATH"] || "./data/newsplus_publisher.db")
-    );
+    let client;
+    if (pgUrl) {
+      client = new PostgresDbClient(pgUrl);
+      setActiveSqlitePath(void 0);
+    } else {
+      const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
+      const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
+      client = await SqliteDbClient.open(resolvedSqlitePath);
+      setActiveSqlitePath(resolvedSqlitePath);
+    }
     await runMigrations(client);
     globalDb.__newsplusDb = client;
     return client;

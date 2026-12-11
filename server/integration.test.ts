@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
+import { createApp } from '../server.ts';
 import { getEnvironmentStatus } from './config.ts';
 import { closeDb, getDb, runMigrations } from './db.ts';
 import { LinkedInApiError, validateLinkedInApiVersion } from './linkedin.ts';
@@ -11,6 +13,11 @@ import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts'
 import { consumeOAuthState, createOAuthState } from './oauthHelpers.ts';
 import { executePublishPost, getUploadsDir } from './publisher.ts';
 import { resolvePostStatusAfterEdit } from './rules.ts';
+import {
+  getBootstrapConfigPath,
+  getKekFilePath,
+  readBootstrapConfig,
+} from './runtimeConfig.ts';
 import {
   decryptSecret,
   encryptSecret,
@@ -20,14 +27,23 @@ import {
   validateExternalHttpUrl,
   verifyPassword,
 } from './security.ts';
+import {
+  hydrateRuntimeConfigCache,
+  inspectSqliteTargetPath,
+  resetRuntimeConfigForTesting,
+  rotateTokenEncryptionKey,
+} from './settingsStore.ts';
 import { runWorkerTick } from './worker.ts';
 
 let tempDir = '';
 let tempDbPath = '';
+let tempBootstrapPath = '';
 let originalSqlitePath: string | undefined;
 let originalDbUrl: string | undefined;
 let originalTokenKey: string | undefined;
 let originalSessionSecret: string | undefined;
+let originalBootstrapPath: string | undefined;
+let originalNoAutostart: string | undefined;
 let originalFetch: typeof globalThis.fetch;
 
 const TINY_PNG = Buffer.from(
@@ -40,19 +56,26 @@ before(async () => {
   originalDbUrl = process.env['DATABASE_URL'];
   originalTokenKey = process.env['TOKEN_ENCRYPTION_KEY'];
   originalSessionSecret = process.env['SESSION_SECRET'];
+  originalBootstrapPath = process.env['BOOTSTRAP_CONFIG_PATH'];
+  originalNoAutostart = process.env['NEWSPLUS_NO_AUTOSTART'];
   originalFetch = globalThis.fetch;
 
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'newsplus-pub-test-'));
   tempDbPath = path.join(tempDir, 'test.db');
+  tempBootstrapPath = path.join(tempDir, '.bootstrap-config.json');
 
   delete process.env['DATABASE_URL'];
+  process.env['NEWSPLUS_NO_AUTOSTART'] = '1';
+  process.env['BOOTSTRAP_CONFIG_PATH'] = tempBootstrapPath;
   process.env['SQLITE_PATH'] = tempDbPath;
   process.env['SESSION_SECRET'] = 'test-session-secret-with-at-least-32-chars-1234';
   process.env['TOKEN_ENCRYPTION_KEY'] =
     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
   await closeDb();
+  resetRuntimeConfigForTesting();
   const db = await getDb();
+  await hydrateRuntimeConfigCache();
   // Keep News+ background sync disabled during deterministic worker unit tests unless explicitly invoked
   await db.run(`UPDATE app_settings SET value = 'false' WHERE key = 'auto_fetch_newsplus'`);
 });
@@ -60,6 +83,7 @@ before(async () => {
 after(async () => {
   globalThis.fetch = originalFetch;
   await closeDb();
+  resetRuntimeConfigForTesting();
   if (originalSqlitePath !== undefined) process.env['SQLITE_PATH'] = originalSqlitePath;
   else delete process.env['SQLITE_PATH'];
   if (originalDbUrl !== undefined) process.env['DATABASE_URL'] = originalDbUrl;
@@ -67,6 +91,10 @@ after(async () => {
   else delete process.env['TOKEN_ENCRYPTION_KEY'];
   if (originalSessionSecret !== undefined) process.env['SESSION_SECRET'] = originalSessionSecret;
   else delete process.env['SESSION_SECRET'];
+  if (originalBootstrapPath !== undefined) process.env['BOOTSTRAP_CONFIG_PATH'] = originalBootstrapPath;
+  else delete process.env['BOOTSTRAP_CONFIG_PATH'];
+  if (originalNoAutostart !== undefined) process.env['NEWSPLUS_NO_AUTOSTART'] = originalNoAutostart;
+  else delete process.env['NEWSPLUS_NO_AUTOSTART'];
 
   if (tempDir && fs.existsSync(tempDir)) {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -83,7 +111,12 @@ test('migrations 001, 002 & 003 apply idempotently with expected tables and inde
   );
   assert.deepEqual(
     migrations.map((m) => m.version),
-    ['001_initial.sql', '002_indexes_and_validation.sql', '003_oauth_and_worker_locks.sql'],
+    [
+      '001_initial.sql',
+      '002_indexes_and_validation.sql',
+      '003_oauth_and_worker_locks.sql',
+      '004_system_settings.sql',
+    ],
   );
 
   const indexes = await db.query<{ name: string }>(
@@ -590,4 +623,461 @@ test('end-to-end DB + LinkedIn API mock publishing: approval gate, text post, ar
   );
   assert.equal(histFail?.status, 'failed');
   assert.match(histFail?.error_details || '', /Invalid access token/i);
+});
+
+test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotation, session rotation, SQLITE_PATH guards, OAuth callback, and News+ retrieval', async () => {
+  const realFetch = originalFetch;
+  const app = await createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const httpCall = async (
+    route: string,
+    opts: {
+      method?: string;
+      cookie?: string;
+      body?: unknown;
+      origin?: string;
+    } = {},
+  ) => {
+    const headers: Record<string, string> = {};
+    if (opts.cookie) headers['Cookie'] = opts.cookie;
+    if (opts.method && opts.method !== 'GET') {
+      headers['Origin'] = opts.origin ?? baseUrl;
+    }
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const resp = await realFetch(`${baseUrl}${route}`, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      redirect: 'manual',
+    });
+    const setCookies =
+      typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
+    const text = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, json, text, setCookies };
+  };
+
+  try {
+    const db = await getDb();
+
+    // Create editor and viewer users alongside seeded admin (reberoedu@gmail.com / ReberoAdmin#2026)
+    const editorId = crypto.randomUUID();
+    const viewerId = crypto.randomUUID();
+    await db.run(
+      `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, 'editor@newsplus.ink', 'News Editor', 'editor', ?, 1)`,
+      [editorId, await hashPassword('EditorPass#2026')],
+    );
+    await db.run(
+      `INSERT INTO users (id, email, name, role, password_hash, active) VALUES (?, 'viewer@newsplus.ink', 'News Viewer', 'viewer', ?, 1)`,
+      [viewerId, await hashPassword('ViewerPass#2026')],
+    );
+
+    // 1. Unauthenticated requests blocked with 401
+    const unauthSettings = await httpCall('/api/admin/settings');
+    assert.equal(unauthSettings.status, 401);
+
+    // 2. Editor & Viewer blocked with 403
+    const editorLogin = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'editor@newsplus.ink', password: 'EditorPass#2026' },
+    });
+    assert.equal(editorLogin.status, 200);
+    const editorCookie = editorLogin.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    const viewerLogin = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'viewer@newsplus.ink', password: 'ViewerPass#2026' },
+    });
+    assert.equal(viewerLogin.status, 200);
+    const viewerCookie = viewerLogin.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    for (const cookie of [editorCookie, viewerCookie]) {
+      assert.equal((await httpCall('/api/admin/settings', { cookie })).status, 403);
+      assert.equal(
+        (
+          await httpCall('/api/admin/settings/APP_URL', {
+            method: 'PUT',
+            cookie,
+            body: { value: 'https://evil.example', confirmSwitch: true },
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (await httpCall('/api/admin/test/newsplus', { method: 'POST', cookie, body: {} })).status,
+        403,
+      );
+      assert.equal(
+        (await httpCall('/api/admin/test/gemini', { method: 'POST', cookie, body: {} })).status,
+        403,
+      );
+      assert.equal(
+        (await httpCall('/api/admin/test/linkedin', { method: 'POST', cookie, body: {} })).status,
+        403,
+      );
+    }
+
+    // 3. Log in as Admin
+    const adminLogin = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: 'ReberoAdmin#2026' },
+    });
+    assert.equal(adminLogin.status, 200);
+    let adminCookie = adminLogin.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // 4. Reject invalid inputs (invalid LinkedIn version, XSS APP_URL, loopback SSRF NEWSPLUS_API_BASE)
+    const badVer = await httpCall('/api/admin/settings/LINKEDIN_API_VERSION', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: '202501' },
+    });
+    assert.equal(badVer.status, 400);
+
+    const badAppUrl = await httpCall('/api/admin/settings/APP_URL', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: 'javascript:alert(1)', confirmSwitch: true },
+    });
+    assert.equal(badAppUrl.status, 400);
+
+    const badNewsUrl = await httpCall('/api/admin/settings/NEWSPLUS_API_BASE', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: 'http://127.0.0.1:8080' },
+    });
+    assert.equal(badNewsUrl.status, 400);
+
+    // 5. Save real Admin Settings & verify encryption at rest + masking in API response
+    const liSecretPlain = 'li-client-secret-top-secret-98765';
+    const geminiKeyPlain = 'AIzaSyFakeTestGeminiSecretKeyValue12345';
+
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/APP_URL', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: baseUrl, confirmSwitch: true },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/LINKEDIN_CLIENT_ID', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: '77mockclientid99' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/LINKEDIN_CLIENT_SECRET', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: liSecretPlain },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/LINKEDIN_API_VERSION', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: '202604' },
+        })
+      ).status,
+      200,
+    );
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/GEMINI_API_KEY', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: geminiKeyPlain },
+        })
+      ).status,
+      200,
+    );
+
+    const settingsResp = await httpCall('/api/admin/settings', { cookie: adminCookie });
+    assert.equal(settingsResp.status, 200);
+    assert.equal(settingsResp.text.includes(liSecretPlain), false);
+    assert.equal(settingsResp.text.includes(geminiKeyPlain), false);
+
+    // Verify encrypted DB values at rest
+    const dbLiSecret = await db.get<{ value: string; is_secret: number }>(
+      `SELECT value, is_secret FROM system_settings WHERE key = 'LINKEDIN_CLIENT_SECRET'`,
+    );
+    assert.equal(dbLiSecret?.is_secret, 1);
+    assert.equal(dbLiSecret?.value.startsWith('v1:'), true);
+    assert.equal(dbLiSecret?.value.includes(liSecretPlain), false);
+
+    // 6. Persist across simulated cold restart (closeDb + reset cache + hydrate)
+    await closeDb();
+    resetRuntimeConfigForTesting();
+    await getDb();
+    await hydrateRuntimeConfigCache();
+
+    const afterRestartResp = await httpCall('/api/admin/settings', { cookie: adminCookie });
+    assert.equal(afterRestartResp.status, 200);
+    const settingsArray = afterRestartResp.json?.['settings'] as Array<Record<string, unknown>>;
+    const verItem = settingsArray.find((s) => s['key'] === 'LINKEDIN_API_VERSION');
+    assert.equal(verItem?.['value'], '202604');
+    assert.equal(verItem?.['source'], 'admin');
+    assert.equal(decryptSecret((await (await getDb()).get<{ value: string }>(`SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`))!.value), geminiKeyPlain);
+
+    // 7. KEK-wrapped TOKEN_ENCRYPTION_KEY & safe atomic DEK rotation
+    const newDekHex = crypto.randomBytes(32).toString('hex');
+    const rotateRes = await httpCall('/api/admin/settings/TOKEN_ENCRYPTION_KEY', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: newDekHex, confirmSwitch: true },
+    });
+    assert.equal(rotateRes.status, 200);
+    assert.equal(rotateRes.text.includes(newDekHex), false);
+
+    const bootCfg = readBootstrapConfig();
+    assert.equal(Boolean(bootCfg.wrappedTokenEncryptionKey?.startsWith('kek1:')), true);
+    assert.equal(fs.existsSync(getBootstrapConfigPath()), true);
+    assert.equal(fs.existsSync(getKekFilePath()), true);
+
+    // Secrets & social_accounts tokens must still decrypt cleanly after rotation + restart!
+    await closeDb();
+    resetRuntimeConfigForTesting();
+    await getDb();
+    await hydrateRuntimeConfigCache();
+    const dbAfterRot = await getDb();
+    const reEncryptedGem = await dbAfterRot.get<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`,
+    );
+    assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
+
+    // Also test failed rotation rollback safety if an existing token is corrupted
+    const corruptAccId = crypto.randomUUID();
+    const existingAdmin = await dbAfterRot.get<{ id: string }>(
+      `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+    );
+    await dbAfterRot.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, status, connected_by)
+       VALUES (?, 'linkedin', 'personal', 'corrupt-sub', 'Corrupt Acc', 'v1:bad:bad:bad', 'expired', ?)`,
+      [corruptAccId, existingAdmin!.id],
+    );
+    await assert.rejects(() =>
+      rotateTokenEncryptionKey(undefined, true, { id: existingAdmin!.id, email: 'reberoedu@gmail.com' }),
+    );
+    // Clean up corrupt row and ensure previous key still decrypts GEMINI_API_KEY intact
+    await dbAfterRot.run('DELETE FROM social_accounts WHERE id = ?', [corruptAccId]);
+    assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
+
+    // 8. SESSION_SECRET rotation invalidates previous session cookie
+    const oldAdminCookie = adminCookie;
+    const sessRotate = await httpCall('/api/admin/settings/SESSION_SECRET', {
+      method: 'PUT',
+      cookie: oldAdminCookie,
+      body: { generate: true, confirmSwitch: true },
+    });
+    assert.equal(sessRotate.status, 200);
+    assert.equal(sessRotate.json?.['sessionRotated'], true);
+    // Old cookie must fail with 401
+    assert.equal((await httpCall('/api/admin/settings', { cookie: oldAdminCookie })).status, 401);
+    // New cookie returned by rotation works
+    adminCookie = sessRotate.setCookies.map((c) => c.split(';')[0]).join('; ');
+    assert.equal((await httpCall('/api/admin/settings', { cookie: adminCookie })).status, 200);
+
+    // 9. SQLITE_PATH safe inspection, confirmation guard, & restart-required state (never mutates live DB)
+    const stagedSqliteTarget = path.join(tempDir, 'staged-next.db');
+    const inspectRes = await httpCall('/api/admin/settings/sqlite/inspect', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { path: stagedSqliteTarget },
+    });
+    assert.equal(inspectRes.status, 200);
+    assert.equal((inspectRes.json?.['inspection'] as Record<string, unknown>)['valid'], true);
+    assert.equal((inspectRes.json?.['inspection'] as Record<string, unknown>)['fileExists'], false);
+
+    // Reject without confirmation
+    const unconfirmedSqlite = await httpCall('/api/admin/settings/SQLITE_PATH', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: stagedSqliteTarget },
+    });
+    assert.equal(unconfirmedSqlite.status, 400);
+
+    // Stage with confirmation -> marks pendingRestart=true, does NOT create file prematurely
+    const confirmedSqlite = await httpCall('/api/admin/settings/SQLITE_PATH', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: stagedSqliteTarget, confirmSwitch: true },
+    });
+    assert.equal(confirmedSqlite.status, 200);
+    assert.equal(confirmedSqlite.json?.['pendingRestart'], true);
+    assert.equal(fs.existsSync(stagedSqliteTarget), false);
+    assert.equal(inspectSqliteTargetPath(stagedSqliteTarget).sameAsActive, false);
+
+    // Reset SQLITE_PATH override so subsequent tests stay on tempDbPath
+    const resetSqlite = await httpCall('/api/admin/settings/SQLITE_PATH/reset', {
+      method: 'POST',
+      cookie: adminCookie,
+    });
+    assert.equal(resetSqlite.status, 200);
+
+    // 10. ADMIN_PASSCODE scrypt hashing & login verification
+    const newPasscode = 'KigaliAdmin#2027!';
+    const passUpdate = await httpCall('/api/admin/settings/ADMIN_PASSCODE', {
+      method: 'PUT',
+      cookie: adminCookie,
+      body: { value: newPasscode },
+    });
+    assert.equal(passUpdate.status, 200);
+    assert.equal(passUpdate.text.includes(newPasscode), false);
+    const dbPassRow = await dbAfterRot.get<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = 'ADMIN_PASSCODE'`,
+    );
+    assert.equal(dbPassRow?.value.startsWith('scrypt:'), true);
+
+    const oldPassFail = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: 'ReberoAdmin#2026' },
+    });
+    assert.equal(oldPassFail.status, 401);
+
+    const newPassOk = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: newPasscode },
+    });
+    assert.equal(newPassOk.status, 200);
+    adminCookie = newPassOk.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // 11. News+ connectivity test (failed then reachable) + News+ /api/articles retrieval
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('https://newsplus.ink/api/articles')) {
+        return new Response('Upstream error', { status: 503 });
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    const newsFail = await httpCall('/api/admin/test/newsplus', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(newsFail.status, 200);
+    assert.equal((newsFail.json?.['diagnostic'] as Record<string, unknown>)['status'], 'connection_failed');
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('https://newsplus.ink/api/articles')) {
+        return new Response(
+          JSON.stringify({ articles: [{ id: 'ping-1', title: 'Rwanda Tech Summit' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    const newsOk = await httpCall('/api/admin/test/newsplus', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(newsOk.status, 200);
+    assert.equal((newsOk.json?.['diagnostic'] as Record<string, unknown>)['status'], 'connected');
+    assert.equal((newsOk.json?.['diagnostic'] as Record<string, unknown>)['serviceReachable'], true);
+
+    const articlesRes = await httpCall('/api/articles', { cookie: adminCookie });
+    assert.equal(articlesRes.status, 200);
+    assert.equal(Array.isArray(articlesRes.json?.['articles']), true);
+    assert.equal((articlesRes.json?.['articles'] as unknown[]).length >= 1, true);
+
+    // 12. LinkedIn OAuth HTTP flow (/api/linkedin/auth-url -> /auth/callback -> /api/admin/test/linkedin)
+    //     Mock ONLY LinkedIn token & userinfo exchange; never publish any LinkedIn post!
+    const authUrlRes = await httpCall('/api/linkedin/auth-url', { cookie: adminCookie });
+    assert.equal(authUrlRes.status, 200);
+    const authorizeUrl = new URL(String(authUrlRes.json?.['url']));
+    assert.equal(authorizeUrl.searchParams.get('client_id'), '77mockclientid99');
+    const oauthState = authorizeUrl.searchParams.get('state') || '';
+    const oauthNonceCookie = authUrlRes.setCookies
+      .find((c) => c.startsWith('linkedin_oauth_nonce='))!
+      .split(';')[0];
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url === 'https://www.linkedin.com/oauth/v2/accessToken') {
+        return new Response(
+          JSON.stringify({
+            access_token: 'mock-oauth-live-access-token',
+            expires_in: 5184000,
+            refresh_token: 'mock-oauth-refresh-token',
+            scope: 'openid profile email w_member_social',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url === 'https://api.linkedin.com/v2/userinfo') {
+        return new Response(
+          JSON.stringify({
+            sub: 'julius-oauth-sub-999',
+            name: 'Julius Musoni',
+            email: 'reberoedu@gmail.com',
+            picture: '',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    const cbRes = await httpCall(
+      `/auth/callback?code=mock-auth-code&state=${encodeURIComponent(oauthState)}`,
+      { cookie: `${adminCookie}; ${oauthNonceCookie}` },
+    );
+    assert.equal(cbRes.status, 200);
+    assert.match(cbRes.text, /OAUTH_AUTH_SUCCESS/);
+
+    // Verify Test LinkedIn Connection endpoint hits /v2/userinfo cleanly and reports connected
+    const liTestRes = await httpCall('/api/admin/test/linkedin', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(liTestRes.status, 200);
+    const liDiag = liTestRes.json?.['diagnostic'] as Record<string, unknown>;
+    assert.equal(liDiag['status'], 'connected');
+    assert.equal(liDiag['accountConnected'], true);
+    assert.equal(liDiag['serviceReachable'], true);
+
+    // 13. Gemini connection test error handling with invalid/mocked failed key
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    const gemFailRes = await httpCall('/api/admin/test/gemini', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(gemFailRes.status, 200);
+    assert.equal((gemFailRes.json?.['diagnostic'] as Record<string, unknown>)['status'], 'connection_failed');
+  } finally {
+    globalThis.fetch = originalFetch;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

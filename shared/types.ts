@@ -12,6 +12,125 @@ export type PostStatus =
 
 export type AccountStatus = 'connected' | 'expired' | 'disconnected';
 
+export type SettingSource = 'admin' | 'env' | 'default' | 'unset';
+
+export type SettingHealthStatus =
+  | 'ready'
+  | 'missing'
+  | 'invalid'
+  | 'connected'
+  | 'connection_failed'
+  | 'restart_required';
+
+export type AdminSettingKey =
+  | 'APP_URL'
+  | 'LINKEDIN_CLIENT_ID'
+  | 'LINKEDIN_CLIENT_SECRET'
+  | 'LINKEDIN_API_VERSION'
+  | 'SQLITE_PATH'
+  | 'SESSION_SECRET'
+  | 'TOKEN_ENCRYPTION_KEY'
+  | 'GEMINI_API_KEY'
+  | 'NEWSPLUS_API_BASE'
+  | 'ADMIN_EMAIL'
+  | 'ADMIN_PASSCODE';
+
+export type AdminSettingGroup =
+  | 'runtime'
+  | 'linkedin'
+  | 'security'
+  | 'services'
+  | 'admin_access';
+
+export interface AdminSettingSummary {
+  key: AdminSettingKey;
+  label: string;
+  description: string;
+  group: AdminSettingGroup;
+  isSecret: boolean;
+  canGenerate: boolean;
+  canReset: boolean;
+  requiresRestartOnChange: boolean;
+  requiresConfirmation: boolean;
+  pendingRestart: boolean;
+  source: SettingSource;
+  configured: boolean;
+  valid: boolean;
+  status: SettingHealthStatus;
+  statusLabel: string;
+  value: string;
+  maskedValue: string;
+  validationMessage: string;
+  updatedAt: string | null;
+  updatedBy: string;
+}
+
+export interface ServiceConnectionDiagnostic {
+  service: 'linkedin' | 'gemini' | 'newsplus' | 'database';
+  label: string;
+  status: SettingHealthStatus;
+  statusLabel: string;
+  configSaved: boolean;
+  configValid: boolean;
+  serviceReachable: boolean | null;
+  accountConnected: boolean | null;
+  message: string;
+  latencyMs: number | null;
+  checkedAt: string | null;
+  checkedBy: string;
+  details: Record<string, string | number | boolean | null>;
+}
+
+export interface SqliteInspectionResult {
+  inputPath: string;
+  resolvedPath: string;
+  activePath: string;
+  sameAsActive: boolean;
+  valid: boolean;
+  error?: string;
+  fileExists: boolean;
+  isDirectory: boolean;
+  sizeBytes: number;
+  parentDir: string;
+  parentDirExists: boolean;
+  writable: boolean;
+  warning: string;
+}
+
+export interface EnvCheckItem {
+  key: string;
+  requiredFor: string;
+  configured: boolean;
+  valid: boolean;
+  source: SettingSource;
+  pendingRestart?: boolean;
+  note: string;
+}
+
+export interface EnvironmentStatusReport {
+  readyForProduction: boolean;
+  nodeVersion: string;
+  databaseDialect: 'postgres' | 'sqlite';
+  activeSqlitePath: string;
+  configuredSqlitePath: string;
+  sqliteRestartRequired: boolean;
+  linkedinConfigured: boolean;
+  geminiConfigured: boolean;
+  appUrl: string;
+  linkedinApiVersion: string;
+  newsplusApiBase: string;
+  warnings: string[];
+  checks: EnvCheckItem[];
+}
+
+export interface AdminSettingsResponse {
+  settings: AdminSettingSummary[];
+  services: ServiceConnectionDiagnostic[];
+  environment: EnvironmentStatusReport;
+  sqliteInspection: SqliteInspectionResult;
+  restartRequiredKeys: AdminSettingKey[];
+}
+
 export interface WorkspaceUser {
   id: string;
   email: string;

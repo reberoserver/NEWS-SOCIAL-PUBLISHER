@@ -52,6 +52,22 @@ import {
   timingSafeEqualStrings,
   verifyPassword,
 } from './server/security.ts';
+import {
+  getEffectiveAdminEmail,
+  getEffectiveAdminPasscodeStatus,
+} from './server/runtimeConfig.ts';
+import {
+  bulkUpdateSafeAdminSettings,
+  getAdminSettingsPayload,
+  hydrateRuntimeConfigCache,
+  inspectSqliteTargetPath,
+  isValidAdminSettingKey,
+  resetAdminSetting,
+  testGeminiConnection,
+  testLinkedInConnection,
+  testNewsPlusConnection,
+  updateAdminSetting,
+} from './server/settingsStore.ts';
 import { startBackgroundWorker } from './server/worker.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -221,9 +237,12 @@ function mapAccountRow(row: Record<string, unknown>): SocialAccountSummary {
   };
 }
 
-async function startServer() {
+export async function createApp(): Promise<express.Express> {
   await getDb();
-  logStartupConfigWarnings();
+  await hydrateRuntimeConfigCache();
+  if (process.env['NEWSPLUS_NO_AUTOSTART'] !== '1') {
+    logStartupConfigWarnings();
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -263,15 +282,16 @@ async function startServer() {
     const db = await getDb();
     const userCountRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
     const userCount = Number(userCountRow?.cnt ?? 0);
-    const envPasscodeSet = Boolean(process.env['ADMIN_PASSCODE']?.trim());
+    const passcodeStatus = getEffectiveAdminPasscodeStatus();
+    const passcodeConfigured = passcodeStatus.source !== 'unset';
     const user = await resolveSessionUser(req);
 
     res.json({
-      needsSetup: userCount === 0 && !envPasscodeSet,
-      envPasscodeConfigured: envPasscodeSet,
+      needsSetup: userCount === 0 && !passcodeConfigured,
+      envPasscodeConfigured: passcodeConfigured,
       authenticated: Boolean(user),
       user,
-      defaultAdminEmail: process.env['ADMIN_EMAIL']?.trim() || 'reberoedu@gmail.com',
+      defaultAdminEmail: getEffectiveAdminEmail(),
     });
   });
 
@@ -281,7 +301,7 @@ async function startServer() {
       res.status(429).json({ error: 'Too many setup attempts. Try again shortly.' });
       return;
     }
-    if (process.env['ADMIN_PASSCODE']?.trim()) {
+    if (getEffectiveAdminPasscodeStatus().source !== 'unset') {
       res.status(403).json({ error: 'Setup is locked because ADMIN_PASSCODE is configured.' });
       return;
     }
@@ -359,8 +379,8 @@ async function startServer() {
     }
 
     const db = await getDb();
-    const envPasscode = process.env['ADMIN_PASSCODE']?.trim();
-    const envAdminEmail = (process.env['ADMIN_EMAIL']?.trim() || 'reberoedu@gmail.com').toLowerCase();
+    const passcodeStatus = getEffectiveAdminPasscodeStatus();
+    const effectiveAdminEmail = getEffectiveAdminEmail();
 
     let user = await db.get<{
       id: string;
@@ -372,8 +392,16 @@ async function startServer() {
       created_at: string;
     }>('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
 
-    // Configured ADMIN_PASSCODE overrides fallback for the primary admin email
-    if (envPasscode && email === envAdminEmail && timingSafeEqualStrings(password, envPasscode)) {
+    let passcodeMatched = false;
+    if (email === effectiveAdminEmail) {
+      if (passcodeStatus.source === 'admin' && passcodeStatus.hash) {
+        passcodeMatched = await verifyPassword(password, passcodeStatus.hash);
+      } else if (passcodeStatus.source === 'env' && passcodeStatus.envPlain) {
+        passcodeMatched = timingSafeEqualStrings(password, passcodeStatus.envPlain);
+      }
+    }
+
+    if (passcodeMatched) {
       if (!user) {
         const adminId = crypto.randomUUID();
         const pwHash = await hashPassword(password);
@@ -382,6 +410,9 @@ async function startServer() {
           [adminId, email, pwHash],
         );
         user = await db.get('SELECT * FROM users WHERE id = ?', [adminId]);
+      } else if (!user.active) {
+        res.status(401).json({ error: 'Invalid credentials.' });
+        return;
       }
     } else {
       if (!user || !user.active) {
@@ -1518,6 +1549,190 @@ async function startServer() {
     res.json({ settings });
   });
 
+  // --------------------------------------------------------------------------
+  // Admin Settings & Service Diagnostics (Administrator Only)
+  // --------------------------------------------------------------------------
+  app.get('/api/admin/settings', requireAuth('manage_settings'), async (_req, res) => {
+    try {
+      const payload = await getAdminSettingsPayload();
+      res.json(payload);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load admin settings' });
+    }
+  });
+
+  app.post(
+    '/api/admin/settings/sqlite/inspect',
+    requireAuth('manage_settings'),
+    (req, res) => {
+      const targetPath = String(req.body?.path || '');
+      const inspection = inspectSqliteTargetPath(targetPath);
+      res.json({ inspection });
+    },
+  );
+
+  app.post(
+    '/api/admin/settings/bulk',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const updates =
+        req.body?.updates && typeof req.body.updates === 'object'
+          ? (req.body.updates as Record<string, string>)
+          : {};
+      try {
+        const result = await bulkUpdateSafeAdminSettings(
+          updates,
+          { id: req.authUser!.id, email: req.authUser!.email },
+          getClientIp(req),
+        );
+        const payload = await getAdminSettingsPayload();
+        res.json({ ...result, ...payload });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Bulk update failed' });
+      }
+    },
+  );
+
+  app.put(
+    '/api/admin/settings/:key',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const key = String(req.params['key'] || '');
+      if (!isValidAdminSettingKey(key)) {
+        res.status(400).json({ error: `Invalid admin setting key: ${key}` });
+        return;
+      }
+      try {
+        const result = await updateAdminSetting(
+          key,
+          {
+            value: typeof req.body?.value === 'string' ? req.body.value : undefined,
+            generate: Boolean(req.body?.generate),
+            confirmSwitch: Boolean(req.body?.confirmSwitch),
+          },
+          { id: req.authUser!.id, email: req.authUser!.email },
+          getClientIp(req),
+        );
+
+        if (result.sessionRotated) {
+          const freshToken = await createSessionForUser(req.authUser!.id);
+          res.cookie(SESSION_COOKIE_NAME, freshToken, {
+            ...BASE_COOKIE_OPTIONS,
+            maxAge: SESSION_DURATION_MS,
+          });
+        }
+
+        const payload = await getAdminSettingsPayload();
+        res.json({
+          setting: result.setting,
+          message: result.message,
+          sessionRotated: Boolean(result.sessionRotated),
+          pendingRestart: Boolean(result.pendingRestart),
+          ...payload,
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update setting' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/settings/:key/reset',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const key = String(req.params['key'] || '');
+      if (!isValidAdminSettingKey(key)) {
+        res.status(400).json({ error: `Invalid admin setting key: ${key}` });
+        return;
+      }
+      try {
+        const result = await resetAdminSetting(
+          key,
+          { id: req.authUser!.id, email: req.authUser!.email },
+          getClientIp(req),
+        );
+        const payload = await getAdminSettingsPayload();
+        res.json({
+          setting: result.setting,
+          message: result.message,
+          ...payload,
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reset setting' });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/test/linkedin',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const limit = checkRateLimit(`test-li:${req.authUser!.id}`, 20, 60_000);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const diagnostic = await testLinkedInConnection(
+        { id: req.authUser!.id, email: req.authUser!.email },
+        getClientIp(req),
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    },
+  );
+
+  app.post(
+    '/api/admin/test/gemini',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const limit = checkRateLimit(`test-gem:${req.authUser!.id}`, 15, 60_000);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const overrideApiKey =
+        typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()
+          ? req.body.apiKey.trim()
+          : undefined;
+      const diagnostic = await testGeminiConnection(
+        { id: req.authUser!.id, email: req.authUser!.email },
+        overrideApiKey,
+        getClientIp(req),
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    },
+  );
+
+  app.post(
+    '/api/admin/test/newsplus',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const limit = checkRateLimit(`test-np:${req.authUser!.id}`, 20, 60_000);
+      if (!limit.allowed) {
+        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+        return;
+      }
+      const overrideBaseUrl =
+        typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()
+          ? req.body.baseUrl.trim()
+          : undefined;
+      const diagnostic = await testNewsPlusConnection(
+        { id: req.authUser!.id, email: req.authUser!.email },
+        overrideBaseUrl,
+        getClientIp(req),
+      );
+      const payload = await getAdminSettingsPayload();
+      res.json({ diagnostic, ...payload });
+    },
+  );
+
+  return app;
+}
+
+async function startServer() {
+  const app = await createApp();
+
   // Start reliable background scheduled publishing worker
   startBackgroundWorker();
 
@@ -1540,7 +1755,14 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Fatal server startup error:', err);
-  process.exit(1);
-});
+const isTestRunner =
+  process.env['NEWSPLUS_NO_AUTOSTART'] === '1' ||
+  Boolean(process.env['NODE_TEST_CONTEXT']) ||
+  process.argv.some((arg) => arg === '--test' || arg.endsWith('.test.ts'));
+
+if (!isTestRunner) {
+  startServer().catch((err) => {
+    console.error('Fatal server startup error:', err);
+    process.exit(1);
+  });
+}

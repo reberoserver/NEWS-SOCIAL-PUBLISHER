@@ -1,31 +1,18 @@
+import path from 'node:path';
+import type { EnvCheckItem, EnvironmentStatusReport } from '../shared/types.ts';
 import { validateLinkedInApiVersion } from './linkedin.ts';
-
-export interface EnvCheckItem {
-  key: string;
-  requiredFor: string;
-  configured: boolean;
-  valid: boolean;
-  note: string;
-}
-
-export interface EnvironmentStatusReport {
-  readyForProduction: boolean;
-  nodeVersion: string;
-  databaseDialect: 'postgres' | 'sqlite';
-  linkedinConfigured: boolean;
-  geminiConfigured: boolean;
-  appUrl: string;
-  linkedinApiVersion: string;
-  newsplusApiBase: string;
-  warnings: string[];
-  checks: EnvCheckItem[];
-}
-
-function isPlaceholder(val: string | undefined, placeholders: string[]): boolean {
-  if (!val) return true;
-  const trimmed = val.trim();
-  return !trimmed || placeholders.includes(trimmed);
-}
+import {
+  getActiveSqlitePath,
+  getConfiguredSqlitePath,
+  getEffectiveAdminEmail,
+  getEffectiveAdminPasscodeStatus,
+  getEffectiveAppUrl,
+  getEffectiveGeminiApiKey,
+  getEffectiveLinkedInCredentials,
+  getEffectiveNewsPlusBaseUrl,
+  isStrongEncryptionKeyFormat,
+  resolveSettingValue,
+} from './runtimeConfig.ts';
 
 function isValidHttpUrl(raw: string | undefined): boolean {
   if (!raw) return false;
@@ -41,90 +28,128 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
   const isProd = process.env['NODE_ENV'] === 'production';
   const warnings: string[] = [];
 
-  const geminiKey = process.env['GEMINI_API_KEY'];
-  const geminiConfigured = !isPlaceholder(geminiKey, ['MY_GEMINI_API_KEY']);
+  const geminiResolved = resolveSettingValue('GEMINI_API_KEY', ['MY_GEMINI_API_KEY']);
+  const geminiKey = getEffectiveGeminiApiKey();
+  const geminiConfigured = Boolean(geminiKey);
 
-  const appUrlRaw = process.env['APP_URL']?.trim();
-  const appUrlConfigured = !isPlaceholder(appUrlRaw, ['MY_APP_URL']);
-  const appUrlValid = appUrlConfigured && isValidHttpUrl(appUrlRaw);
-  if (isProd && (!appUrlValid || !appUrlRaw?.startsWith('https://'))) {
-    warnings.push('APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink).');
+  const appUrlResolved = resolveSettingValue('APP_URL', ['MY_APP_URL']);
+  const appUrlConfigured = Boolean(appUrlResolved.value);
+  const appUrlValid = !appUrlConfigured || isValidHttpUrl(appUrlResolved.value);
+  const effectiveAppUrl = getEffectiveAppUrl();
+  if (isProd && (!appUrlConfigured || !appUrlValid || !effectiveAppUrl.startsWith('https://'))) {
+    warnings.push(
+      'APP_URL should be set to your final https:// domain (e.g. https://publisher.newsplus.ink).',
+    );
   }
 
-  const liClientId = process.env['LINKEDIN_CLIENT_ID']?.trim();
-  const liClientSecret = process.env['LINKEDIN_CLIENT_SECRET']?.trim();
+  const { clientId: liClientId, clientSecret: liClientSecret } = getEffectiveLinkedInCredentials();
+  const liIdResolved = resolveSettingValue('LINKEDIN_CLIENT_ID');
+  const liSecretResolved = resolveSettingValue('LINKEDIN_CLIENT_SECRET');
   const linkedinConfigured = Boolean(liClientId && liClientSecret);
   if (!linkedinConfigured) {
-    warnings.push('LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.');
+    warnings.push(
+      'LINKEDIN_CLIENT_ID and LINKEDIN_CLIENT_SECRET are required to connect LinkedIn OAuth.',
+    );
   }
 
-  const liVersionCheck = validateLinkedInApiVersion(process.env['LINKEDIN_API_VERSION']);
+  const liVerResolved = resolveSettingValue('LINKEDIN_API_VERSION', [], '202611');
+  const liVersionCheck = validateLinkedInApiVersion(liVerResolved.value);
   const liVersion = liVersionCheck.version;
   const liVersionValid = liVersionCheck.valid;
   if (!liVersionValid) {
     warnings.push(`LINKEDIN_API_VERSION issue: ${liVersionCheck.note}`);
   } else if (!liVersionCheck.documented) {
-    warnings.push(`LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512–202611); verify in LinkedIn Developer docs.`);
+    warnings.push(
+      `LINKEDIN_API_VERSION ${liVersion} is not in the verified documented list (202512–202611); verify in LinkedIn Developer docs.`,
+    );
   }
 
   const dbUrl = process.env['DATABASE_URL']?.trim();
-  const sqlitePath = process.env['SQLITE_PATH']?.trim() || './data/newsplus_publisher.db';
+  const sqliteMeta = getConfiguredSqlitePath();
+  const configuredSqlitePath = path.resolve(process.cwd(), sqliteMeta.value);
+  const activeSqlitePath = getActiveSqlitePath() || configuredSqlitePath;
   const databaseDialect: 'postgres' | 'sqlite' = dbUrl ? 'postgres' : 'sqlite';
   const dbUrlValid = dbUrl ? /^postgres(ql)?:\/\/.+/i.test(dbUrl) : true;
+  const sqliteRestartRequired =
+    databaseDialect === 'sqlite' &&
+    Boolean(getActiveSqlitePath()) &&
+    path.resolve(activeSqlitePath) !== path.resolve(configuredSqlitePath);
+
   if (dbUrl && !dbUrlValid) {
     warnings.push('DATABASE_URL must be a valid postgres:// or postgresql:// connection URI.');
   }
+  if (sqliteRestartRequired) {
+    warnings.push(
+      `SQLITE_PATH staged (${sqliteMeta.value}). Application restart is required before opening the new database file.`,
+    );
+  }
 
-  const sessionSecret = process.env['SESSION_SECRET']?.trim();
+  const sessionResolved = resolveSettingValue('SESSION_SECRET');
+  const sessionSecret = sessionResolved.value;
   const sessionSecretValid = Boolean(sessionSecret && sessionSecret.length >= 32);
   if (isProd && !sessionSecretValid) {
-    warnings.push('SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts.');
+    warnings.push(
+      'SESSION_SECRET should be a 32+ character random secret in production so sessions survive restarts.',
+    );
   }
 
-  const encKey = process.env['TOKEN_ENCRYPTION_KEY']?.trim();
-  const encKeyValid = Boolean(
-    encKey && (/^[0-9a-fA-F]{64}$/.test(encKey) || Buffer.from(encKey, 'base64').length === 32),
-  );
+  const encKeyResolved = resolveSettingValue('TOKEN_ENCRYPTION_KEY');
+  const encKey = encKeyResolved.value;
+  const encKeyValid = Boolean(encKey && isStrongEncryptionKeyFormat(encKey));
   if (isProd && !encKeyValid) {
-    warnings.push('TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs.');
+    warnings.push(
+      'TOKEN_ENCRYPTION_KEY should be a fixed 32-byte hex (64 chars) or base64 key in production so OAuth tokens remain decryptable across restarts and cron jobs.',
+    );
   }
 
-  const newsplusBase = (process.env['NEWSPLUS_API_BASE']?.trim() || 'https://newsplus.ink').replace(/\/+$/, '');
+  const newsplusResolved = resolveSettingValue('NEWSPLUS_API_BASE', [], 'https://newsplus.ink');
+  const newsplusBase = getEffectiveNewsPlusBaseUrl();
   const newsplusValid = isValidHttpUrl(newsplusBase);
   if (!newsplusValid) {
     warnings.push('NEWSPLUS_API_BASE must be a valid HTTP/HTTPS URL.');
   }
 
-  const adminEmail = process.env['ADMIN_EMAIL']?.trim() || 'reberoedu@gmail.com';
-  const adminPasscode = process.env['ADMIN_PASSCODE']?.trim();
+  const adminEmailResolved = resolveSettingValue('ADMIN_EMAIL', [], 'reberoedu@gmail.com');
+  const adminEmail = getEffectiveAdminEmail();
+  const passcodeStatus = getEffectiveAdminPasscodeStatus();
 
   const checks: EnvCheckItem[] = [
     {
       key: 'APP_URL',
       requiredFor: 'OAuth callbacks & origin verification',
       configured: appUrlConfigured,
-      valid: !appUrlConfigured || appUrlValid,
-      note: appUrlConfigured ? (appUrlValid ? 'Configured' : 'Invalid URL format') : 'Using local runtime fallback',
+      valid: appUrlValid,
+      source: appUrlResolved.source,
+      note: appUrlConfigured
+        ? appUrlValid
+          ? `${effectiveAppUrl} (${appUrlResolved.source})`
+          : 'Invalid URL format'
+        : `Runtime fallback (${effectiveAppUrl})`,
     },
     {
       key: 'LINKEDIN_CLIENT_ID',
       requiredFor: 'LinkedIn OAuth 2.0 client',
       configured: Boolean(liClientId),
       valid: Boolean(liClientId),
-      note: liClientId ? 'Configured' : 'Pending LinkedIn Developer App ID',
+      source: liIdResolved.source,
+      note: liClientId ? `Configured (${liIdResolved.source})` : 'Pending LinkedIn Developer App ID',
     },
     {
       key: 'LINKEDIN_CLIENT_SECRET',
       requiredFor: 'LinkedIn OAuth token exchange',
       configured: Boolean(liClientSecret),
       valid: Boolean(liClientSecret),
-      note: liClientSecret ? 'Configured (hidden)' : 'Pending LinkedIn Developer App Secret',
+      source: liSecretResolved.source,
+      note: liClientSecret
+        ? `Configured & encrypted (${liSecretResolved.source})`
+        : 'Pending LinkedIn Developer App Secret',
     },
     {
       key: 'LINKEDIN_API_VERSION',
       requiredFor: 'Versioned /rest/posts header',
       configured: true,
       valid: liVersionValid,
+      source: liVerResolved.source,
       note: liVersionCheck.note,
     },
     {
@@ -132,17 +157,25 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
       requiredFor: 'Primary persistent datastore',
       configured: true,
       valid: dbUrlValid,
-      note: databaseDialect === 'postgres' ? 'PostgreSQL configured' : `SQLite (${sqlitePath})`,
+      source: databaseDialect === 'postgres' ? 'env' : sqliteMeta.source,
+      pendingRestart: sqliteRestartRequired,
+      note:
+        databaseDialect === 'postgres'
+          ? 'PostgreSQL configured'
+          : sqliteRestartRequired
+            ? `Restart required: staged ${sqliteMeta.value} (active: ${activeSqlitePath})`
+            : `SQLite (${sqliteMeta.value})`,
     },
     {
       key: 'SESSION_SECRET',
       requiredFor: 'Cookie & token HMAC signing',
       configured: Boolean(sessionSecret),
       valid: !isProd || sessionSecretValid,
+      source: sessionResolved.source,
       note: sessionSecret
         ? sessionSecretValid
-          ? 'Configured (32+ chars)'
-          : 'Configured (short — recommend 32+ chars)'
+          ? `Configured 32+ chars (${sessionResolved.source})`
+          : `Configured (short — recommend 32+ chars, ${sessionResolved.source})`
         : isProd
           ? 'Missing in production (ephemeral fallback)'
           : 'Dev ephemeral fallback active',
@@ -152,34 +185,43 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
       requiredFor: 'AES-256-GCM OAuth token encryption',
       configured: Boolean(encKey),
       valid: !isProd || encKeyValid,
+      source: encKeyResolved.source,
       note: encKey
         ? encKeyValid
-          ? 'Configured (32-byte key)'
-          : 'Configured (derived key — recommend 64-char hex)'
+          ? `Configured 32-byte DEK (${encKeyResolved.source}, KEK-wrapped)`
+          : `Configured (derived key — recommend 64-char hex, ${encKeyResolved.source})`
         : isProd
           ? 'Missing in production'
-          : 'Dev fallback active',
+          : 'Dev ephemeral fallback active',
     },
     {
       key: 'GEMINI_API_KEY',
       requiredFor: 'AI Content Studio & article drafting',
       configured: geminiConfigured,
       valid: true,
-      note: geminiConfigured ? 'Configured' : 'Unconfigured (manual studio remains available)',
+      source: geminiResolved.source,
+      note: geminiConfigured
+        ? `Configured (${geminiResolved.source})`
+        : 'Unconfigured (manual studio remains available)',
     },
     {
       key: 'NEWSPLUS_API_BASE',
       requiredFor: 'News+ article feed sync',
       configured: true,
       valid: newsplusValid,
-      note: newsplusBase,
+      source: newsplusResolved.source,
+      note: `${newsplusBase} (${newsplusResolved.source})`,
     },
     {
       key: 'ADMIN_EMAIL / ADMIN_PASSCODE',
-      requiredFor: 'Administrator identity & optional boot passcode',
+      requiredFor: 'Administrator identity & passcode',
       configured: Boolean(adminEmail),
       valid: true,
-      note: adminPasscode ? `${adminEmail} (env passcode active)` : `${adminEmail} (DB claim auth)`,
+      source: passcodeStatus.source !== 'unset' ? passcodeStatus.source : adminEmailResolved.source,
+      note:
+        passcodeStatus.source !== 'unset'
+          ? `${adminEmail} (${passcodeStatus.source} hashed passcode)`
+          : `${adminEmail} (DB claim password)`,
     },
   ];
 
@@ -188,15 +230,19 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     dbUrlValid &&
     liVersionValid &&
     newsplusValid &&
-    (!isProd || (sessionSecretValid && encKeyValid && appUrlValid));
+    !sqliteRestartRequired &&
+    (!isProd || (sessionSecretValid && encKeyValid && appUrlConfigured && appUrlValid));
 
   return {
     readyForProduction,
     nodeVersion: process.version,
     databaseDialect,
+    activeSqlitePath,
+    configuredSqlitePath,
+    sqliteRestartRequired,
     linkedinConfigured,
     geminiConfigured,
-    appUrl: appUrlConfigured ? appUrlRaw! : `http://localhost:${process.env['PORT'] || '3000'}`,
+    appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,
     newsplusApiBase: newsplusBase,
     warnings,
