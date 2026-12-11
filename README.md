@@ -68,3 +68,7 @@ If health checks or smoke tests fail after an upgrade:
 4. **Start** the Node.js application and re-verify `https://publisher.newsplus.ink/api/health`, admin login, feed loading, and the existing LinkedIn connection.
 
 **Production safety:** Never use production credentials or live OAuth tokens in local tests. Never deploy an unreviewed branch or a release whose artifact hash has not been recorded and verified.
+
+## Automatic publishing schedule
+
+The default daily schedule uses Africa/Kigali time and contains 13 hourly article slots from 08:00 through 20:00 inclusive. Each article slot can create one destination post for every selected, connected account that is eligible for that platform. The scheduler remains disabled by default and approval is required by default; an administrator must explicitly enable the scheduler, choose destination accounts, and select automatic approval to publish without manual approval. Existing administrator-customized schedules are preserved by migration 008.
