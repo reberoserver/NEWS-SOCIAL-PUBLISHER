@@ -51,6 +51,7 @@ function normalizeSqlValues(params: unknown[]): (string | number | null | Uint8A
 class SqliteDbClient implements DbClient {
   public readonly dialect: DbDialect = 'sqlite';
   private db: NodeSqliteDatabaseSync;
+  private txQueue: Promise<void> = Promise.resolve();
 
   constructor(db: NodeSqliteDatabaseSync) {
     this.db = db;
@@ -99,18 +100,39 @@ class SqliteDbClient implements DbClient {
   }
 
   async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
-    this.db.exec('BEGIN IMMEDIATE');
+    const prev = this.txQueue;
+    let release!: () => void;
+    this.txQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await prev;
+    const txClient: DbClient = {
+      dialect: 'sqlite',
+      query: (sql, params) => this.query(sql, params),
+      get: (sql, params) => this.get(sql, params),
+      run: (sql, params) => this.run(sql, params),
+      exec: (sql) => this.exec(sql),
+      transaction: async <U>(nested: (inner: DbClient) => Promise<U>) => nested(txClient),
+      close: async () => {},
+    };
+
     try {
-      const result = await fn(this);
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
+      this.db.exec('BEGIN IMMEDIATE');
       try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // Ignore rollback failure if already aborted
+        const result = await fn(txClient);
+        this.db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // Ignore rollback failure if already aborted
+        }
+        throw err;
       }
-      throw err;
+    } finally {
+      release();
     }
   }
 
@@ -119,20 +141,22 @@ class SqliteDbClient implements DbClient {
   }
 }
 
-class PostgresDbClient implements DbClient {
+export class PostgresDbClient implements DbClient {
   public readonly dialect: DbDialect = 'postgres';
   private pool: Pool;
 
-  constructor(connectionString: string) {
-    this.pool = new Pool({
-      connectionString,
-      ssl:
-        process.env['PGSSL'] === 'disable'
-          ? false
-          : process.env['NODE_ENV'] === 'production'
-            ? { rejectUnauthorized: false }
-            : false,
-    });
+  constructor(connectionString: string, poolOverride?: Pool) {
+    this.pool =
+      poolOverride ??
+      new Pool({
+        connectionString,
+        ssl:
+          process.env['PGSSL'] === 'disable'
+            ? false
+            : process.env['NODE_ENV'] === 'production'
+              ? { rejectUnauthorized: false }
+              : false,
+      });
   }
 
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -179,8 +203,8 @@ class PostgresDbClient implements DbClient {
       transaction: async <U>(nested: (inner: DbClient) => Promise<U>) => nested(txClient),
       close: async () => {},
     };
-    await client.query('BEGIN');
     try {
+      await client.query('BEGIN');
       const result = await fn(txClient);
       await client.query('COMMIT');
       return result;

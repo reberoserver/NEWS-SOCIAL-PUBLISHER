@@ -5,13 +5,14 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
+import type { Pool } from 'pg';
 import { createApp } from '../server.ts';
 import { getEnvironmentStatus } from './config.ts';
-import { closeDb, getDb, runMigrations } from './db.ts';
+import { closeDb, getDb, PostgresDbClient, runMigrations } from './db.ts';
 import { LinkedInApiError, validateLinkedInApiVersion } from './linkedin.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { consumeOAuthState, createOAuthState } from './oauthHelpers.ts';
-import { executePublishPost, getUploadsDir } from './publisher.ts';
+import { executePublishPost, finalizePublishedPost, getUploadsDir } from './publisher.ts';
 import { resolvePostStatusAfterEdit } from './rules.ts';
 import {
   getBootstrapConfigPath,
@@ -805,6 +806,279 @@ test('publishing finalization: lock ownership loss prevention and uncertain exte
   assert.equal(linkedinCalls, 1);
 });
 
+test('atomic publishing finalization: transaction commit, history insert rollback, concurrent finalization, and Postgres transaction contract', async () => {
+  const db = await getDb();
+  const adminRow = await db.get<{ id: string }>(
+    `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+  );
+  assert.ok(adminRow);
+  const accountRow = await db.get<{ id: string }>(
+    `SELECT id FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`,
+  );
+  assert.ok(accountRow);
+
+  await db.run(
+    `UPDATE social_accounts
+     SET status = 'connected', encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?
+     WHERE id = ?`,
+    [
+      encryptSecret('fresh-access-token-atomic-test'),
+      encryptSecret('fresh-refresh-token-atomic-test'),
+      new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      accountRow.id,
+    ],
+  );
+
+  const nowIso = new Date().toISOString();
+
+  // 1. Successful atomic finalization commits both posts update and publishing_history insert
+  const atomicSuccessId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Atomic Success', 'Testing single-transaction finalization.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [atomicSuccessId, accountRow.id, nowIso, `idem-${atomicSuccessId}`],
+  );
+
+  globalThis.fetch = (async () =>
+    new Response(null, {
+      status: 201,
+      headers: { 'x-restli-id': 'urn:li:share:atomic-success-001' },
+    })) as typeof fetch;
+
+  const successRes = await executePublishPost(atomicSuccessId, {
+    id: adminRow.id,
+    email: 'reberoedu@gmail.com',
+  });
+  assert.equal(successRes.ok, true);
+  assert.equal(successRes.platformPostId, 'urn:li:share:atomic-success-001');
+
+  const postAfterAtomic = await db.get<{
+    status: string;
+    platform_post_id: string;
+    publish_lock_token: string;
+    published_at: string | null;
+  }>(
+    'SELECT status, platform_post_id, publish_lock_token, published_at FROM posts WHERE id = ?',
+    [atomicSuccessId],
+  );
+  assert.equal(postAfterAtomic?.status, 'published');
+  assert.equal(postAfterAtomic?.platform_post_id, 'urn:li:share:atomic-success-001');
+  assert.equal(postAfterAtomic?.publish_lock_token, '');
+  assert.ok(postAfterAtomic?.published_at);
+
+  const histAfterAtomic = await db.query<{ status: string; platform_post_id: string }>(
+    'SELECT status, platform_post_id FROM publishing_history WHERE post_id = ?',
+    [atomicSuccessId],
+  );
+  assert.equal(histAfterAtomic.length, 1);
+  assert.equal(histAfterAtomic[0].status, 'published');
+  assert.equal(histAfterAtomic[0].platform_post_id, 'urn:li:share:atomic-success-001');
+
+  // 2. History insertion failure rolls back the post status update and NEVER triggers a second LinkedIn publish
+  const rollbackPostId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Rollback Test', 'Testing rollback when history insert fails.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [rollbackPostId, accountRow.id, nowIso, `idem-${rollbackPostId}`],
+  );
+
+  const triggerName = `fail_hist_${rollbackPostId.replace(/-/g, '')}`;
+  await db.exec(
+    `CREATE TRIGGER ${triggerName}
+     BEFORE INSERT ON publishing_history
+     WHEN NEW.post_id = '${rollbackPostId}'
+     BEGIN
+       SELECT RAISE(ABORT, 'simulated history insert failure');
+     END;`,
+  );
+
+  let rollbackFetchCount = 0;
+  try {
+    globalThis.fetch = (async () => {
+      rollbackFetchCount += 1;
+      return new Response(null, {
+        status: 201,
+        headers: { 'x-restli-id': 'urn:li:share:rolled-back-002' },
+      });
+    }) as typeof fetch;
+
+    const rollbackRes = await executePublishPost(rollbackPostId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(rollbackRes.ok, false);
+    assert.match(rollbackRes.error || '', /rolled back/i);
+    assert.match(rollbackRes.error || '', /Automatic retry is disabled/i);
+    assert.equal(rollbackFetchCount, 1);
+
+    const postAfterRollback = await db.get<{
+      status: string;
+      platform_post_id: string;
+      published_at: string | null;
+      publish_lock_token: string;
+    }>(
+      'SELECT status, platform_post_id, published_at, publish_lock_token FROM posts WHERE id = ?',
+      [rollbackPostId],
+    );
+    assert.equal(postAfterRollback?.status, 'publishing');
+    assert.equal(postAfterRollback?.platform_post_id, '');
+    assert.equal(postAfterRollback?.published_at, null);
+    assert.notEqual(postAfterRollback?.publish_lock_token, '');
+
+    const histAfterRollback = await db.query<{ id: string }>(
+      'SELECT id FROM publishing_history WHERE post_id = ?',
+      [rollbackPostId],
+    );
+    assert.equal(histAfterRollback.length, 0);
+
+    const rollbackAudit = await db.get<{ action: string; details: string }>(
+      `SELECT action, details FROM audit_logs WHERE resource_id = ? AND action = 'post.finalization_rolled_back'`,
+      [rollbackPostId],
+    );
+    assert.equal(rollbackAudit?.action, 'post.finalization_rolled_back');
+    assert.match(rollbackAudit?.details || '', /urn:li:share:rolled-back-002/);
+  } finally {
+    await db.exec(`DROP TRIGGER IF EXISTS ${triggerName}`);
+  }
+
+  // Subsequent worker tick must NOT automatically re-publish after DB rollback
+  const tickAfterRollback = await runWorkerTick();
+  assert.equal(tickAfterRollback.processed, 0);
+  assert.equal(rollbackFetchCount, 1);
+
+  // Clean up rolled-back post lock so subsequent tests remain isolated
+  await db.run(
+    `UPDATE posts SET status = 'failed', publish_lock_token = '', publish_lock_owner = '' WHERE id = ?`,
+    [rollbackPostId],
+  );
+
+  // 3. Concurrent finalization attempts with the same lock token: exactly one wins, others get lock_lost
+  const concurrentPostId = crypto.randomUUID();
+  const concurrentLockToken = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by,
+       publish_lock_token, publish_lock_owner, publish_lock_heartbeat_at, publish_lock_expires_at
+     ) VALUES (?, 'Concurrent Finalize', 'Testing concurrent transaction serialization.', '[]', '[]', ?, 'linkedin',
+       'publishing', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com',
+       ?, 'worker-test', ?, ?)`,
+    [
+      concurrentPostId,
+      accountRow.id,
+      nowIso,
+      `idem-${concurrentPostId}`,
+      concurrentLockToken,
+      nowIso,
+      new Date(Date.now() + 60_000).toISOString(),
+    ],
+  );
+
+  const concurrentOutcomes = await Promise.all(
+    [0, 1, 2].map(() =>
+      finalizePublishedPost(db, {
+        postId: concurrentPostId,
+        accountId: accountRow.id,
+        accountDisplayName: 'Julius Musoni',
+        commentary: 'Concurrent Finalize body',
+        articleUrl: '',
+        articleTitle: '',
+        approvedBy: 'reberoedu@gmail.com',
+        platformPostId: 'urn:li:share:concurrent-winner',
+        lockToken: concurrentLockToken,
+      }),
+    ),
+  );
+  const winners = concurrentOutcomes.filter((o) => o.ok);
+  const losers = concurrentOutcomes.filter((o) => !o.ok);
+  assert.equal(winners.length, 1);
+  assert.equal(losers.length, 2);
+  for (const loser of losers) {
+    assert.equal(loser.ok, false);
+    if (!loser.ok) {
+      assert.equal(loser.reason, 'lock_lost');
+    }
+  }
+
+  const concurrentHistory = await db.query<{ id: string }>(
+    'SELECT id FROM publishing_history WHERE post_id = ?',
+    [concurrentPostId],
+  );
+  assert.equal(concurrentHistory.length, 1);
+
+  // 4. Direct PostgresDbClient transaction contract verification (pinned PoolClient, $1..$n SQL, COMMIT vs ROLLBACK)
+  const executedPgQueries: Array<{ sql: string; params?: unknown[] }> = [];
+  let releaseCalls = 0;
+  let simulateHistoryFail = false;
+  const fakePool = {
+    connect: async () => ({
+      query: async (sql: string, params?: unknown[]) => {
+        executedPgQueries.push({ sql, params });
+        if (sql.includes('INSERT INTO publishing_history') && simulateHistoryFail) {
+          throw new Error('simulated pg constraint violation');
+        }
+        if (sql.includes('UPDATE posts')) {
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release: () => {
+        releaseCalls += 1;
+      },
+    }),
+    query: async () => ({ rows: [], rowCount: 0 }),
+    end: async () => {},
+  } as unknown as Pool;
+
+  const pgClient = new PostgresDbClient('postgresql://mock:mock@127.0.0.1:5432/mock', fakePool);
+  const pgOk = await finalizePublishedPost(pgClient, {
+    postId: 'pg-post-1',
+    accountId: 'pg-acc-1',
+    accountDisplayName: 'PG Author',
+    commentary: 'PG post text',
+    articleUrl: '',
+    articleTitle: '',
+    approvedBy: 'reberoedu@gmail.com',
+    platformPostId: 'urn:li:share:pg-1',
+    lockToken: 'pg-lock-1',
+  });
+  assert.equal(pgOk.ok, true);
+  assert.equal(releaseCalls, 1);
+  assert.equal(executedPgQueries[0]?.sql, 'BEGIN');
+  assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts[\s\S]*WHERE id = \$5 AND status = 'publishing' AND publish_lock_token = \$6/);
+  assert.match(executedPgQueries[2]?.sql || '', /INSERT INTO publishing_history[\s\S]*VALUES \(\$1, \$2/);
+  assert.equal(executedPgQueries[3]?.sql, 'COMMIT');
+
+  executedPgQueries.length = 0;
+  simulateHistoryFail = true;
+  await assert.rejects(
+    () =>
+      finalizePublishedPost(pgClient, {
+        postId: 'pg-post-2',
+        accountId: 'pg-acc-1',
+        accountDisplayName: 'PG Author',
+        commentary: 'PG rollback text',
+        articleUrl: '',
+        articleTitle: '',
+        approvedBy: 'reberoedu@gmail.com',
+        platformPostId: 'urn:li:share:pg-2',
+        lockToken: 'pg-lock-2',
+      }),
+    /simulated pg constraint violation/,
+  );
+  assert.equal(releaseCalls, 2);
+  assert.equal(executedPgQueries[0]?.sql, 'BEGIN');
+  assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts/);
+  assert.match(executedPgQueries[2]?.sql || '', /INSERT INTO publishing_history/);
+  assert.equal(executedPgQueries[3]?.sql, 'ROLLBACK');
+});
+
 test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotation, session rotation, SQLITE_PATH guards, OAuth callback, and News+ retrieval', async () => {
   const realFetch = originalFetch;
   const app = await createApp();
@@ -1040,6 +1314,14 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     assert.equal(decryptSecret((await (await getDb()).get<{ value: string }>(`SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`))!.value), geminiKeyPlain);
 
     // 7. KEK-wrapped TOKEN_ENCRYPTION_KEY & safe atomic DEK rotation
+    const preRotAcc = await (await getDb()).get<{
+      encrypted_access_token: string;
+      encrypted_refresh_token: string;
+    }>(`SELECT encrypted_access_token, encrypted_refresh_token FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`);
+    assert.ok(preRotAcc);
+    const expectedAccessBeforeRotation = decryptSecret(preRotAcc.encrypted_access_token);
+    const expectedRefreshBeforeRotation = decryptSecret(preRotAcc.encrypted_refresh_token);
+
     const newDekHex = crypto.randomBytes(32).toString('hex');
     const rotateRes = await httpCall('/api/admin/settings/TOKEN_ENCRYPTION_KEY', {
       method: 'PUT',
@@ -1074,8 +1356,8 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     }>(`SELECT encrypted_access_token, encrypted_refresh_token FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`);
     assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
     assert.equal(decryptSecret(reEncryptedLi!.value), liSecretPlain);
-    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_access_token), 'fresh-access-token-lock-test');
-    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_refresh_token), 'fresh-refresh-token-lock-test');
+    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_access_token), expectedAccessBeforeRotation);
+    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_refresh_token), expectedRefreshBeforeRotation);
 
     // Also test failed rotation rollback safety if an existing token is corrupted
     const corruptAccId = crypto.randomUUID();

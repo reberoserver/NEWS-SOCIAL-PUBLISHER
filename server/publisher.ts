@@ -339,50 +339,43 @@ export async function executePublishPost(
       article: articlePayload,
     });
 
-    const now = new Date().toISOString();
-    const finalizeRes = await db.run(
-      `UPDATE posts
-       SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           error_message = '', publish_lock_token = '', publish_lock_owner = '',
-           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
-      [account.id, now, result.platformPostId, now, post.id, lockToken],
-    );
-
-    if (finalizeRes.changes !== 1) {
-      const lockLostMsg =
-        'Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.';
+    const finalizeOutcome = await finalizePublishedPost(db, {
+      postId: post.id,
+      accountId: account.id,
+      accountDisplayName: account.display_name,
+      commentary,
+      articleUrl: post.article_url || '',
+      articleTitle: post.article_title || '',
+      approvedBy: post.approved_by || actor.email,
+      platformPostId: result.platformPostId,
+      lockToken,
+    }).catch(async (txErr: unknown) => {
+      const txMsg = txErr instanceof Error ? txErr.message : 'Database transaction rolled back';
+      const rollbackMsg = `External LinkedIn post succeeded (${result.platformPostId}), but atomic database finalization rolled back (${txMsg}). Automatic retry is disabled; reconcile status before any manual action.`;
       await recordAuditLog({
         actorId: actor.id,
         actorEmail: actor.email,
-        action: 'post.publish_lock_lost',
+        action: 'post.finalization_rolled_back',
         resourceType: 'post',
         resourceId: post.id,
-        details: `${lockLostMsg} (LinkedIn returned ${result.platformPostId})`,
+        details: rollbackMsg,
       });
-      return { ok: false, postId: post.id, error: lockLostMsg };
-    }
+      return { ok: false as const, reason: 'rolled_back' as const, error: rollbackMsg };
+    });
 
-    await db.run(
-      `INSERT INTO publishing_history (
-         id, post_id, account_id, platform, account_name, post_content,
-         article_url, article_title, status, platform_post_id, error_details,
-         approved_by, published_at, created_at
-       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
-      [
-        crypto.randomUUID(),
-        post.id,
-        account.id,
-        account.display_name,
-        commentary,
-        post.article_url || '',
-        post.article_title || '',
-        result.platformPostId,
-        post.approved_by || actor.email,
-        now,
-        now,
-      ],
-    );
+    if (!finalizeOutcome.ok) {
+      if (finalizeOutcome.reason === 'lock_lost') {
+        await recordAuditLog({
+          actorId: actor.id,
+          actorEmail: actor.email,
+          action: 'post.publish_lock_lost',
+          resourceType: 'post',
+          resourceId: post.id,
+          details: `${finalizeOutcome.error} (LinkedIn returned ${result.platformPostId})`,
+        });
+      }
+      return { ok: false, postId: post.id, error: finalizeOutcome.error };
+    }
 
     await recordAuditLog({
       actorId: actor.id,
@@ -401,17 +394,77 @@ export async function executePublishPost(
     const message = isUncertainOutcome
       ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.`
       : rawMessage;
-    if (err instanceof LinkedInApiError && err.isTokenExpired) {
-      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-        new Date().toISOString(),
-        account.id,
-      ]);
-    }
-    await markPublishFailure(db, post, account, actor, lockToken, message);
+    await markPublishFailure(db, post, account, actor, lockToken, message, {
+      markAccountExpired: err instanceof LinkedInApiError && err.isTokenExpired,
+    });
     return { ok: false, postId: post.id, error: message };
   } finally {
     clearInterval(heartbeatTimer);
   }
+}
+
+export interface FinalizePublishedPostInput {
+  postId: string;
+  accountId: string;
+  accountDisplayName: string;
+  commentary: string;
+  articleUrl: string;
+  articleTitle: string;
+  approvedBy: string;
+  platformPostId: string;
+  lockToken: string;
+}
+
+export async function finalizePublishedPost(
+  db: Awaited<ReturnType<typeof getDb>>,
+  input: FinalizePublishedPostInput,
+): Promise<
+  | { ok: true }
+  | { ok: false; reason: 'lock_lost'; error: string }
+> {
+  const now = new Date().toISOString();
+  return db.transaction(async (tx) => {
+    const finalizeRes = await tx.run(
+      `UPDATE posts
+       SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
+           error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+      [input.accountId, now, input.platformPostId, now, input.postId, input.lockToken],
+    );
+
+    if (finalizeRes.changes !== 1) {
+      return {
+        ok: false as const,
+        reason: 'lock_lost' as const,
+        error:
+          'Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.',
+      };
+    }
+
+    await tx.run(
+      `INSERT INTO publishing_history (
+         id, post_id, account_id, platform, account_name, post_content,
+         article_url, article_title, status, platform_post_id, error_details,
+         approved_by, published_at, created_at
+       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        input.postId,
+        input.accountId,
+        input.accountDisplayName,
+        input.commentary,
+        input.articleUrl,
+        input.articleTitle,
+        input.platformPostId,
+        input.approvedBy,
+        now,
+        now,
+      ],
+    );
+
+    return { ok: true as const };
+  });
 }
 
 async function markPublishFailure(
@@ -428,18 +481,55 @@ async function markPublishFailure(
   actor: { id: string; email: string },
   lockToken: string,
   errorMessage: string,
+  options: { markAccountExpired?: boolean } = {},
 ): Promise<void> {
   const now = new Date().toISOString();
-  const failRes = await db.run(
-    `UPDATE posts
-     SET status = 'failed', error_message = ?, retry_count = ?,
-         publish_lock_token = '', publish_lock_owner = '',
-         publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
-    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken],
-  );
+  const recorded = await db.transaction(async (tx) => {
+    if (options.markAccountExpired) {
+      await tx.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
+        now,
+        account.id,
+      ]);
+    }
 
-  if (failRes.changes !== 1) {
+    const failRes = await tx.run(
+      `UPDATE posts
+       SET status = 'failed', error_message = ?, retry_count = ?,
+           publish_lock_token = '', publish_lock_owner = '',
+           publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+      [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken],
+    );
+
+    if (failRes.changes !== 1) {
+      return false;
+    }
+
+    await tx.run(
+      `INSERT INTO publishing_history (
+         id, post_id, account_id, platform, account_name, post_content,
+         article_url, article_title, status, platform_post_id, error_details,
+         approved_by, published_at, created_at
+       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        post.id,
+        account.id,
+        account.display_name,
+        post.content,
+        post.article_url || '',
+        post.article_title || '',
+        errorMessage,
+        post.approved_by || '',
+        now,
+        now,
+      ],
+    );
+
+    return true;
+  });
+
+  if (!recorded) {
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
@@ -450,27 +540,6 @@ async function markPublishFailure(
     });
     return;
   }
-
-  await db.run(
-    `INSERT INTO publishing_history (
-       id, post_id, account_id, platform, account_name, post_content,
-       article_url, article_title, status, platform_post_id, error_details,
-       approved_by, published_at, created_at
-     ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
-    [
-      crypto.randomUUID(),
-      post.id,
-      account.id,
-      account.display_name,
-      post.content,
-      post.article_url || '',
-      post.article_title || '',
-      errorMessage,
-      post.approved_by || '',
-      now,
-      now,
-    ],
-  );
 
   await recordAuditLog({
     actorId: actor.id,

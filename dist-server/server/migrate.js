@@ -89,6 +89,7 @@ function normalizeSqlValues(params) {
 var SqliteDbClient = class _SqliteDbClient {
   constructor(db) {
     this.dialect = "sqlite";
+    this.txQueue = Promise.resolve();
     this.db = db;
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
@@ -126,17 +127,37 @@ var SqliteDbClient = class _SqliteDbClient {
     this.db.exec(sql);
   }
   async transaction(fn) {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = await fn(this);
-      this.db.exec("COMMIT");
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
+    const prev = this.txQueue;
+    let release;
+    this.txQueue = new Promise((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    const txClient = {
+      dialect: "sqlite",
+      query: (sql, params) => this.query(sql, params),
+      get: (sql, params) => this.get(sql, params),
+      run: (sql, params) => this.run(sql, params),
+      exec: (sql) => this.exec(sql),
+      transaction: async (nested) => nested(txClient),
+      close: async () => {
       }
-      throw err;
+    };
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const result = await fn(txClient);
+        this.db.exec("COMMIT");
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+        }
+        throw err;
+      }
+    } finally {
+      release();
     }
   }
   async close() {
@@ -144,9 +165,9 @@ var SqliteDbClient = class _SqliteDbClient {
   }
 };
 var PostgresDbClient = class {
-  constructor(connectionString) {
+  constructor(connectionString, poolOverride) {
     this.dialect = "postgres";
-    this.pool = new Pool({
+    this.pool = poolOverride ?? new Pool({
       connectionString,
       ssl: process.env["PGSSL"] === "disable" ? false : process.env["NODE_ENV"] === "production" ? { rejectUnauthorized: false } : false
     });
@@ -189,8 +210,8 @@ var PostgresDbClient = class {
       close: async () => {
       }
     };
-    await client.query("BEGIN");
     try {
+      await client.query("BEGIN");
       const result = await fn(txClient);
       await client.query("COMMIT");
       return result;
