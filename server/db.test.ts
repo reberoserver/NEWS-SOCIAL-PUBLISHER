@@ -301,6 +301,7 @@ test('SQLite and PostgreSQL migration sets stay synchronized and sanitizeDbError
     '005_multi_platform.sql',
     '006_multi_account_uniqueness.sql',
     '007_auto_scheduler.sql',
+    '008_hourly_default_schedule.sql',
   ]);
 
   // Verify idempotent SQLite migrations
