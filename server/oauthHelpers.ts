@@ -41,28 +41,37 @@ export async function consumeOAuthState(
 
   const db = await getDb();
   const stateHash = sha256Hex(incomingState);
+  const nonceHash = sha256Hex(cookieNonce);
+
   const entry = await db.get<{
     user_id: string;
     nonce_hash: string;
-    expires_at: string;
+    expires_at: string | Date;
   }>('SELECT user_id, nonce_hash, expires_at FROM oauth_states WHERE state_hash = ?', [stateHash]);
 
   if (!entry) return { valid: false };
 
-  // Atomic single-use deletion across restarts and worker processes
-  const delRes = await db.run('DELETE FROM oauth_states WHERE state_hash = ?', [stateHash]);
-  if (delRes.changes !== 1) return { valid: false };
-
-  if (new Date(entry.expires_at).getTime() <= Date.now()) {
+  // Validate expiry BEFORE consuming so expired states are never accepted
+  const expiresMs = new Date(entry.expires_at).getTime();
+  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
     return { valid: false };
   }
 
+  // Validate nonce in constant time BEFORE consuming so wrong-nonce probes cannot invalidate a live state
   const expectedBuf = Buffer.from(entry.nonce_hash, 'utf8');
-  const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+  const actualBuf = Buffer.from(nonceHash, 'utf8');
   const matched =
     expectedBuf.length === actualBuf.length &&
     crypto.timingSafeEqual(expectedBuf, actualBuf);
   if (!matched) return { valid: false };
+
+  // Atomic conditional deletion ensures concurrent callbacks cannot both succeed
+  const nowIso = new Date().toISOString();
+  const delRes = await db.run(
+    'DELETE FROM oauth_states WHERE state_hash = ? AND nonce_hash = ? AND expires_at > ?',
+    [stateHash, nonceHash, nowIso],
+  );
+  if (delRes.changes !== 1) return { valid: false };
 
   return { valid: true, userId: entry.user_id };
 }

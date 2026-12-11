@@ -71,9 +71,15 @@ export function isAllowedRequestOrigin(req: Request): boolean {
     return secFetchSite === 'same-origin';
   }
   if (originHeader === getExpectedOrigin()) return true;
-  // Allow localhost in local/dev verification when APP_URL is unset or localhost
+  // Allow same-host requests behind reverse proxies and localhost in dev
   try {
     const parsed = new URL(originHeader);
+    const reqHost =
+      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.headers.host;
+    if (reqHost && parsed.host === reqHost) {
+      return true;
+    }
     if (
       (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
       process.env['NODE_ENV'] !== 'production'

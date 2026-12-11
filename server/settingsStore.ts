@@ -716,41 +716,36 @@ export async function rotateTokenEncryptionKey(
   const keyId = computeKeyFingerprint(newKeyBuf);
   const maskedValue = maskSecretValue(nextRaw);
 
-  await db.exec('BEGIN');
-  try {
+  await db.transaction(async (tx) => {
     for (const acc of reEncryptedAccountRows) {
-      await db.run(
+      await tx.run(
         `UPDATE social_accounts SET encrypted_access_token = ?, encrypted_refresh_token = ?, updated_at = ? WHERE id = ?`,
         [acc.access, acc.refresh, now, acc.id],
       );
     }
     for (const s of reEncryptedSettingRows) {
-      await db.run(`UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`, [
+      await tx.run(`UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`, [
         s.value,
         now,
         s.key,
       ]);
     }
-    const existingMeta = await db.get<{ key: string }>(
+    const existingMeta = await tx.get<{ key: string }>(
       `SELECT key FROM system_settings WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
     );
     const metaPayload = `kek-wrapped:${keyId}`;
     if (existingMeta) {
-      await db.run(
+      await tx.run(
         `UPDATE system_settings SET value = ?, is_secret = 1, source = 'admin', updated_by = ?, updated_at = ? WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
         [metaPayload, actor.email, now],
       );
     } else {
-      await db.run(
+      await tx.run(
         `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at) VALUES ('TOKEN_ENCRYPTION_KEY', ?, 1, 'admin', ?, ?)`,
         [metaPayload, actor.email, now],
       );
     }
-    await db.exec('COMMIT');
-  } catch (err) {
-    await db.exec('ROLLBACK').catch(() => {});
-    throw err;
-  }
+  });
 
   // Step 3: Atomically wrap the new DEK with our independent KEK in .bootstrap-config.json
   wrapTokenEncryptionKeyWithKek(nextRaw, actor.email);
@@ -1466,7 +1461,8 @@ export async function testGeminiConnection(
     });
     return diag;
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Gemini API test failed';
+    const rawErrMsg = err instanceof Error ? err.message : 'Gemini API test failed';
+    const errMsg = effectiveKey ? rawErrMsg.split(effectiveKey).join('[REDACTED]') : rawErrMsg;
     const diag: ServiceConnectionDiagnostic = {
       service: 'gemini',
       label: 'Google Gemini AI Studio',

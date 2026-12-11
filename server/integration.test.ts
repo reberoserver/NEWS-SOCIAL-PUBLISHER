@@ -151,7 +151,7 @@ test('security primitives: password hashing, constant-time compare, AES-256-GCM 
   assert.throws(() => validateExternalHttpUrl('http://169.254.169.254/latest/meta-data'));
 });
 
-test('OAuth state generation persists in DB across restarts and enforces single-use CSRF nonce validation', async () => {
+test('OAuth state generation persists in DB across restarts and enforces atomic non-destructive nonce validation', async () => {
   const db = await getDb();
   const userId = crypto.randomUUID();
   await db.run(
@@ -159,26 +159,41 @@ test('OAuth state generation persists in DB across restarts and enforces single-
     [userId, `oauth-${userId}@newsplus.ink`],
   );
 
+  // 1. Wrong nonce must NOT consume a valid state; legitimate callback afterwards must still succeed
   const pair1 = await createOAuthState(userId);
   assert.deepEqual(await consumeOAuthState(pair1.state, 'wrong-nonce'), { valid: false });
-  // State should have been deleted on failed check (prevent brute force replay)
+  assert.deepEqual(await consumeOAuthState(pair1.state, pair1.nonce), {
+    valid: true,
+    userId,
+  });
+  // Replay after valid consumption is rejected
   assert.deepEqual(await consumeOAuthState(pair1.state, pair1.nonce), { valid: false });
 
-  // Simulate application restart / separate worker process via closeDb() before callback arrives
+  // 2. Restart persistence: survive closeDb() before callback arrives, then reject replay
   const pair2 = await createOAuthState(userId);
   await closeDb();
   assert.deepEqual(await consumeOAuthState(pair2.state, pair2.nonce), {
     valid: true,
     userId,
   });
-  // Single-use replay rejected
   assert.deepEqual(await consumeOAuthState(pair2.state, pair2.nonce), { valid: false });
 
-  // Expired DB state is rejected
+  // 3. Expired DB state is rejected
   const pair3 = await createOAuthState(userId);
   const db2 = await getDb();
   await db2.run(`UPDATE oauth_states SET expires_at = ?`, [new Date(Date.now() - 5000).toISOString()]);
   assert.deepEqual(await consumeOAuthState(pair3.state, pair3.nonce), { valid: false });
+
+  // 4. Concurrent consumption: only 1 of 6 simultaneous callbacks may succeed
+  const pair4 = await createOAuthState(userId);
+  const concurrentResults = await Promise.all(
+    Array.from({ length: 6 }, () => consumeOAuthState(pair4.state, pair4.nonce)),
+  );
+  const succeeded = concurrentResults.filter((r) => r.valid);
+  const failed = concurrentResults.filter((r) => !r.valid);
+  assert.equal(succeeded.length, 1);
+  assert.equal(succeeded[0]?.userId, userId);
+  assert.equal(failed.length, 5);
 });
 
 test('LinkedIn API version validation, getEnvironmentStatus secret masking, and error classification', () => {
@@ -625,6 +640,171 @@ test('end-to-end DB + LinkedIn API mock publishing: approval gate, text post, ar
   assert.match(histFail?.error_details || '', /Invalid access token/i);
 });
 
+test('publishing finalization: lock ownership loss prevention and uncertain external outcome safety', async () => {
+  const db = await getDb();
+  const adminRow = await db.get<{ id: string }>(
+    `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+  );
+  assert.ok(adminRow);
+  const accountRow = await db.get<{ id: string }>(
+    `SELECT id FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`,
+  );
+  assert.ok(accountRow);
+
+  // Restore connected state + fresh encrypted access & refresh tokens
+  await db.run(
+    `UPDATE social_accounts
+     SET status = 'connected', encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?
+     WHERE id = ?`,
+    [
+      encryptSecret('fresh-access-token-lock-test'),
+      encryptSecret('fresh-refresh-token-lock-test'),
+      new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      accountRow.id,
+    ],
+  );
+
+  const nowIso = new Date().toISOString();
+
+  // 1. Lock ownership loss on success path: worker loses lock while LinkedIn request is in-flight
+  const lockLostPostId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Lock Loss Success', 'Testing lock ownership check at finalization.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [lockLostPostId, accountRow.id, nowIso, `idem-${lockLostPostId}`],
+  );
+
+  globalThis.fetch = (async (input) => {
+    const url = String(input);
+    if (url === 'https://api.linkedin.com/rest/posts') {
+      // Simulate another worker reclaiming an expired lease mid-flight
+      await db.run(
+        `UPDATE posts
+         SET status = 'failed', error_message = 'Reclaimed by supervisor', publish_lock_token = '', publish_lock_owner = ''
+         WHERE id = ?`,
+        [lockLostPostId],
+      );
+      return new Response(null, {
+        status: 201,
+        headers: { 'x-restli-id': 'urn:li:share:lost-lock-123' },
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  }) as typeof fetch;
+
+  const lockLostRes = await executePublishPost(lockLostPostId, {
+    id: adminRow.id,
+    email: 'reberoedu@gmail.com',
+  });
+  assert.equal(lockLostRes.ok, false);
+  assert.match(lockLostRes.error || '', /Publishing lock was lost/i);
+
+  const postAfterLockLoss = await db.get<{ status: string; platform_post_id: string }>(
+    'SELECT status, platform_post_id FROM posts WHERE id = ?',
+    [lockLostPostId],
+  );
+  assert.equal(postAfterLockLoss?.status, 'failed');
+  assert.equal(postAfterLockLoss?.platform_post_id, '');
+
+  const historyAfterLockLoss = await db.query<{ id: string }>(
+    'SELECT id FROM publishing_history WHERE post_id = ?',
+    [lockLostPostId],
+  );
+  assert.equal(historyAfterLockLoss.length, 0);
+
+  const lockLostAudit = await db.get<{ action: string }>(
+    `SELECT action FROM audit_logs WHERE resource_id = ? AND action = 'post.publish_lock_lost'`,
+    [lockLostPostId],
+  );
+  assert.equal(lockLostAudit?.action, 'post.publish_lock_lost');
+
+  // 2. Lock ownership loss on failure path must NOT insert stale failure history or overwrite another worker
+  const lockLostFailPostId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Lock Loss Failure', 'Testing lock check on error path.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [lockLostFailPostId, accountRow.id, nowIso, `idem-${lockLostFailPostId}`],
+  );
+
+  globalThis.fetch = (async () => {
+    await db.run(
+      `UPDATE posts
+       SET status = 'published', platform_post_id = 'urn:li:share:winner-999', publish_lock_token = ''
+       WHERE id = ?`,
+      [lockLostFailPostId],
+    );
+    return new Response(JSON.stringify({ message: 'Upstream timeout' }), {
+      status: 504,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const lockLostFailRes = await executePublishPost(lockLostFailPostId, {
+    id: adminRow.id,
+    email: 'reberoedu@gmail.com',
+  });
+  assert.equal(lockLostFailRes.ok, false);
+
+  const postWinner = await db.get<{ status: string; platform_post_id: string }>(
+    'SELECT status, platform_post_id FROM posts WHERE id = ?',
+    [lockLostFailPostId],
+  );
+  assert.equal(postWinner?.status, 'published');
+  assert.equal(postWinner?.platform_post_id, 'urn:li:share:winner-999');
+  const staleFailHistory = await db.query<{ id: string }>(
+    'SELECT id FROM publishing_history WHERE post_id = ?',
+    [lockLostFailPostId],
+  );
+  assert.equal(staleFailHistory.length, 0);
+
+  // 3. Uncertain LinkedIn API outcome (504 / network error): marks failed, never auto-retried by worker
+  const uncertainPostId = crypto.randomUUID();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by
+     ) VALUES (?, 'Uncertain 504', 'Testing uncertain outcome handling.', '[]', '[]', ?, 'linkedin',
+       'approved', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com')`,
+    [uncertainPostId, accountRow.id, nowIso, `idem-${uncertainPostId}`],
+  );
+
+  let linkedinCalls = 0;
+  globalThis.fetch = (async () => {
+    linkedinCalls += 1;
+    return new Response(JSON.stringify({ message: 'Gateway Timeout' }), {
+      status: 504,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  const uncertainRes = await executePublishPost(uncertainPostId, {
+    id: adminRow.id,
+    email: 'reberoedu@gmail.com',
+  });
+  assert.equal(uncertainRes.ok, false);
+  assert.match(uncertainRes.error || '', /Uncertain LinkedIn API outcome/i);
+  assert.match(uncertainRes.error || '', /Automatic retry is disabled/i);
+  assert.equal(linkedinCalls, 1);
+
+  const uncertainPostRow = await db.get<{ status: string; error_message: string }>(
+    'SELECT status, error_message FROM posts WHERE id = ?',
+    [uncertainPostId],
+  );
+  assert.equal(uncertainPostRow?.status, 'failed');
+  assert.match(uncertainPostRow?.error_message || '', /Uncertain LinkedIn API outcome/i);
+
+  // Worker tick must NOT automatically retry the uncertain failed post
+  const tickAfterUncertain = await runWorkerTick();
+  assert.equal(tickAfterUncertain.processed, 0);
+  assert.equal(linkedinCalls, 1);
+});
+
 test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotation, session rotation, SQLITE_PATH guards, OAuth callback, and News+ retrieval', async () => {
   const realFetch = originalFetch;
   const app = await createApp();
@@ -726,7 +906,26 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
         (await httpCall('/api/admin/test/linkedin', { method: 'POST', cookie, body: {} })).status,
         403,
       );
+      assert.equal(
+        (
+          await httpCall('/api/admin/settings/ADMIN_PASSCODE', {
+            method: 'PUT',
+            cookie,
+            body: { value: 'UnauthorizedPass#2026' },
+          })
+        ).status,
+        403,
+      );
     }
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/ADMIN_PASSCODE', {
+          method: 'PUT',
+          body: { value: 'UnauthPass#2026' },
+        })
+      ).status,
+      401,
+    );
 
     // 3. Log in as Admin
     const adminLogin = await httpCall('/api/auth/login', {
@@ -854,8 +1053,10 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     assert.equal(Boolean(bootCfg.wrappedTokenEncryptionKey?.startsWith('kek1:')), true);
     assert.equal(fs.existsSync(getBootstrapConfigPath()), true);
     assert.equal(fs.existsSync(getKekFilePath()), true);
+    assert.equal(fs.statSync(getBootstrapConfigPath()).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(getKekFilePath()).mode & 0o777, 0o600);
 
-    // Secrets & social_accounts tokens must still decrypt cleanly after rotation + restart!
+    // Secrets & ALL social_accounts tokens (access + refresh) must still decrypt cleanly after rotation + restart!
     await closeDb();
     resetRuntimeConfigForTesting();
     await getDb();
@@ -864,7 +1065,17 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     const reEncryptedGem = await dbAfterRot.get<{ value: string }>(
       `SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`,
     );
+    const reEncryptedLi = await dbAfterRot.get<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = 'LINKEDIN_CLIENT_SECRET'`,
+    );
+    const reEncryptedAcc = await dbAfterRot.get<{
+      encrypted_access_token: string;
+      encrypted_refresh_token: string;
+    }>(`SELECT encrypted_access_token, encrypted_refresh_token FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`);
     assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
+    assert.equal(decryptSecret(reEncryptedLi!.value), liSecretPlain);
+    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_access_token), 'fresh-access-token-lock-test');
+    assert.equal(decryptSecret(reEncryptedAcc!.encrypted_refresh_token), 'fresh-refresh-token-lock-test');
 
     // Also test failed rotation rollback safety if an existing token is corrupted
     const corruptAccId = crypto.randomUUID();
@@ -1075,6 +1286,22 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     });
     assert.equal(gemFailRes.status, 200);
     assert.equal((gemFailRes.json?.['diagnostic'] as Record<string, unknown>)['status'], 'connection_failed');
+
+    // 14. Verify settings changes are audited and no plaintext secret appears in audit logs
+    const auditRes = await httpCall('/api/audit-logs', { cookie: adminCookie });
+    assert.equal(auditRes.status, 200);
+    const auditActions = new Set(
+      ((auditRes.json?.['logs'] as Array<Record<string, unknown>>) || []).map((l) => String(l['action'])),
+    );
+    assert.equal(auditActions.has('admin_setting.updated'), true);
+    assert.equal(auditActions.has('admin_setting.secret_updated'), true);
+    assert.equal(auditActions.has('admin_setting.encryption_key_rotated'), true);
+    assert.equal(auditActions.has('admin_setting.session_secret_rotated'), true);
+    assert.equal(auditActions.has('admin_setting.passcode_updated'), true);
+    assert.equal(auditRes.text.includes(liSecretPlain), false);
+    assert.equal(auditRes.text.includes(geminiKeyPlain), false);
+    assert.equal(auditRes.text.includes(newPasscode), false);
+    assert.equal(auditRes.text.includes(newDekHex), false);
   } finally {
     globalThis.fetch = originalFetch;
     server.closeAllConnections?.();

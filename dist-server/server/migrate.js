@@ -125,6 +125,20 @@ var SqliteDbClient = class _SqliteDbClient {
   async exec(sql) {
     this.db.exec(sql);
   }
+  async transaction(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = await fn(this);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw err;
+    }
+  }
   async close() {
     this.db.close();
   }
@@ -151,6 +165,42 @@ var PostgresDbClient = class {
   }
   async exec(sql) {
     await this.pool.query(sql);
+  }
+  async transaction(fn) {
+    const client = await this.pool.connect();
+    const txClient = {
+      dialect: "postgres",
+      query: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows;
+      },
+      get: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows[0];
+      },
+      run: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return { changes: res.rowCount ?? 0 };
+      },
+      exec: async (sql) => {
+        await client.query(sql);
+      },
+      transaction: async (nested) => nested(txClient),
+      close: async () => {
+      }
+    };
+    await client.query("BEGIN");
+    try {
+      const result = await fn(txClient);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+      throw err;
+    } finally {
+      client.release();
+    }
   }
   async close() {
     await this.pool.end();
@@ -181,14 +231,12 @@ async function runMigrations(db) {
     );
     if (existing) continue;
     const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
-    await db.exec("BEGIN");
     try {
-      await db.exec(sql);
-      await db.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
-      await db.exec("COMMIT");
-    } catch (err) {
-      await db.exec("ROLLBACK").catch(() => {
+      await db.transaction(async (tx) => {
+        await tx.exec(sql);
+        await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
+    } catch (err) {
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

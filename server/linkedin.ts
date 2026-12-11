@@ -321,6 +321,7 @@ export class LinkedInApiError extends Error {
   public readonly statusCode: number;
   public readonly isTokenExpired: boolean;
   public readonly isPermanent: boolean;
+  public readonly isUncertain: boolean;
   public readonly retryAfterSec?: number;
 
   constructor(message: string, statusCode: number, retryAfterSec?: number) {
@@ -333,6 +334,7 @@ export class LinkedInApiError extends Error {
       statusCode === 403 ||
       statusCode === 422 ||
       statusCode === 426;
+    this.isUncertain = statusCode >= 500;
     this.retryAfterSec = retryAfterSec;
   }
 }
@@ -424,6 +426,7 @@ export async function publishToLinkedInPostsApi(
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
   });
 
   if (!resp.ok) {

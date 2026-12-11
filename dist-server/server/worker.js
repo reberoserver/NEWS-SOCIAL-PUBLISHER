@@ -303,6 +303,20 @@ var SqliteDbClient = class _SqliteDbClient {
   async exec(sql) {
     this.db.exec(sql);
   }
+  async transaction(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = await fn(this);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw err;
+    }
+  }
   async close() {
     this.db.close();
   }
@@ -329,6 +343,42 @@ var PostgresDbClient = class {
   }
   async exec(sql) {
     await this.pool.query(sql);
+  }
+  async transaction(fn) {
+    const client = await this.pool.connect();
+    const txClient = {
+      dialect: "postgres",
+      query: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows;
+      },
+      get: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows[0];
+      },
+      run: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return { changes: res.rowCount ?? 0 };
+      },
+      exec: async (sql) => {
+        await client.query(sql);
+      },
+      transaction: async (nested) => nested(txClient),
+      close: async () => {
+      }
+    };
+    await client.query("BEGIN");
+    try {
+      const result = await fn(txClient);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+      throw err;
+    } finally {
+      client.release();
+    }
   }
   async close() {
     await this.pool.end();
@@ -359,14 +409,12 @@ async function runMigrations(db) {
     );
     if (existing) continue;
     const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
-    await db.exec("BEGIN");
     try {
-      await db.exec(sql);
-      await db.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
-      await db.exec("COMMIT");
-    } catch (err) {
-      await db.exec("ROLLBACK").catch(() => {
+      await db.transaction(async (tx) => {
+        await tx.exec(sql);
+        await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
+    } catch (err) {
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -940,6 +988,7 @@ var LinkedInApiError = class extends Error {
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
     this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422 || statusCode === 426;
+    this.isUncertain = statusCode >= 500;
     this.retryAfterSec = retryAfterSec;
   }
 };
@@ -1020,7 +1069,8 @@ async function publishToLinkedInPostsApi(input) {
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3e4)
   });
   if (!resp.ok) {
     const retryAfterHeader = resp.headers.get("retry-after");
@@ -1278,14 +1328,26 @@ async function executePublishPost(postId, actor, options = {}) {
       article: articlePayload
     });
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    await db.run(
+    const finalizeRes = await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
            error_message = '', publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND publish_lock_token = ?`,
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [account.id, now, result.platformPostId, now, post.id, lockToken]
     );
+    if (finalizeRes.changes !== 1) {
+      const lockLostMsg = "Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.";
+      await recordAuditLog({
+        actorId: actor.id,
+        actorEmail: actor.email,
+        action: "post.publish_lock_lost",
+        resourceType: "post",
+        resourceId: post.id,
+        details: `${lockLostMsg} (LinkedIn returned ${result.platformPostId})`
+      });
+      return { ok: false, postId: post.id, error: lockLostMsg };
+    }
     await db.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
@@ -1316,7 +1378,9 @@ async function executePublishPost(postId, actor, options = {}) {
     });
     return { ok: true, postId: post.id, platformPostId: result.platformPostId };
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
+    const rawMessage = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
+    const isUncertainOutcome = !(err instanceof LinkedInApiError) || err.isUncertain;
+    const message = isUncertainOutcome ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.` : rawMessage;
     if (err instanceof LinkedInApiError && err.isTokenExpired) {
       await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
         (/* @__PURE__ */ new Date()).toISOString(),
@@ -1331,14 +1395,25 @@ async function executePublishPost(postId, actor, options = {}) {
 }
 async function markPublishFailure(db, post, account, actor, lockToken, errorMessage) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  await db.run(
+  const failRes = await db.run(
     `UPDATE posts
      SET status = 'failed', error_message = ?, retry_count = ?,
          publish_lock_token = '', publish_lock_owner = '',
          publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND publish_lock_token = ?`,
+     WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
     [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken]
   );
+  if (failRes.changes !== 1) {
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "post.publish_lock_lost",
+      resourceType: "post",
+      resourceId: post.id,
+      details: `Publishing lock lost before recording failure: ${errorMessage}`
+    });
+    return;
+  }
   await db.run(
     `INSERT INTO publishing_history (
        id, post_id, account_id, platform, account_name, post_content,

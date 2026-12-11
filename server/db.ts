@@ -16,6 +16,7 @@ export interface DbClient {
   get<T extends Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>;
   run(sql: string, params?: unknown[]): Promise<DbRunResult>;
   exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -97,6 +98,22 @@ class SqliteDbClient implements DbClient {
     this.db.exec(sql);
   }
 
+  async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = await fn(this);
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if already aborted
+      }
+      throw err;
+    }
+  }
+
   async close(): Promise<void> {
     this.db.close();
   }
@@ -140,6 +157,41 @@ class PostgresDbClient implements DbClient {
     await this.pool.query(sql);
   }
 
+  async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    const txClient: DbClient = {
+      dialect: 'postgres',
+      query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows as R[];
+      },
+      get: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows[0] as R | undefined;
+      },
+      run: async (sql: string, params: unknown[] = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return { changes: res.rowCount ?? 0 };
+      },
+      exec: async (sql: string) => {
+        await client.query(sql);
+      },
+      transaction: async <U>(nested: (inner: DbClient) => Promise<U>) => nested(txClient),
+      close: async () => {},
+    };
+    await client.query('BEGIN');
+    try {
+      const result = await fn(txClient);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async close(): Promise<void> {
     await this.pool.end();
   }
@@ -180,13 +232,12 @@ export async function runMigrations(db: DbClient): Promise<void> {
     );
     if (existing) continue;
     const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-    await db.exec('BEGIN');
     try {
-      await db.exec(sql);
-      await db.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
-      await db.exec('COMMIT');
+      await db.transaction(async (tx) => {
+        await tx.exec(sql);
+        await tx.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
+      });
     } catch (err) {
-      await db.exec('ROLLBACK').catch(() => {});
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

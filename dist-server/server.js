@@ -577,6 +577,20 @@ var SqliteDbClient = class _SqliteDbClient {
   async exec(sql) {
     this.db.exec(sql);
   }
+  async transaction(fn) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = await fn(this);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+      }
+      throw err;
+    }
+  }
   async close() {
     this.db.close();
   }
@@ -603,6 +617,42 @@ var PostgresDbClient = class {
   }
   async exec(sql) {
     await this.pool.query(sql);
+  }
+  async transaction(fn) {
+    const client = await this.pool.connect();
+    const txClient = {
+      dialect: "postgres",
+      query: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows;
+      },
+      get: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return res.rows[0];
+      },
+      run: async (sql, params = []) => {
+        const res = await client.query(toPgPlaceholders(sql), params);
+        return { changes: res.rowCount ?? 0 };
+      },
+      exec: async (sql) => {
+        await client.query(sql);
+      },
+      transaction: async (nested) => nested(txClient),
+      close: async () => {
+      }
+    };
+    await client.query("BEGIN");
+    try {
+      const result = await fn(txClient);
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+      throw err;
+    } finally {
+      client.release();
+    }
   }
   async close() {
     await this.pool.end();
@@ -633,14 +683,12 @@ async function runMigrations(db) {
     );
     if (existing) continue;
     const sql = fs2.readFileSync(path2.join(dir, file), "utf8");
-    await db.exec("BEGIN");
     try {
-      await db.exec(sql);
-      await db.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
-      await db.exec("COMMIT");
-    } catch (err) {
-      await db.exec("ROLLBACK").catch(() => {
+      await db.transaction(async (tx) => {
+        await tx.exec(sql);
+        await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
+    } catch (err) {
       throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -746,6 +794,10 @@ function isAllowedRequestOrigin(req) {
   if (originHeader === getExpectedOrigin()) return true;
   try {
     const parsed = new URL(originHeader);
+    const reqHost = req.headers["x-forwarded-host"]?.split(",")[0]?.trim() || req.headers.host;
+    if (reqHost && parsed.host === reqHost) {
+      return true;
+    }
     if ((parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") && process.env["NODE_ENV"] !== "production") {
       return true;
     }
@@ -870,17 +922,23 @@ async function consumeOAuthState(incomingState, cookieNonce) {
   if (!incomingState || !cookieNonce) return { valid: false };
   const db = await getDb();
   const stateHash = sha256Hex(incomingState);
+  const nonceHash = sha256Hex(cookieNonce);
   const entry = await db.get("SELECT user_id, nonce_hash, expires_at FROM oauth_states WHERE state_hash = ?", [stateHash]);
   if (!entry) return { valid: false };
-  const delRes = await db.run("DELETE FROM oauth_states WHERE state_hash = ?", [stateHash]);
-  if (delRes.changes !== 1) return { valid: false };
-  if (new Date(entry.expires_at).getTime() <= Date.now()) {
+  const expiresMs = new Date(entry.expires_at).getTime();
+  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
     return { valid: false };
   }
   const expectedBuf = Buffer.from(entry.nonce_hash, "utf8");
-  const actualBuf = Buffer.from(sha256Hex(cookieNonce), "utf8");
+  const actualBuf = Buffer.from(nonceHash, "utf8");
   const matched = expectedBuf.length === actualBuf.length && crypto3.timingSafeEqual(expectedBuf, actualBuf);
   if (!matched) return { valid: false };
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const delRes = await db.run(
+    "DELETE FROM oauth_states WHERE state_hash = ? AND nonce_hash = ? AND expires_at > ?",
+    [stateHash, nonceHash, nowIso]
+  );
+  if (delRes.changes !== 1) return { valid: false };
   return { valid: true, userId: entry.user_id };
 }
 function renderOAuthCallbackHtml(success, errorMessage) {
@@ -1136,6 +1194,7 @@ var LinkedInApiError = class extends Error {
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
     this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422 || statusCode === 426;
+    this.isUncertain = statusCode >= 500;
     this.retryAfterSec = retryAfterSec;
   }
 };
@@ -1216,7 +1275,8 @@ async function publishToLinkedInPostsApi(input) {
       "X-Restli-Protocol-Version": "2.0.0",
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(3e4)
   });
   if (!resp.ok) {
     const retryAfterHeader = resp.headers.get("retry-after");
@@ -1949,14 +2009,26 @@ async function executePublishPost(postId, actor, options = {}) {
       article: articlePayload
     });
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    await db.run(
+    const finalizeRes = await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
            error_message = '', publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND publish_lock_token = ?`,
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [account.id, now, result.platformPostId, now, post.id, lockToken]
     );
+    if (finalizeRes.changes !== 1) {
+      const lockLostMsg = "Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.";
+      await recordAuditLog({
+        actorId: actor.id,
+        actorEmail: actor.email,
+        action: "post.publish_lock_lost",
+        resourceType: "post",
+        resourceId: post.id,
+        details: `${lockLostMsg} (LinkedIn returned ${result.platformPostId})`
+      });
+      return { ok: false, postId: post.id, error: lockLostMsg };
+    }
     await db.run(
       `INSERT INTO publishing_history (
          id, post_id, account_id, platform, account_name, post_content,
@@ -1987,7 +2059,9 @@ async function executePublishPost(postId, actor, options = {}) {
     });
     return { ok: true, postId: post.id, platformPostId: result.platformPostId };
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
+    const rawMessage = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
+    const isUncertainOutcome = !(err instanceof LinkedInApiError) || err.isUncertain;
+    const message = isUncertainOutcome ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.` : rawMessage;
     if (err instanceof LinkedInApiError && err.isTokenExpired) {
       await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
         (/* @__PURE__ */ new Date()).toISOString(),
@@ -2002,14 +2076,25 @@ async function executePublishPost(postId, actor, options = {}) {
 }
 async function markPublishFailure(db, post, account, actor, lockToken, errorMessage) {
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  await db.run(
+  const failRes = await db.run(
     `UPDATE posts
      SET status = 'failed', error_message = ?, retry_count = ?,
          publish_lock_token = '', publish_lock_owner = '',
          publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND publish_lock_token = ?`,
+     WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
     [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken]
   );
+  if (failRes.changes !== 1) {
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "post.publish_lock_lost",
+      resourceType: "post",
+      resourceId: post.id,
+      details: `Publishing lock lost before recording failure: ${errorMessage}`
+    });
+    return;
+  }
   await db.run(
     `INSERT INTO publishing_history (
        id, post_id, account_id, platform, account_name, post_content,
@@ -2590,42 +2675,36 @@ async function rotateTokenEncryptionKey(candidateKeyRaw, generate, actor, ipAddr
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const keyId = computeKeyFingerprint(newKeyBuf);
   const maskedValue = maskSecretValue(nextRaw);
-  await db.exec("BEGIN");
-  try {
+  await db.transaction(async (tx) => {
     for (const acc of reEncryptedAccountRows) {
-      await db.run(
+      await tx.run(
         `UPDATE social_accounts SET encrypted_access_token = ?, encrypted_refresh_token = ?, updated_at = ? WHERE id = ?`,
         [acc.access, acc.refresh, now, acc.id]
       );
     }
     for (const s of reEncryptedSettingRows) {
-      await db.run(`UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`, [
+      await tx.run(`UPDATE system_settings SET value = ?, updated_at = ? WHERE key = ?`, [
         s.value,
         now,
         s.key
       ]);
     }
-    const existingMeta = await db.get(
+    const existingMeta = await tx.get(
       `SELECT key FROM system_settings WHERE key = 'TOKEN_ENCRYPTION_KEY'`
     );
     const metaPayload = `kek-wrapped:${keyId}`;
     if (existingMeta) {
-      await db.run(
+      await tx.run(
         `UPDATE system_settings SET value = ?, is_secret = 1, source = 'admin', updated_by = ?, updated_at = ? WHERE key = 'TOKEN_ENCRYPTION_KEY'`,
         [metaPayload, actor.email, now]
       );
     } else {
-      await db.run(
+      await tx.run(
         `INSERT INTO system_settings (key, value, is_secret, source, updated_by, updated_at) VALUES ('TOKEN_ENCRYPTION_KEY', ?, 1, 'admin', ?, ?)`,
         [metaPayload, actor.email, now]
       );
     }
-    await db.exec("COMMIT");
-  } catch (err) {
-    await db.exec("ROLLBACK").catch(() => {
-    });
-    throw err;
-  }
+  });
   wrapTokenEncryptionKeyWithKek(nextRaw, actor.email);
   await recordAuditLog({
     actorId: actor.id,
@@ -3256,7 +3335,8 @@ async function testGeminiConnection(actor, overrideApiKey, ipAddress = "") {
     });
     return diag;
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : "Gemini API test failed";
+    const rawErrMsg = err instanceof Error ? err.message : "Gemini API test failed";
+    const errMsg = effectiveKey ? rawErrMsg.split(effectiveKey).join("[REDACTED]") : rawErrMsg;
     const diag = {
       service: "gemini",
       label: "Google Gemini AI Studio",

@@ -340,14 +340,28 @@ export async function executePublishPost(
     });
 
     const now = new Date().toISOString();
-    await db.run(
+    const finalizeRes = await db.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
            error_message = '', publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND publish_lock_token = ?`,
+       WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [account.id, now, result.platformPostId, now, post.id, lockToken],
     );
+
+    if (finalizeRes.changes !== 1) {
+      const lockLostMsg =
+        'Publishing lock was lost before finalization; verify on LinkedIn whether the post was published before retrying.';
+      await recordAuditLog({
+        actorId: actor.id,
+        actorEmail: actor.email,
+        action: 'post.publish_lock_lost',
+        resourceType: 'post',
+        resourceId: post.id,
+        details: `${lockLostMsg} (LinkedIn returned ${result.platformPostId})`,
+      });
+      return { ok: false, postId: post.id, error: lockLostMsg };
+    }
 
     await db.run(
       `INSERT INTO publishing_history (
@@ -381,7 +395,12 @@ export async function executePublishPost(
 
     return { ok: true, postId: post.id, platformPostId: result.platformPostId };
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown LinkedIn publishing error';
+    const rawMessage = err instanceof Error ? err.message : 'Unknown LinkedIn publishing error';
+    const isUncertainOutcome =
+      !(err instanceof LinkedInApiError) || err.isUncertain;
+    const message = isUncertainOutcome
+      ? `Uncertain LinkedIn API outcome (${rawMessage}). Automatic retry is disabled; verify on LinkedIn before retrying manually.`
+      : rawMessage;
     if (err instanceof LinkedInApiError && err.isTokenExpired) {
       await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
         new Date().toISOString(),
@@ -411,14 +430,26 @@ async function markPublishFailure(
   errorMessage: string,
 ): Promise<void> {
   const now = new Date().toISOString();
-  await db.run(
+  const failRes = await db.run(
     `UPDATE posts
      SET status = 'failed', error_message = ?, retry_count = ?,
          publish_lock_token = '', publish_lock_owner = '',
          publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
-     WHERE id = ? AND publish_lock_token = ?`,
+     WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
     [errorMessage, Number(post.retry_count || 0) + 1, now, post.id, lockToken],
   );
+
+  if (failRes.changes !== 1) {
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: 'post.publish_lock_lost',
+      resourceType: 'post',
+      resourceId: post.id,
+      details: `Publishing lock lost before recording failure: ${errorMessage}`,
+    });
+    return;
+  }
 
   await db.run(
     `INSERT INTO publishing_history (
