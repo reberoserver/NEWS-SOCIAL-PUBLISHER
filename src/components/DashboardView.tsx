@@ -1,14 +1,23 @@
 import { ArrowUpRight, CalendarClock, ExternalLink, PenSquare, RefreshCw } from 'lucide-react';
 import { ALL_SOCIAL_PLATFORMS, getPlatformSpec } from '../../shared/platforms';
-import type { DashboardSummary } from '../../shared/types';
+import type {
+  AutoPublishStatusResponse,
+  DashboardSummary,
+  SocialAccountSummary,
+  WorkspaceUser,
+} from '../../shared/types';
 import { formatKigaliDateTime } from '../utils/timezone';
+import { AutoPublishPanel } from './AutoPublishPanel';
 import { PlatformBadge, PlatformIcon } from './PlatformBadge';
 import { AccountStatusText, PostStatusText } from './StatusText';
 
 interface DashboardViewProps {
+  user: WorkspaceUser;
   summary: DashboardSummary | null;
+  autoPublish: AutoPublishStatusResponse | null;
+  accounts: SocialAccountSummary[];
   loading: boolean;
-  onRefresh: () => void;
+  onRefresh: () => Promise<void>;
   onNavigate: (tab: 'studio' | 'articles' | 'calendar' | 'history' | 'settings', postId?: string) => void;
 }
 
@@ -29,7 +38,15 @@ function formatAccountTypeLabel(type: string): string {
   }
 }
 
-export function DashboardView({ summary, loading, onRefresh, onNavigate }: DashboardViewProps) {
+export function DashboardView({
+  user,
+  summary,
+  autoPublish,
+  accounts: workspaceAccounts,
+  loading,
+  onRefresh,
+  onNavigate,
+}: DashboardViewProps) {
   if (loading && !summary) {
     return (
       <div className="space-y-6 animate-pulse">
@@ -191,6 +208,15 @@ export function DashboardView({ summary, loading, onRefresh, onNavigate }: Dashb
           })}
         </div>
       </section>
+
+      {/* Automatic Daily Publishing Section */}
+      <AutoPublishPanel
+        user={user}
+        autoPublish={autoPublish}
+        accounts={workspaceAccounts}
+        onRefresh={onRefresh}
+        onOpenPostInStudio={(postId) => onNavigate('studio', postId)}
+      />
 
       {/* Main Split Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">

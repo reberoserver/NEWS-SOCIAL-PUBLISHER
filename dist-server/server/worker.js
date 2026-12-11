@@ -1,5 +1,7 @@
 // server/worker.ts
 import "dotenv/config";
+import crypto7 from "node:crypto";
+import os2 from "node:os";
 
 // server/db.ts
 import fs2 from "node:fs";
@@ -579,15 +581,28 @@ async function getDb() {
     const pgUrl = process.env["DATABASE_URL"]?.trim();
     let client;
     if (pgUrl) {
-      client = new PostgresDbClient(pgUrl);
-      setActiveSqlitePath(void 0);
+      try {
+        client = new PostgresDbClient(pgUrl);
+        setActiveSqlitePath(void 0);
+        await runMigrations(client);
+      } catch (err) {
+        console.warn(
+          "[AI Studio] PostgreSQL unavailable \u2014 falling back to local SQLite:",
+          err instanceof Error ? err.message : err
+        );
+        const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
+        const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
+        client = await SqliteDbClient.open(resolvedSqlitePath);
+        setActiveSqlitePath(resolvedSqlitePath);
+        await runMigrations(client);
+      }
     } else {
       const configured = getConfiguredSqlitePath().value || "./data/newsplus_publisher.db";
       const resolvedSqlitePath = path2.resolve(process.cwd(), configured);
       client = await SqliteDbClient.open(resolvedSqlitePath);
       setActiveSqlitePath(resolvedSqlitePath);
+      await runMigrations(client);
     }
-    await runMigrations(client);
     globalDb.__newsplusDb = client;
     return client;
   })();
@@ -877,6 +892,67 @@ async function generatePlatformDraftFromArticle(input) {
     content: parsed.content.trim(),
     hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
   };
+}
+async function generateMultiPlatformArticleDrafts(input) {
+  const ai = getAiClient();
+  const uniquePlatforms = Array.from(new Set(input.platforms));
+  const platformRules = uniquePlatforms.map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`).join("\n");
+  const prompt = [
+    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(", ")}.`,
+    `Tone: ${input.tone || "editorial insight"}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || "No summary provided."}`,
+    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Per-Platform Formatting Rules:`,
+    platformRules
+  ].join("\n");
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: "You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          drafts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                platform: { type: Type.STRING },
+                title: { type: Type.STRING },
+                content: { type: Type.STRING },
+                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } }
+              },
+              required: ["platform", "title", "content", "hashtags"]
+            }
+          }
+        },
+        required: ["drafts"]
+      }
+    }
+  });
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  const out = {};
+  for (const item of parsed.drafts || []) {
+    const p = item.platform;
+    if (uniquePlatforms.includes(p) && item.content) {
+      const spec = getPlatformSpec(p);
+      out[p] = {
+        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
+        content: item.content.trim(),
+        hashtags: Array.isArray(item.hashtags) ? item.hashtags : []
+      };
+    }
+  }
+  for (const p of uniquePlatforms) {
+    if (!out[p]) {
+      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
+    }
+  }
+  return out;
 }
 
 // server/rules.ts
@@ -1423,7 +1499,7 @@ Read full coverage on News+: ${article.article_url}`;
 }
 
 // server/publisher.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 import fs3 from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
@@ -2617,11 +2693,20 @@ var linkedinAdapter = {
   },
   async publish(input) {
     const videos = input.media.filter((m) => m.kind === "video" && m.buffer);
-    const images = input.media.filter((m) => m.kind === "image" && m.buffer).map((m) => ({
+    const requestedImages = input.media.filter((m) => m.kind === "image");
+    const images = requestedImages.filter((m) => Boolean(m.buffer)).map((m) => ({
       buffer: m.buffer,
       mimeType: m.mimeType || "image/jpeg",
       altText: m.altText || input.title || "LinkedIn image attachment"
     }));
+    if (requestedImages.length > 0 && images.length === 0 && videos.length === 0 && !input.articleUrl) {
+      throw new PlatformApiError(
+        "linkedin",
+        "Attached LinkedIn image media could not be loaded for upload. Re-upload the image or verify its HTTPS URL.",
+        400,
+        { isPermanent: true }
+      );
+    }
     try {
       if (videos.length > 0 && videos[0]?.buffer) {
         const version = getLinkedInApiVersion();
@@ -3380,10 +3465,839 @@ function getPlatformAdapter(platform) {
   return adapter;
 }
 
+// server/scheduler.ts
+import crypto5 from "node:crypto";
+
+// src/utils/timezone.ts
+var KIGALI_TIMEZONE = "Africa/Kigali";
+var DEFAULT_AUTO_SCHEDULE_TIMES = [
+  "08:00",
+  "09:20",
+  "10:40",
+  "12:00",
+  "13:20",
+  "14:40",
+  "16:00",
+  "17:20",
+  "18:40",
+  "20:00"
+];
+var kigaliPartsFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: KIGALI_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+var kigaliDisplayFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: KIGALI_TIMEZONE,
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+function isValidTimeZone(timeZone) {
+  if (!timeZone || typeof timeZone !== "string") return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timeZone.trim() }).format(/* @__PURE__ */ new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getZonedFormatter(timeZone) {
+  if (timeZone === KIGALI_TIMEZONE) return kigaliPartsFormatter;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  });
+}
+function getZonedDateAndTimeParts(iso, timeZone = KIGALI_TIMEZONE) {
+  const dateObj = typeof iso === "string" ? new Date(iso) : iso;
+  if (Number.isNaN(dateObj.getTime())) {
+    return { date: "", time: "" };
+  }
+  const tz = isValidTimeZone(timeZone) ? timeZone : KIGALI_TIMEZONE;
+  const parts = getZonedFormatter(tz).formatToParts(dateObj);
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== "literal") map[part.type] = part.value;
+  }
+  const hour = map["hour"] === "24" ? "00" : map["hour"] || "00";
+  return {
+    date: `${map["year"]}-${map["month"]}-${map["day"]}`,
+    time: `${hour}:${map["minute"]}`
+  };
+}
+function zonedLocalToUtcIso(dateStr, timeStr, timeZone = KIGALI_TIMEZONE) {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  const timeMatch = /^(\d{2}):(\d{2})$/.exec(timeStr.trim());
+  if (!dateMatch || !timeMatch) {
+    throw new Error("Invalid date (YYYY-MM-DD) or time (HH:MM) format");
+  }
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
+    throw new Error("Date or time values out of range");
+  }
+  const checkCal = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (checkCal.getUTCFullYear() !== year || checkCal.getUTCMonth() !== month - 1 || checkCal.getUTCDate() !== day) {
+    throw new Error("Calendar date does not exist");
+  }
+  const tz = timeZone.trim();
+  if (!isValidTimeZone(tz)) {
+    throw new Error(`Invalid IANA timezone: ${timeZone}`);
+  }
+  if (tz === KIGALI_TIMEZONE) {
+    const utcMs = Date.UTC(year, month - 1, day, hour - 2, minute, 0, 0);
+    return new Date(utcMs).toISOString();
+  }
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const formatter = getZonedFormatter(tz);
+  let guessMs = targetWallMs;
+  for (let i = 0; i < 4; i++) {
+    const parts = formatter.formatToParts(new Date(guessMs));
+    const map = {};
+    for (const part of parts) {
+      if (part.type !== "literal") map[part.type] = part.value;
+    }
+    const rHour = map["hour"] === "24" ? 0 : Number(map["hour"]);
+    const renderedMs = Date.UTC(
+      Number(map["year"]),
+      Number(map["month"]) - 1,
+      Number(map["day"]),
+      rHour,
+      Number(map["minute"]),
+      0,
+      0
+    );
+    const diff = targetWallMs - renderedMs;
+    if (diff === 0) break;
+    guessMs += diff;
+  }
+  return new Date(guessMs).toISOString();
+}
+function addDaysToDateStr(dateStr, deltaDays) {
+  const base = /* @__PURE__ */ new Date(`${dateStr}T12:00:00Z`);
+  if (Number.isNaN(base.getTime())) {
+    throw new Error("Invalid date string");
+  }
+  const shifted = new Date(base.getTime() + deltaDays * 864e5);
+  return shifted.toISOString().slice(0, 10);
+}
+
+// server/scheduler.ts
+var VALID_TONES = /* @__PURE__ */ new Set(["editorial", "executive", "breaking", "analytical"]);
+function resolveEffectiveSlotTimes(scheduleTimes, dailyTarget) {
+  const target = Math.min(Math.max(Math.floor(dailyTarget || 10), 1), 24);
+  const base = scheduleTimes.length > 0 ? [...scheduleTimes] : [...DEFAULT_AUTO_SCHEDULE_TIMES];
+  if (base.length >= target) {
+    return base.slice(0, target);
+  }
+  const existing = new Set(base);
+  const [lastH, lastM] = base[base.length - 1].split(":").map(Number);
+  let totalMins = lastH * 60 + lastM;
+  while (base.length < target) {
+    totalMins = (totalMins + 30) % (24 * 60);
+    const hh = String(Math.floor(totalMins / 60)).padStart(2, "0");
+    const mm = String(totalMins % 60).padStart(2, "0");
+    const cand = `${hh}:${mm}`;
+    if (!existing.has(cand)) {
+      existing.add(cand);
+      base.push(cand);
+    }
+  }
+  return base.sort((a, b) => a.localeCompare(b));
+}
+function mapAutoConfigRow(row) {
+  let scheduleTimes = [...DEFAULT_AUTO_SCHEDULE_TIMES];
+  try {
+    const parsed = JSON.parse(String(row?.["schedule_times_json"] || "[]"));
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      scheduleTimes = parsed.map((v) => String(v)).filter((v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(v));
+    }
+  } catch {
+    scheduleTimes = [...DEFAULT_AUTO_SCHEDULE_TIMES];
+  }
+  if (scheduleTimes.length === 0) {
+    scheduleTimes = [...DEFAULT_AUTO_SCHEDULE_TIMES];
+  }
+  let selectedAccountIds = [];
+  try {
+    const parsed = JSON.parse(String(row?.["selected_account_ids_json"] || "[]"));
+    if (Array.isArray(parsed)) {
+      selectedAccountIds = Array.from(new Set(parsed.map((v) => String(v || "").trim()).filter(Boolean)));
+    }
+  } catch {
+    selectedAccountIds = [];
+  }
+  const rawTone = String(row?.["tone"] || "editorial");
+  const tone = VALID_TONES.has(rawTone) ? rawTone : "editorial";
+  const rawMode = String(row?.["approval_mode"] || "approval_required");
+  const approvalMode = rawMode === "automatic" ? "automatic" : "approval_required";
+  const tz = String(row?.["timezone"] || KIGALI_TIMEZONE);
+  return {
+    enabled: Boolean(row?.["enabled"]),
+    paused: Boolean(row?.["paused"]),
+    dailyTarget: Math.min(Math.max(Number(row?.["daily_target"] ?? 10), 1), 24),
+    timezone: isValidTimeZone(tz) ? tz : KIGALI_TIMEZONE,
+    scheduleTimes,
+    selectedAccountIds,
+    approvalMode,
+    useAi: Boolean(row?.["use_ai"]),
+    tone,
+    lastPlannedDate: String(row?.["last_planned_date"] || ""),
+    lastRunAt: row?.["last_run_at"] ? String(row["last_run_at"]) : null,
+    lastError: String(row?.["last_error"] || ""),
+    updatedBy: String(row?.["updated_by"] || "system"),
+    updatedAt: String(row?.["updated_at"] || "")
+  };
+}
+async function ensureDefaultAutoConfig(db) {
+  const existing = await db.get(`SELECT id FROM auto_publish_config WHERE id = 'default'`);
+  if (!existing) {
+    await db.run(
+      `INSERT INTO auto_publish_config (
+         id, enabled, paused, daily_target, timezone, schedule_times_json,
+         selected_account_ids_json, approval_mode, use_ai, tone,
+         last_planned_date, last_error, updated_by, updated_at
+       ) VALUES ('default', 0, 0, 10, 'Africa/Kigali', ?, '[]', 'approval_required', 0, 'editorial', '', '', 'system', ?)`,
+      [JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), (/* @__PURE__ */ new Date()).toISOString()]
+    );
+  }
+}
+async function getAutoPublishConfig() {
+  const db = await getDb();
+  await ensureDefaultAutoConfig(db);
+  const row = await db.get(`SELECT * FROM auto_publish_config WHERE id = 'default'`);
+  return mapAutoConfigRow(row);
+}
+async function acquireWorkerLock(db, lockName, ownerToken, leaseMs = 9e4) {
+  const now = /* @__PURE__ */ new Date();
+  const nowIso = now.toISOString();
+  const expiresIso = new Date(now.getTime() + leaseMs).toISOString();
+  return db.transaction(async (tx) => {
+    await tx.run(`DELETE FROM worker_locks WHERE lock_name = ? AND expires_at <= ?`, [lockName, nowIso]);
+    const existing = await tx.get(
+      `SELECT owner_token FROM worker_locks WHERE lock_name = ?`,
+      [lockName]
+    );
+    if (existing) {
+      return false;
+    }
+    try {
+      await tx.run(
+        `INSERT INTO worker_locks (lock_name, owner_token, acquired_at, expires_at) VALUES (?, ?, ?, ?)`,
+        [lockName, ownerToken, nowIso, expiresIso]
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+async function releaseWorkerLock(db, lockName, ownerToken) {
+  await db.run(`DELETE FROM worker_locks WHERE lock_name = ? AND owner_token = ?`, [
+    lockName,
+    ownerToken
+  ]);
+}
+function buildFallbackSlotCopy(article, platform) {
+  const spec = getPlatformSpec(platform);
+  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
+
+` : "";
+  const baseTags = normalizeHashtags([
+    "NewsPlus",
+    article.category || "WorldNews",
+    article.region || "Africa"
+  ]);
+  if (platform === "instagram") {
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: `${article.title}
+
+${cleanSummary}Read the full report on News+ (newsplus.ink).`,
+      hashtags: normalizeHashtags([...baseTags, "BreakingNews", "Journalism"])
+    };
+  }
+  if (platform === "tiktok") {
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: `${article.title}
+
+${cleanSummary}Follow for more updates from News+.`,
+      hashtags: normalizeHashtags([...baseTags, "NewsTok", "Update"])
+    };
+  }
+  return {
+    title: article.title.slice(0, spec.maxTitleLength),
+    content: `${article.title}
+
+${cleanSummary}Read the full report on News+: ${article.article_url}`,
+    hashtags: baseTags
+  };
+}
+function evaluateAutoPublishEligibility(article, platform, compliance) {
+  const title = (article.title || "").trim();
+  const articleUrl = (article.article_url || "").trim();
+  const imageUrl = (article.image_url || "").trim();
+  if (!title || !articleUrl) {
+    return { eligible: false, reason: "Article is missing title or News+ canonical URL." };
+  }
+  const copy = buildFallbackSlotCopy(
+    {
+      title,
+      summary: article.summary || "",
+      article_url: articleUrl,
+      category: article.category || "News",
+      region: article.region || "Africa"
+    },
+    platform
+  );
+  if (platform === "youtube") {
+    return {
+      eligible: false,
+      reason: "YouTube Data API v3 requires a video upload (MP4/MOV/WebM); text/image News+ articles are skipped."
+    };
+  }
+  if (platform === "instagram") {
+    if (!imageUrl || !/^https:\/\//i.test(imageUrl)) {
+      return {
+        eligible: false,
+        reason: "Instagram Graph API requires a public HTTPS JPEG image; article featured image is missing or non-HTTPS."
+      };
+    }
+    const cleanImg = imageUrl.split("?")[0].toLowerCase();
+    if (/\.(png|gif|webp|bmp|svg)$/i.test(cleanImg)) {
+      return {
+        eligible: false,
+        reason: "Instagram Graph API image containers only accept JPEG (.jpg/.jpeg) files."
+      };
+    }
+    const mediaItems = [{ url: imageUrl, kind: "image", mimeType: "image/jpeg" }];
+    const check2 = validatePostForPlatform(
+      {
+        platform,
+        title: copy.title,
+        content: copy.content,
+        hashtags: copy.hashtags,
+        mediaItems,
+        articleUrl,
+        platformConfig: { instagramMediaType: "IMAGE" }
+      },
+      compliance
+    );
+    if (!check2.ok) {
+      return { eligible: false, reason: check2.reason };
+    }
+    return {
+      eligible: true,
+      mediaItems,
+      platformConfig: { instagramMediaType: "IMAGE" }
+    };
+  }
+  if (platform === "tiktok") {
+    if (!imageUrl || !/^https:\/\//i.test(imageUrl)) {
+      return {
+        eligible: false,
+        reason: "TikTok Content Posting API v2 requires a video or verified HTTPS image asset; no compatible media on article."
+      };
+    }
+    const mediaItems = [{ url: imageUrl, kind: "image" }];
+    const ttAudited = compliance?.tiktokAppAudited ?? isTikTokAppAudited();
+    const platformConfig2 = {
+      tiktokPrivacyLevel: ttAudited ? "PUBLIC_TO_EVERYONE" : "SELF_ONLY",
+      tiktokPostMode: "DIRECT_POST"
+    };
+    const check2 = validatePostForPlatform(
+      {
+        platform,
+        title: copy.title,
+        content: copy.content,
+        hashtags: copy.hashtags,
+        mediaItems,
+        articleUrl,
+        platformConfig: platformConfig2
+      },
+      { tiktokAppAudited: ttAudited }
+    );
+    if (!check2.ok) {
+      return { eligible: false, reason: check2.reason };
+    }
+    return { eligible: true, mediaItems, platformConfig: platformConfig2 };
+  }
+  const platformConfig = platform === "facebook" ? { facebookPostType: "auto" } : {};
+  const check = validatePostForPlatform(
+    {
+      platform,
+      title: copy.title,
+      content: copy.content,
+      hashtags: copy.hashtags,
+      mediaItems: [],
+      articleUrl,
+      platformConfig
+    },
+    compliance
+  );
+  if (!check.ok) {
+    return { eligible: false, reason: check.reason };
+  }
+  return { eligible: true, mediaItems: [], platformConfig };
+}
+async function syncAutoPublishSlotForPost(postId) {
+  const db = await getDb();
+  const post = await db.get(
+    `SELECT id, status, is_paused, error_message, retry_count, scheduled_at, updated_at
+     FROM posts WHERE id = ?`,
+    [postId]
+  );
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  if (!post) {
+    await db.run(
+      `UPDATE auto_publish_slots
+       SET status = 'cancelled', reason = 'Post removed', updated_at = ?
+       WHERE post_id = ?`,
+      [now, postId]
+    );
+    return;
+  }
+  let nextSlotStatus = "planned";
+  if (post.status === "published") nextSlotStatus = "published";
+  else if (post.status === "failed") nextSlotStatus = "failed";
+  else if (post.status === "cancelled") nextSlotStatus = "cancelled";
+  else if (post.is_paused) nextSlotStatus = "paused";
+  else if (post.status === "scheduled" || post.status === "approved" || post.status === "publishing") {
+    nextSlotStatus = "scheduled";
+  } else if (post.status === "pending_approval" || post.status === "draft") {
+    nextSlotStatus = "pending_approval";
+  }
+  await db.run(
+    `UPDATE auto_publish_slots
+     SET status = ?,
+         scheduled_at = COALESCE(?, scheduled_at),
+         reason = CASE WHEN ? <> '' THEN ? ELSE reason END,
+         updated_at = ?
+     WHERE post_id = ?`,
+    [
+      nextSlotStatus,
+      post.scheduled_at,
+      post.error_message || "",
+      post.error_message || "",
+      now,
+      postId
+    ]
+  );
+}
+async function planDailyAutoPublish(options = {}) {
+  const db = await getDb();
+  const config = await getAutoPublishConfig();
+  const referenceDate = options.referenceDate ?? /* @__PURE__ */ new Date();
+  const todayInZone = getZonedDateAndTimeParts(referenceDate, config.timezone).date;
+  if (!config.enabled && !options.allowWhenDisabled) {
+    return {
+      scheduleDate: options.scheduleDate || todayInZone,
+      plannedSlots: 0,
+      createdPosts: 0,
+      skippedSlots: 0,
+      skippedDestinations: 0,
+      reason: "Auto-publishing is disabled."
+    };
+  }
+  if (config.paused && !options.allowWhenDisabled) {
+    return {
+      scheduleDate: options.scheduleDate || todayInZone,
+      plannedSlots: 0,
+      createdPosts: 0,
+      skippedSlots: 0,
+      skippedDestinations: 0,
+      reason: "Auto-publishing is currently paused."
+    };
+  }
+  const slotTimes = resolveEffectiveSlotTimes(config.scheduleTimes, config.dailyTarget);
+  let targetDate = options.scheduleDate || todayInZone;
+  if (!options.scheduleDate && !options.includePastSlots) {
+    const lastTime = slotTimes[slotTimes.length - 1];
+    const lastIso = zonedLocalToUtcIso(todayInZone, lastTime, config.timezone);
+    if (new Date(lastIso).getTime() < referenceDate.getTime() - 5 * 60 * 1e3) {
+      targetDate = addDaysToDateStr(todayInZone, 1);
+    }
+  }
+  if (config.selectedAccountIds.length === 0) {
+    const errMsg = "Select at least one connected social account before running automatic publishing.";
+    await db.run(
+      `UPDATE auto_publish_config SET last_error = ?, last_run_at = ?, updated_at = ? WHERE id = 'default'`,
+      [errMsg, (/* @__PURE__ */ new Date()).toISOString(), (/* @__PURE__ */ new Date()).toISOString()]
+    );
+    return {
+      scheduleDate: targetDate,
+      plannedSlots: 0,
+      createdPosts: 0,
+      skippedSlots: 0,
+      skippedDestinations: 0,
+      reason: errMsg
+    };
+  }
+  const placeholders = config.selectedAccountIds.map(() => "?").join(",");
+  const accounts = await db.query(
+    `SELECT id, platform, display_name, status
+     FROM social_accounts
+     WHERE id IN (${placeholders}) AND status = 'connected'`,
+    config.selectedAccountIds
+  );
+  if (accounts.length === 0) {
+    const errMsg = "None of the selected participating accounts are currently connected. Reconnect an account in Accounts & Setup.";
+    await db.run(
+      `UPDATE auto_publish_config SET last_error = ?, last_run_at = ?, updated_at = ? WHERE id = 'default'`,
+      [errMsg, (/* @__PURE__ */ new Date()).toISOString(), (/* @__PURE__ */ new Date()).toISOString()]
+    );
+    return {
+      scheduleDate: targetDate,
+      plannedSlots: 0,
+      createdPosts: 0,
+      skippedSlots: 0,
+      skippedDestinations: 0,
+      reason: errMsg
+    };
+  }
+  const countArticlesRow = await db.get(
+    `SELECT COUNT(*) as cnt FROM news_articles WHERE status <> 'ignored'`
+  );
+  if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < slotTimes.length) {
+    try {
+      await syncNewsPlusArticles(30);
+    } catch {
+    }
+  }
+  const existingSlots = await db.query(
+    `SELECT slot_index, article_id, status
+     FROM auto_publish_slots
+     WHERE schedule_date = ?`,
+    [targetDate]
+  );
+  const occupiedSlotIndexes = new Set(
+    existingSlots.filter((s) => s.status !== "cancelled").map((s) => Number(s.slot_index))
+  );
+  const usedArticlesForDate = new Set(
+    existingSlots.filter((s) => s.article_id && s.status !== "cancelled").map((s) => String(s.article_id))
+  );
+  const articles = await db.query(
+    `SELECT id, external_id, title, article_url, summary, image_url, category, region, publisher_name
+     FROM news_articles
+     WHERE status <> 'ignored'
+     ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
+     LIMIT 150`
+  );
+  const existingPostsRows = await db.query(
+    `SELECT article_id, account_id, platform
+     FROM posts
+     WHERE article_id IS NOT NULL AND status <> 'cancelled'`
+  );
+  const postedArticleAccounts = /* @__PURE__ */ new Set();
+  for (const r of existingPostsRows) {
+    if (r.article_id && r.account_id) {
+      postedArticleAccounts.add(`${r.article_id}:${r.account_id}`);
+    }
+  }
+  const compliance = {
+    youtubeAppAudited: isYouTubeAppAudited(),
+    tiktokAppAudited: isTikTokAppAudited()
+  };
+  const actorId = options.actor?.id || "system-worker";
+  const actorEmail = options.actor?.email || "scheduler@newsplus.ink";
+  const approvalByPolicy = `auto-policy:${config.updatedBy || actorEmail}`;
+  let plannedSlots = 0;
+  let createdPosts = 0;
+  let skippedSlots = 0;
+  let skippedDestinations = 0;
+  for (let slotIndex = 0; slotIndex < slotTimes.length; slotIndex++) {
+    if (occupiedSlotIndexes.has(slotIndex)) {
+      continue;
+    }
+    const slotTime = slotTimes[slotIndex];
+    const scheduledAt = zonedLocalToUtcIso(targetDate, slotTime, config.timezone);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    if (!options.includePastSlots && new Date(scheduledAt).getTime() < referenceDate.getTime() - 5 * 60 * 1e3) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
+          "Slot time already passed before daily queue planner executed.",
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+    let chosenArticle = null;
+    let eligibleTargets = [];
+    let skippedTargets = [];
+    for (const candidate of articles) {
+      if (usedArticlesForDate.has(candidate.id)) continue;
+      const candEligible = [];
+      const candSkipped = [];
+      for (const acc of accounts) {
+        const platform = isValidSocialPlatform(acc.platform) ? acc.platform : "linkedin";
+        if (postedArticleAccounts.has(`${candidate.id}:${acc.id}`)) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: `Article already exists for ${acc.display_name} (${platform}).`
+          });
+          continue;
+        }
+        const evalRes = evaluateAutoPublishEligibility(candidate, platform, compliance);
+        if (!evalRes.eligible) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: evalRes.reason
+          });
+          continue;
+        }
+        candEligible.push({
+          account: acc,
+          platform,
+          mediaItems: evalRes.mediaItems,
+          platformConfig: evalRes.platformConfig
+        });
+      }
+      if (candEligible.length > 0) {
+        chosenArticle = candidate;
+        eligibleTargets = candEligible;
+        skippedTargets = candSkipped;
+        break;
+      }
+    }
+    if (!chosenArticle) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
+          "No remaining eligible un-published News+ articles available for this slot.",
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+    usedArticlesForDate.add(chosenArticle.id);
+    occupiedSlotIndexes.add(slotIndex);
+    plannedSlots += 1;
+    const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
+    let aiCopies = {};
+    if (config.useAi && getEffectiveGeminiApiKey()) {
+      try {
+        aiCopies = await generateMultiPlatformArticleDrafts({
+          platforms: distinctPlatforms,
+          title: chosenArticle.title,
+          summary: chosenArticle.summary,
+          articleUrl: chosenArticle.article_url,
+          category: chosenArticle.category,
+          region: chosenArticle.region,
+          publisherName: chosenArticle.publisher_name,
+          tone: config.tone
+        });
+      } catch {
+        aiCopies = {};
+      }
+    }
+    const distributionGroupId = crypto5.randomUUID();
+    const isAutoApproved = config.approvalMode === "automatic";
+    const postStatus = isAutoApproved ? "scheduled" : "pending_approval";
+    const slotStatus = isAutoApproved ? "scheduled" : "pending_approval";
+    for (const target of eligibleTargets) {
+      const copy = aiCopies[target.platform] ?? buildFallbackSlotCopy(chosenArticle, target.platform);
+      const hashtags = normalizeHashtags(copy.hashtags);
+      let content = copy.content.trim();
+      if ((target.platform === "linkedin" || target.platform === "facebook") && !content.includes(chosenArticle.article_url)) {
+        content = `${content}
+
+Read full coverage on News+: ${chosenArticle.article_url}`;
+      }
+      const postId = crypto5.randomUUID();
+      const mediaUrls = target.mediaItems.map((m) => m.url);
+      const idempotencyKey = `auto-${targetDate}-${slotIndex}-${chosenArticle.external_id}-${target.account.id}-${crypto5.randomBytes(4).toString("hex")}`;
+      await db.transaction(async (tx) => {
+        await tx.run(
+          `INSERT INTO posts (
+             id, title, content, hashtags_json, media_urls_json, media_items_json,
+             platform_config_json, distribution_group_id, article_id,
+             article_url, article_title, article_summary, article_image_url,
+             account_id, platform, status, ai_generated, approval_required,
+             approved_by, approved_at, scheduled_at,
+             auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
+             idempotency_key, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?)`,
+          [
+            postId,
+            copy.title || chosenArticle.title,
+            content,
+            JSON.stringify(hashtags),
+            JSON.stringify(mediaUrls),
+            JSON.stringify(target.mediaItems),
+            JSON.stringify(target.platformConfig),
+            distributionGroupId,
+            chosenArticle.id,
+            chosenArticle.article_url,
+            chosenArticle.title,
+            chosenArticle.summary,
+            chosenArticle.image_url,
+            target.account.id,
+            target.platform,
+            postStatus,
+            aiCopies[target.platform] ? 1 : 0,
+            isAutoApproved ? 0 : 1,
+            isAutoApproved ? approvalByPolicy : null,
+            isAutoApproved ? nowIso : null,
+            scheduledAt,
+            targetDate,
+            slotTime,
+            idempotencyKey,
+            actorEmail,
+            nowIso,
+            nowIso
+          ]
+        );
+        await tx.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ? AND status = 'new'`, [
+          chosenArticle.id
+        ]);
+        await tx.run(
+          `INSERT INTO auto_publish_slots (
+             id, schedule_date, slot_index, slot_time, scheduled_at,
+             article_id, article_title, post_id, account_id, platform,
+             status, reason, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            crypto5.randomUUID(),
+            targetDate,
+            slotIndex,
+            slotTime,
+            scheduledAt,
+            chosenArticle.id,
+            chosenArticle.title,
+            postId,
+            target.account.id,
+            target.platform,
+            slotStatus,
+            isAutoApproved ? "Queued for automatic scheduled publishing." : "Prepared by auto-scheduler; awaiting Admin approval.",
+            nowIso,
+            nowIso
+          ]
+        );
+      });
+      postedArticleAccounts.add(`${chosenArticle.id}:${target.account.id}`);
+      createdPosts += 1;
+    }
+    for (const skipped of skippedTargets) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          chosenArticle.id,
+          chosenArticle.title,
+          skipped.account.id,
+          skipped.platform,
+          skipped.reason,
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedDestinations += 1;
+    }
+  }
+  const doneNow = (/* @__PURE__ */ new Date()).toISOString();
+  await db.run(
+    `UPDATE auto_publish_config
+     SET last_planned_date = ?, last_run_at = ?, last_error = '', updated_at = ?
+     WHERE id = 'default'`,
+    [targetDate, doneNow, doneNow]
+  );
+  if (plannedSlots > 0 || createdPosts > 0) {
+    await recordAuditLog({
+      actorId,
+      actorEmail,
+      action: "auto_publish.daily_planned",
+      resourceType: "auto_publish_config",
+      resourceId: targetDate,
+      details: `Planned ${plannedSlots} slots (${createdPosts} posts, ${skippedSlots} skipped slots, ${skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`
+    });
+  }
+  return {
+    scheduleDate: targetDate,
+    plannedSlots,
+    createdPosts,
+    skippedSlots,
+    skippedDestinations
+  };
+}
+
 // server/publisher.ts
 var UPLOADS_DIR = path3.resolve(process.cwd(), "data", "uploads");
 var DEFAULT_PUBLISH_LEASE_MS = 12e4;
 var PUBLISH_HEARTBEAT_INTERVAL_MS = 3e4;
+var refreshMutexes = /* @__PURE__ */ new Map();
+async function withAccountRefreshLock(accountId, fn) {
+  const prev = refreshMutexes.get(accountId) ?? Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  refreshMutexes.set(accountId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (refreshMutexes.get(accountId) === chained) {
+      refreshMutexes.delete(accountId);
+    }
+  }
+}
 function getUploadsDir() {
   if (!fs3.existsSync(UPLOADS_DIR)) {
     fs3.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -3531,7 +4445,22 @@ async function executePublishPost(postId, actor, options = {}) {
   if (!approvalCheck.ok) {
     return { ok: false, postId, error: approvalCheck.reason };
   }
-  const account = post.account_id ? await db.get("SELECT * FROM social_accounts WHERE id = ?", [post.account_id]) : await db.get(
+  const account = post.account_id ? await db.get("SELECT * FROM social_accounts WHERE id = ?", [post.account_id]) : post.article_id ? await db.get(
+    `SELECT sa.*
+           FROM social_accounts sa
+           WHERE sa.platform = ?
+             AND sa.status = 'connected'
+             AND NOT EXISTS (
+               SELECT 1 FROM posts p2
+               WHERE p2.article_id = ?
+                 AND p2.account_id = sa.id
+                 AND p2.status <> 'cancelled'
+                 AND p2.id <> ?
+             )
+           ORDER BY sa.updated_at DESC
+           LIMIT 1`,
+    [platform, post.article_id, post.id]
+  ) : await db.get(
     `SELECT * FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
     [platform]
   );
@@ -3556,7 +4485,7 @@ async function executePublishPost(postId, actor, options = {}) {
       error: `${spec.label} access token has expired. Reconnect your ${spec.label} account to resume publishing.`
     };
   }
-  const lockToken = crypto5.randomUUID();
+  const lockToken = crypto6.randomUUID();
   const lockOwner = `${os.hostname()}:${process.pid}`;
   const acquiredAt = /* @__PURE__ */ new Date();
   const lockRes = await db.run(
@@ -3625,42 +4554,75 @@ async function executePublishPost(postId, actor, options = {}) {
       return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
     }
     if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
-      if (account.encrypted_refresh_token && adapter.refreshAccessToken) {
-        try {
-          const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-          const refreshed = await adapter.refreshAccessToken(refreshPlain);
-          accessToken = refreshed.accessToken;
-          const newExpires = refreshed.expiresInSec ? new Date(Date.now() + refreshed.expiresInSec * 1e3).toISOString() : null;
-          await db.run(
-            `UPDATE social_accounts
-             SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-             WHERE id = ?`,
-            [
-              encryptSecret(refreshed.accessToken),
-              refreshed.refreshToken ? encryptSecret(refreshed.refreshToken) : account.encrypted_refresh_token,
-              newExpires,
+      const refreshOutcome = await withAccountRefreshLock(account.id, async () => {
+        const latest = await db.get(
+          `SELECT encrypted_access_token, encrypted_refresh_token, token_expires_at, status
+           FROM social_accounts WHERE id = ?`,
+          [account.id]
+        );
+        if (!latest || latest.status === "disconnected") {
+          return {
+            ok: false,
+            error: `No connected ${spec.label} account. Reconnect ${spec.label} in Accounts & Setup.`
+          };
+        }
+        if (latest.status === "connected" && latest.token_expires_at && new Date(latest.token_expires_at).getTime() > Date.now() + 5 * 60 * 1e3) {
+          return {
+            ok: true,
+            accessToken: decryptSecret(latest.encrypted_access_token)
+          };
+        }
+        const refreshEnc = latest.encrypted_refresh_token || account.encrypted_refresh_token;
+        if (refreshEnc && adapter.refreshAccessToken) {
+          try {
+            const refreshPlain = decryptSecret(refreshEnc);
+            const refreshed = await adapter.refreshAccessToken(refreshPlain);
+            const newExpires = refreshed.expiresInSec ? new Date(Date.now() + refreshed.expiresInSec * 1e3).toISOString() : null;
+            await db.run(
+              `UPDATE social_accounts
+               SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+               WHERE id = ?`,
+              [
+                encryptSecret(refreshed.accessToken),
+                refreshed.refreshToken ? encryptSecret(refreshed.refreshToken) : refreshEnc,
+                newExpires,
+                (/* @__PURE__ */ new Date()).toISOString(),
+                account.id
+              ]
+            );
+            return { ok: true, accessToken: refreshed.accessToken };
+          } catch {
+            await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
               (/* @__PURE__ */ new Date()).toISOString(),
               account.id
-            ]
-          );
-        } catch {
-          await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-            (/* @__PURE__ */ new Date()).toISOString(),
-            account.id
-          ]);
-          const msg = `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`;
-          await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
-          return { ok: false, postId, error: msg };
+            ]);
+            return {
+              ok: false,
+              error: `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`
+            };
+          }
         }
-      } else {
         await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
           (/* @__PURE__ */ new Date()).toISOString(),
           account.id
         ]);
-        const msg = `${spec.label} access token expired. Please reconnect your ${spec.label} account.`;
-        await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
-        return { ok: false, postId, error: msg };
+        return {
+          ok: false,
+          error: `${spec.label} access token expired. Please reconnect your ${spec.label} account.`
+        };
+      });
+      if (!refreshOutcome.ok) {
+        await markPublishFailure(
+          db,
+          { ...post, platform },
+          account,
+          actor,
+          lockToken,
+          refreshOutcome.error
+        );
+        return { ok: false, postId, error: refreshOutcome.error };
       }
+      accessToken = refreshOutcome.accessToken;
     }
     let hashtags = [];
     let mediaUrls = [];
@@ -3830,6 +4792,8 @@ async function executePublishPost(postId, actor, options = {}) {
       }
       return { ok: false, postId: post.id, error: finalizeOutcome.error };
     }
+    await syncAutoPublishSlotForPost(post.id).catch(() => {
+    });
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
@@ -3878,6 +4842,8 @@ async function executePublishPost(postId, actor, options = {}) {
         ]
       );
       if (scheduledRes.changes === 1) {
+        await syncAutoPublishSlotForPost(post.id).catch(() => {
+        });
         await recordAuditLog({
           actorId: actor.id,
           actorEmail: actor.email,
@@ -3911,7 +4877,7 @@ async function finalizePublishedPost(db, input) {
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           platform_url = ?, error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', is_paused = 0, publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [
@@ -3938,7 +4904,7 @@ async function finalizePublishedPost(db, input) {
          approved_by, metadata_json, published_at, created_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, ?, '', ?, ?, ?, ?)`,
       [
-        crypto5.randomUUID(),
+        crypto6.randomUUID(),
         input.postId,
         input.accountId,
         platform,
@@ -3984,7 +4950,7 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
          approved_by, metadata_json, published_at, created_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'failed', '', '', ?, ?, '{}', ?, ?)`,
       [
-        crypto5.randomUUID(),
+        crypto6.randomUUID(),
         post.id,
         account.id,
         post.platform || "linkedin",
@@ -4011,6 +4977,8 @@ async function markPublishFailure(db, post, account, actor, lockToken, errorMess
     });
     return;
   }
+  await syncAutoPublishSlotForPost(post.id).catch(() => {
+  });
   await recordAuditLog({
     actorId: actor.id,
     actorEmail: actor.email,
@@ -4330,10 +5298,16 @@ async function runWorkerTick() {
   let succeeded = 0;
   let failed = 0;
   let recoveredLocks = 0;
+  const ownerToken = `${os2.hostname()}:${process.pid}:${crypto7.randomUUID()}`;
+  let acquiredDbLock = false;
   try {
     const db = await getDb();
     if (!isRuntimeCacheHydrated()) {
       await hydrateRuntimeConfigCache();
+    }
+    acquiredDbLock = await acquireWorkerLock(db, "worker_tick", ownerToken, 9e4);
+    if (!acquiredDbLock) {
+      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
     }
     const nowIso = (/* @__PURE__ */ new Date()).toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
@@ -4365,6 +5339,7 @@ async function runWorkerTick() {
       );
       if (res.changes > 0) {
         recoveredLocks += 1;
+        await syncAutoPublishSlotForPost(stale.id);
         await recordAuditLog({
           actorId: "system-worker",
           actorEmail: "scheduler@newsplus.ink",
@@ -4375,11 +5350,31 @@ async function runWorkerTick() {
         });
       }
     }
+    const autoConfig = await getAutoPublishConfig();
+    if (autoConfig.enabled && !autoConfig.paused) {
+      try {
+        await planDailyAutoPublish();
+      } catch (err) {
+        console.warn("Auto-publish planner skipped:", err instanceof Error ? err.message : err);
+      }
+    }
     const duePosts = await db.query(
-      `SELECT id FROM posts
-       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? AND publish_lock_token = ''
-       ORDER BY scheduled_at ASC
-       LIMIT 10`,
+      autoConfig.paused ? `SELECT id FROM posts
+           WHERE status = 'scheduled'
+             AND scheduled_at IS NOT NULL
+             AND scheduled_at <= ?
+             AND publish_lock_token = ''
+             AND is_paused = 0
+             AND auto_scheduled = 0
+           ORDER BY scheduled_at ASC
+           LIMIT 10` : `SELECT id FROM posts
+           WHERE status = 'scheduled'
+             AND scheduled_at IS NOT NULL
+             AND scheduled_at <= ?
+             AND publish_lock_token = ''
+             AND is_paused = 0
+           ORDER BY scheduled_at ASC
+           LIMIT 10`,
       [nowIso]
     );
     for (const row of duePosts) {
@@ -4423,6 +5418,13 @@ async function runWorkerTick() {
       }
     }
   } finally {
+    if (acquiredDbLock) {
+      try {
+        const db = await getDb();
+        await releaseWorkerLock(db, "worker_tick", ownerToken);
+      } catch {
+      }
+    }
     globalWorker.__workerRunning = false;
   }
   return { processed, succeeded, failed, recoveredLocks };

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Clock, Play, RotateCcw, XCircle } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Clock, Pause, Play, RotateCcw, XCircle } from 'lucide-react';
 import { ALL_SOCIAL_PLATFORMS, getPlatformSpec, isValidSocialPlatform } from '../../shared/platforms';
 import type { PostRecord, SocialPlatform, WorkspaceUser } from '../../shared/types';
 import { apiFetch } from '../lib/api';
@@ -109,7 +109,7 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
 
   const handlePostAction = async (
     post: PostRecord,
-    action: 'publish' | 'cancel' | 'reschedule',
+    action: 'publish' | 'cancel' | 'reschedule' | 'pause' | 'resume',
   ) => {
     setBusy(true);
     setFeedback(null);
@@ -128,6 +128,12 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
       } else if (action === 'cancel') {
         await apiFetch(`/api/posts/${post.id}/cancel`, { method: 'POST' });
         setFeedback({ type: 'success', message: 'Scheduled post cancelled.' });
+      } else if (action === 'pause') {
+        await apiFetch(`/api/posts/${post.id}/pause`, { method: 'POST' });
+        setFeedback({ type: 'success', message: 'Scheduled post paused.' });
+      } else if (action === 'resume') {
+        await apiFetch(`/api/posts/${post.id}/resume`, { method: 'POST' });
+        setFeedback({ type: 'success', message: 'Scheduled post resumed.' });
       } else if (action === 'reschedule') {
         const iso = kigaliLocalToUtcIso(schedDate, schedTime);
         await apiFetch(`/api/posts/${post.id}/schedule`, {
@@ -491,6 +497,9 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
               <div className="flex flex-wrap items-center gap-2.5">
                 <PlatformBadge platform={selectedPost.platform} />
                 <PostStatusText status={selectedPost.status} />
+                {selectedPost.isPaused && (
+                  <span className="text-xs font-medium text-amber-300">Paused</span>
+                )}
                 <span className="text-xs font-mono text-slate-400">
                   {formatKigaliDateTime(selectedPost.scheduledAt || selectedPost.publishedAt)}
                 </span>
@@ -554,6 +563,24 @@ export function CalendarView({ user, posts, onRefreshAll, onOpenInStudio }: Cale
                   className="px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md cursor-pointer"
                 >
                   Edit in Studio
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    handlePostAction(selectedPost, selectedPost.isPaused ? 'resume' : 'pause')
+                  }
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/25 rounded-md cursor-pointer"
+                >
+                  {selectedPost.isPaused ? (
+                    <>
+                      <Play className="w-3.5 h-3.5" /> Resume
+                    </>
+                  ) : (
+                    <>
+                      <Pause className="w-3.5 h-3.5" /> Pause
+                    </>
+                  )}
                 </button>
                 <button
                   type="button"

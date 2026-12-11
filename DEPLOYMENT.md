@@ -84,17 +84,27 @@ npm run build
 # 3. Remove devDependencies once dist/ and dist-server/ are compiled
 npm prune --omit=dev
 
-# 4. Verify writable data/uploads directory and apply database migrations (001 through 006)
+# 4. Verify writable data/uploads directory and apply database migrations (001 through 007)
 mkdir -p data/uploads
 NODE_ENV=production node dist-server/server/migrate.js
 ```
 
-### Step 4 — Database Backups & Migrations
-- Take a full database backup (`pg_dump` or SQLite file copy) **before** running `dist-server/server/migrate.js`.
-- Migrations `001` through `006` execute transactionally and preserve existing LinkedIn `social_accounts`, encrypted OAuth tokens, `posts`, `publishing_history`, and `audit_logs`.
-- Migration `006_multi_account_uniqueness.sql` replaces `(article_id, platform)` uniqueness with `(article_id, account_id)` so one News+ article can be distributed independently to multiple Pages/accounts on the same platform without duplicate publishing to the same account.
+### Step 4 — Database Backups, Migrations & Rollback
+- **Always take a full database backup before upgrading or running migrations:**
+  ```bash
+  # PostgreSQL backup
+  pg_dump "$DATABASE_URL" --format=custom --file="backup-$(date +%Y%m%d-%H%M%S).dump"
 
-### Step 5 — 1-Minute Scheduler Cron Job
+  # SQLite backup (run with Node.js app stopped or using sqlite3 .backup)
+  cp data/newsplus_publisher.db "data/newsplus_publisher.db.bak-$(date +%Y%m%d-%H%M%S)"
+  ```
+- Migrations `001` through `007` execute transactionally and preserve existing LinkedIn `social_accounts`, encrypted OAuth tokens, `posts`, `publishing_history`, and `audit_logs`.
+- **Migration `006_multi_account_uniqueness.sql`** replaces `(article_id, platform)` uniqueness with destination-level uniqueness (`(article_id, account_id)` for active posts and `(article_id, platform)` when `account_id` is empty) so one News+ article can be distributed independently to multiple Pages/accounts on the same platform while preventing duplicates on the same account.
+- **Migration `007_auto_scheduler.sql`** adds `auto_publish_config` (seeded with `enabled = false`, `daily_target = 10`, `approval_mode = 'approval_required'`, and 10 `Africa/Kigali` times), `auto_publish_slots`, `worker_locks` (cross-process worker mutex), and post pause/auto-schedule metadata.
+- **Rollback Procedure:** If an upgrade fails smoke checks, stop the cPanel Node.js application, restore the previous release archive (`dist/`, `dist-server/`, `package.json`), restore the pre-migration database snapshot (`pg_restore` or SQLite backup file), and restart the Node.js application in cPanel.
+
+### Step 5 — 1-Minute Durable Scheduler & Worker Cron Job
+The server-side worker runs both automatically inside the long-lived Node process and via external 1-minute cPanel cron using the database `worker_locks` lease so overlapping executions cannot race:
 ```bash
 * * * * * cd /home/<cpanel_user>/newsplus-social-publisher && NODE_ENV=production /opt/alt/alt-nodejs22/root/usr/bin/node dist-server/server/worker.js --once >> /home/<cpanel_user>/logs/publisher-worker.log 2>&1
 ```
@@ -103,4 +113,3 @@ NODE_ENV=production node dist-server/server/migrate.js
 ```bash
 curl -sf https://publisher.newsplus.ink/api/health
 ```
-

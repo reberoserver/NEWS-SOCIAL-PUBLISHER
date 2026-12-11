@@ -15,6 +15,7 @@ import { MotionConfig, motion } from 'motion/react';
 import type {
   AppSettingsMap,
   AuditLogItem,
+  AutoPublishStatusResponse,
   DashboardSummary,
   NewsArticleItem,
   PostRecord,
@@ -55,6 +56,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
+  const [autoPublish, setAutoPublish] = useState<AutoPublishStatusResponse | null>(null);
   const [posts, setPosts] = useState<PostRecord[]>([]);
   const [accounts, setAccounts] = useState<SocialAccountSummary[]>([]);
   const [articles, setArticles] = useState<NewsArticleItem[]>([]);
@@ -72,8 +74,9 @@ export default function App() {
   const refreshWorkspace = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [dashRes, postsRes, accRes, artRes, histRes, setRes] = await Promise.all([
+      const [dashRes, autoRes, postsRes, accRes, artRes, histRes, setRes] = await Promise.all([
         apiFetch<DashboardSummary>('/api/dashboard'),
+        apiFetch<AutoPublishStatusResponse>('/api/auto-publish'),
         apiFetch<{ posts: PostRecord[] }>('/api/posts'),
         apiFetch<{ accounts: SocialAccountSummary[] }>('/api/accounts'),
         apiFetch<{ articles: NewsArticleItem[] }>('/api/articles'),
@@ -81,6 +84,7 @@ export default function App() {
         apiFetch<{ settings: AppSettingsMap }>('/api/settings'),
       ]);
       setDashboard(dashRes);
+      setAutoPublish(autoRes);
       setPosts(postsRes.posts);
       setAccounts(accRes.accounts);
       setArticles(artRes.articles);
@@ -114,6 +118,7 @@ export default function App() {
   const handleSignOut = async () => {
     await apiFetch('/api/auth/logout', { method: 'POST' });
     setDashboard(null);
+    setAutoPublish(null);
     setPosts([]);
     setAccounts([]);
     setArticles([]);
@@ -311,7 +316,10 @@ export default function App() {
             >
               {activeTab === 'dashboard' && (
                 <DashboardView
+                  user={user}
                   summary={dashboard}
+                  autoPublish={autoPublish}
+                  accounts={accounts}
                   loading={loadingData}
                   onRefresh={refreshWorkspace}
                   onNavigate={(tab, postId) => handleNavigate(tab, postId)}

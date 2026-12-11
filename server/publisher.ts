@@ -22,12 +22,34 @@ import {
   validatePostForPlatform,
 } from './rules.ts';
 import { isTikTokAppAudited, isYouTubeAppAudited } from './runtimeConfig.ts';
+import { syncAutoPublishSlotForPost } from './scheduler.ts';
 import { decryptSecret, encryptSecret, recordAuditLog, validateExternalHttpUrl } from './security.ts';
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 
 export const DEFAULT_PUBLISH_LEASE_MS = 120_000;
 export const PUBLISH_HEARTBEAT_INTERVAL_MS = 30_000;
+
+const refreshMutexes = new Map<string, Promise<unknown>>();
+
+async function withAccountRefreshLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = refreshMutexes.get(accountId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => current);
+  refreshMutexes.set(accountId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (refreshMutexes.get(accountId) === chained) {
+      refreshMutexes.delete(accountId);
+    }
+  }
+}
 
 export function getUploadsDir(): string {
   if (!fs.existsSync(UPLOADS_DIR)) {
@@ -254,6 +276,7 @@ export async function executePublishPost(
     media_urls_json: string;
     media_items_json: string | null;
     platform_config_json: string | null;
+    article_id: string | null;
     article_url: string;
     article_title: string;
     article_summary: string;
@@ -290,7 +313,9 @@ export async function executePublishPost(
     return { ok: false, postId, error: approvalCheck.reason };
   }
 
-  // Resolve target connected social account for this platform
+  // Resolve target connected social account for this platform.
+  // If unassigned on an article post, skip accounts that already have an active post for the same article
+  // so finalizing account_id does not trigger a unique index violation after calling the external API.
   const account = post.account_id
     ? await db.get<{
         id: string;
@@ -303,20 +328,47 @@ export async function executePublishPost(
         metadata_json: string | null;
         status: string;
       }>('SELECT * FROM social_accounts WHERE id = ?', [post.account_id])
-    : await db.get<{
-        id: string;
-        platform: string;
-        platform_account_id: string;
-        display_name: string;
-        encrypted_access_token: string;
-        encrypted_refresh_token: string;
-        token_expires_at: string | null;
-        metadata_json: string | null;
-        status: string;
-      }>(
-        `SELECT * FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
-        [platform],
-      );
+    : post.article_id
+      ? await db.get<{
+          id: string;
+          platform: string;
+          platform_account_id: string;
+          display_name: string;
+          encrypted_access_token: string;
+          encrypted_refresh_token: string;
+          token_expires_at: string | null;
+          metadata_json: string | null;
+          status: string;
+        }>(
+          `SELECT sa.*
+           FROM social_accounts sa
+           WHERE sa.platform = ?
+             AND sa.status = 'connected'
+             AND NOT EXISTS (
+               SELECT 1 FROM posts p2
+               WHERE p2.article_id = ?
+                 AND p2.account_id = sa.id
+                 AND p2.status <> 'cancelled'
+                 AND p2.id <> ?
+             )
+           ORDER BY sa.updated_at DESC
+           LIMIT 1`,
+          [platform, post.article_id, post.id],
+        )
+      : await db.get<{
+          id: string;
+          platform: string;
+          platform_account_id: string;
+          display_name: string;
+          encrypted_access_token: string;
+          encrypted_refresh_token: string;
+          token_expires_at: string | null;
+          metadata_json: string | null;
+          status: string;
+        }>(
+          `SELECT * FROM social_accounts WHERE platform = ? AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`,
+          [platform],
+        );
 
   if (!account || account.status === 'disconnected') {
     return {
@@ -412,51 +464,97 @@ export async function executePublishPost(
       return { ok: false, postId, error: 'Stored OAuth token could not be decrypted.' };
     }
 
-    // Refresh token proactively if near expiration and refresh_token is available
+    // Refresh token proactively under a per-account mutex so concurrent publishes never race
+    // single-use rotating refresh tokens (e.g. TikTok). Re-read DB row inside lock first.
     if (
       account.token_expires_at &&
       new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1000
     ) {
-      if (account.encrypted_refresh_token && adapter.refreshAccessToken) {
-        try {
-          const refreshPlain = decryptSecret(account.encrypted_refresh_token);
-          const refreshed = await adapter.refreshAccessToken(refreshPlain);
-          accessToken = refreshed.accessToken;
-          const newExpires = refreshed.expiresInSec
-            ? new Date(Date.now() + refreshed.expiresInSec * 1000).toISOString()
-            : null;
-          await db.run(
-            `UPDATE social_accounts
-             SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
-             WHERE id = ?`,
-            [
-              encryptSecret(refreshed.accessToken),
-              refreshed.refreshToken
-                ? encryptSecret(refreshed.refreshToken)
-                : account.encrypted_refresh_token,
-              newExpires,
+      const refreshOutcome = await withAccountRefreshLock(account.id, async () => {
+        const latest = await db.get<{
+          encrypted_access_token: string;
+          encrypted_refresh_token: string;
+          token_expires_at: string | null;
+          status: string;
+        }>(
+          `SELECT encrypted_access_token, encrypted_refresh_token, token_expires_at, status
+           FROM social_accounts WHERE id = ?`,
+          [account.id],
+        );
+
+        if (!latest || latest.status === 'disconnected') {
+          return {
+            ok: false as const,
+            error: `No connected ${spec.label} account. Reconnect ${spec.label} in Accounts & Setup.`,
+          };
+        }
+
+        if (
+          latest.status === 'connected' &&
+          latest.token_expires_at &&
+          new Date(latest.token_expires_at).getTime() > Date.now() + 5 * 60 * 1000
+        ) {
+          return {
+            ok: true as const,
+            accessToken: decryptSecret(latest.encrypted_access_token),
+          };
+        }
+
+        const refreshEnc = latest.encrypted_refresh_token || account.encrypted_refresh_token;
+        if (refreshEnc && adapter.refreshAccessToken) {
+          try {
+            const refreshPlain = decryptSecret(refreshEnc);
+            const refreshed = await adapter.refreshAccessToken(refreshPlain);
+            const newExpires = refreshed.expiresInSec
+              ? new Date(Date.now() + refreshed.expiresInSec * 1000).toISOString()
+              : null;
+            await db.run(
+              `UPDATE social_accounts
+               SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+               WHERE id = ?`,
+              [
+                encryptSecret(refreshed.accessToken),
+                refreshed.refreshToken ? encryptSecret(refreshed.refreshToken) : refreshEnc,
+                newExpires,
+                new Date().toISOString(),
+                account.id,
+              ],
+            );
+            return { ok: true as const, accessToken: refreshed.accessToken };
+          } catch {
+            await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
               new Date().toISOString(),
               account.id,
-            ],
-          );
-        } catch {
-          await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
-            new Date().toISOString(),
-            account.id,
-          ]);
-          const msg = `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`;
-          await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
-          return { ok: false, postId, error: msg };
+            ]);
+            return {
+              ok: false as const,
+              error: `${spec.label} access token expired and refresh failed. Please reconnect ${spec.label}.`,
+            };
+          }
         }
-      } else {
+
         await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
           new Date().toISOString(),
           account.id,
         ]);
-        const msg = `${spec.label} access token expired. Please reconnect your ${spec.label} account.`;
-        await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, msg);
-        return { ok: false, postId, error: msg };
+        return {
+          ok: false as const,
+          error: `${spec.label} access token expired. Please reconnect your ${spec.label} account.`,
+        };
+      });
+
+      if (!refreshOutcome.ok) {
+        await markPublishFailure(
+          db,
+          { ...post, platform },
+          account,
+          actor,
+          lockToken,
+          refreshOutcome.error,
+        );
+        return { ok: false, postId, error: refreshOutcome.error };
       }
+      accessToken = refreshOutcome.accessToken;
     }
 
     let hashtags: string[] = [];
@@ -640,6 +738,8 @@ export async function executePublishPost(
       return { ok: false, postId: post.id, error: finalizeOutcome.error };
     }
 
+    await syncAutoPublishSlotForPost(post.id).catch(() => {});
+
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
@@ -691,6 +791,7 @@ export async function executePublishPost(
         ],
       );
       if (scheduledRes.changes === 1) {
+        await syncAutoPublishSlotForPost(post.id).catch(() => {});
         await recordAuditLog({
           actorId: actor.id,
           actorEmail: actor.email,
@@ -750,7 +851,7 @@ export async function finalizePublishedPost(
     const finalizeRes = await tx.run(
       `UPDATE posts
        SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
-           platform_url = ?, error_message = '', publish_lock_token = '', publish_lock_owner = '',
+           platform_url = ?, error_message = '', is_paused = 0, publish_lock_token = '', publish_lock_owner = '',
            publish_lock_heartbeat_at = NULL, publish_lock_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
       [
@@ -876,6 +977,8 @@ async function markPublishFailure(
     });
     return;
   }
+
+  await syncAutoPublishSlotForPost(post.id).catch(() => {});
 
   await recordAuditLog({
     actorId: actor.id,

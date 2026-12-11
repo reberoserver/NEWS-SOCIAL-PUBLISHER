@@ -4,31 +4,6 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
-function getAllowedDevHosts(): string[] {
-  const hosts = new Set<string>(['localhost', '127.0.0.1']);
-  for (const rawUrl of [process.env.APP_URL, process.env.MY_APP_URL]) {
-    if (!rawUrl) continue;
-    try {
-      const parsed = new URL(rawUrl.trim());
-      if (parsed.hostname) {
-        hosts.add(parsed.hostname);
-      }
-    } catch {
-      // Ignore invalid URL strings in env
-    }
-  }
-  for (const rawList of [process.env.NG_ALLOWED_HOSTS, process.env.VITE_ALLOWED_HOSTS]) {
-    if (!rawList) continue;
-    for (const entry of rawList.split(',')) {
-      const host = entry.trim();
-      if (host && host !== '*' && !host.startsWith('.')) {
-        hosts.add(host);
-      }
-    }
-  }
-  return Array.from(hosts);
-}
-
 export default defineConfig(() => {
   return {
     plugins: [
@@ -61,7 +36,7 @@ export default defineConfig(() => {
     server: {
       host: '0.0.0.0',
       port: 3000,
-      allowedHosts: getAllowedDevHosts(),
+      allowedHosts: true as const,
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

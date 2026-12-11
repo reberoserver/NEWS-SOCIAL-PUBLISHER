@@ -164,13 +164,23 @@ export const linkedinAdapter: PlatformAdapter = {
 
   async publish(input) {
     const videos = input.media.filter((m) => m.kind === 'video' && m.buffer);
-    const images = input.media
-      .filter((m) => m.kind === 'image' && m.buffer)
+    const requestedImages = input.media.filter((m) => m.kind === 'image');
+    const images = requestedImages
+      .filter((m) => Boolean(m.buffer))
       .map((m) => ({
         buffer: m.buffer!,
         mimeType: m.mimeType || 'image/jpeg',
         altText: m.altText || input.title || 'LinkedIn image attachment',
       }));
+
+    if (requestedImages.length > 0 && images.length === 0 && videos.length === 0 && !input.articleUrl) {
+      throw new PlatformApiError(
+        'linkedin',
+        'Attached LinkedIn image media could not be loaded for upload. Re-upload the image or verify its HTTPS URL.',
+        400,
+        { isPermanent: true },
+      );
+    }
 
     try {
       if (videos.length > 0 && videos[0]?.buffer) {

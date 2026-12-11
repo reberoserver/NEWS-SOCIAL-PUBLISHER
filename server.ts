@@ -104,6 +104,14 @@ import {
   testPlatformConnection,
   updateAdminSetting,
 } from './server/settingsStore.ts';
+import {
+  getAutoPublishDashboardStatus,
+  pauseAutoScheduler,
+  planDailyAutoPublish,
+  resumeAutoScheduler,
+  syncAutoPublishSlotForPost,
+  updateAutoPublishConfig,
+} from './server/scheduler.ts';
 import { startBackgroundWorker } from './server/worker.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -269,6 +277,10 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
     errorMessage: String(row['error_message'] || ''),
     retryCount: Number(row['retry_count'] ?? 0),
     idempotencyKey: String(row['idempotency_key'] || ''),
+    autoScheduled: Boolean(row['auto_scheduled']),
+    autoScheduleDate: String(row['auto_schedule_date'] || ''),
+    autoSlotTime: String(row['auto_slot_time'] || ''),
+    isPaused: Boolean(row['is_paused']),
     createdBy: String(row['created_by'] || ''),
     createdAt: String(row['created_at'] || ''),
     updatedAt: String(row['updated_at'] || ''),
@@ -1103,6 +1115,99 @@ export async function createApp(): Promise<express.Express> {
   });
 
   // --------------------------------------------------------------------------
+  // Automatic Daily Publishing Scheduler
+  // --------------------------------------------------------------------------
+  app.get('/api/auto-publish', requireAuth('view_workspace'), async (req, res) => {
+    const rawDate = typeof req.query['date'] === 'string' ? req.query['date'].trim() : undefined;
+    if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      res.status(400).json({ error: 'Invalid date filter. Expected YYYY-MM-DD.' });
+      return;
+    }
+    const status = await getAutoPublishDashboardStatus(rawDate || undefined);
+    res.json(status);
+  });
+
+  app.put('/api/auto-publish/config', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body ?? {};
+      const config = await updateAutoPublishConfig(
+        {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          paused: typeof body.paused === 'boolean' ? body.paused : undefined,
+          dailyTarget: body.dailyTarget !== undefined ? Number(body.dailyTarget) : undefined,
+          timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+          scheduleTimes: Array.isArray(body.scheduleTimes) ? (body.scheduleTimes as string[]) : undefined,
+          selectedAccountIds: Array.isArray(body.selectedAccountIds)
+            ? (body.selectedAccountIds as string[])
+            : undefined,
+          approvalMode:
+            body.approvalMode === 'automatic' || body.approvalMode === 'approval_required'
+              ? body.approvalMode
+              : undefined,
+          useAi: typeof body.useAi === 'boolean' ? body.useAi : undefined,
+          tone:
+            typeof body.tone === 'string'
+              ? (body.tone as 'editorial' | 'executive' | 'breaking' | 'analytical')
+              : undefined,
+        },
+        { id: req.authUser!.id, email: req.authUser!.email },
+        getClientIp(req),
+      );
+      const status = await getAutoPublishDashboardStatus();
+      res.json({ config, status });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to update auto-publish configuration.',
+      });
+    }
+  });
+
+  app.post('/api/auto-publish/run-now', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    const limit = checkRateLimit(`auto-run:${req.authUser!.id}`, 10, 60_000);
+    if (!limit.allowed) {
+      res.status(429).json({ error: `Please wait ${limit.retryAfterSec}s before running planner again.` });
+      return;
+    }
+    try {
+      const scheduleDate =
+        typeof req.body?.scheduleDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.scheduleDate)
+          ? req.body.scheduleDate
+          : undefined;
+      const result = await planDailyAutoPublish({
+        scheduleDate,
+        forceSyncNews: req.body?.forceSyncNews !== false,
+        allowWhenDisabled: Boolean(req.body?.allowWhenDisabled),
+        includePastSlots: Boolean(req.body?.includePastSlots),
+        actor: { id: req.authUser!.id, email: req.authUser!.email },
+      });
+      const status = await getAutoPublishDashboardStatus(result.scheduleDate);
+      res.json({ result, status });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Auto-publish planning failed.',
+      });
+    }
+  });
+
+  app.post('/api/auto-publish/pause', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    const config = await pauseAutoScheduler(
+      { id: req.authUser!.id, email: req.authUser!.email },
+      getClientIp(req),
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
+  });
+
+  app.post('/api/auto-publish/resume', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    const config = await resumeAutoScheduler(
+      { id: req.authUser!.id, email: req.authUser!.email },
+      getClientIp(req),
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
+  });
+
+  // --------------------------------------------------------------------------
   // News+ Article Automation & Multi-Platform Distribution
   // --------------------------------------------------------------------------
   app.get('/api/articles', requireAuth('view_workspace'), async (_req, res) => {
@@ -1910,6 +2015,8 @@ export async function createApp(): Promise<express.Express> {
       ],
     );
 
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
+
     await recordAuditLog({
       actorId: req.authUser?.id,
       actorEmail: req.authUser?.email,
@@ -2010,6 +2117,7 @@ export async function createApp(): Promise<express.Express> {
       `UPDATE posts SET status = ?, approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?`,
       [nextStatus, req.authUser!.email, now, now, postId],
     );
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
     await recordAuditLog({
       actorId: req.authUser?.id,
       actorEmail: req.authUser?.email,
@@ -2035,6 +2143,7 @@ export async function createApp(): Promise<express.Express> {
        WHERE id = ? AND status NOT IN ('published', 'publishing')`,
       [new Date().toISOString(), postId],
     );
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
     await recordAuditLog({
       actorId: req.authUser?.id,
       actorEmail: req.authUser?.email,
@@ -2102,6 +2211,7 @@ export async function createApp(): Promise<express.Express> {
       `UPDATE posts SET status = 'scheduled', scheduled_at = ?, error_message = '', updated_at = ? WHERE id = ?`,
       [parsedDate.toISOString(), now, postId],
     );
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
     await recordAuditLog({
       actorId: req.authUser?.id,
       actorEmail: req.authUser?.email,
@@ -2118,13 +2228,80 @@ export async function createApp(): Promise<express.Express> {
     res.json({ post: mapPostRow(updated!) });
   });
 
+  app.post('/api/posts/:id/pause', requireAuth('schedule_post'), async (req: AuthenticatedRequest, res) => {
+    const postId = String(req.params['id'] || '');
+    const db = await getDb();
+    const row = await db.get<Record<string, unknown>>('SELECT id, status FROM posts WHERE id = ?', [postId]);
+    if (!row) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const status = String(row['status']);
+    if (status === 'published' || status === 'publishing' || status === 'cancelled') {
+      res.status(400).json({ error: `Cannot pause a ${status} post.` });
+      return;
+    }
+    await db.run(`UPDATE posts SET is_paused = 1, updated_at = ? WHERE id = ?`, [
+      new Date().toISOString(),
+      postId,
+    ]);
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
+    await recordAuditLog({
+      actorId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      action: 'post.paused',
+      resourceType: 'post',
+      resourceId: postId,
+      ipAddress: getClientIp(req),
+    });
+    const updated = await db.get<Record<string, unknown>>(
+      `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
+      [postId],
+    );
+    res.json({ post: mapPostRow(updated!) });
+  });
+
+  app.post('/api/posts/:id/resume', requireAuth('schedule_post'), async (req: AuthenticatedRequest, res) => {
+    const postId = String(req.params['id'] || '');
+    const db = await getDb();
+    const row = await db.get<Record<string, unknown>>('SELECT id, status FROM posts WHERE id = ?', [postId]);
+    if (!row) {
+      res.status(404).json({ error: 'Post not found.' });
+      return;
+    }
+    const status = String(row['status']);
+    if (status === 'published' || status === 'publishing' || status === 'cancelled') {
+      res.status(400).json({ error: `Cannot resume a ${status} post.` });
+      return;
+    }
+    await db.run(`UPDATE posts SET is_paused = 0, updated_at = ? WHERE id = ?`, [
+      new Date().toISOString(),
+      postId,
+    ]);
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
+    await recordAuditLog({
+      actorId: req.authUser?.id,
+      actorEmail: req.authUser?.email,
+      action: 'post.resumed',
+      resourceType: 'post',
+      resourceId: postId,
+      ipAddress: getClientIp(req),
+    });
+    const updated = await db.get<Record<string, unknown>>(
+      `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
+      [postId],
+    );
+    res.json({ post: mapPostRow(updated!) });
+  });
+
   app.post('/api/posts/:id/cancel', requireAuth('schedule_post'), async (req: AuthenticatedRequest, res) => {
     const postId = String(req.params['id'] || '');
     const db = await getDb();
     await db.run(
-      `UPDATE posts SET status = 'cancelled', scheduled_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'publishing')`,
+      `UPDATE posts SET status = 'cancelled', is_paused = 0, scheduled_at = NULL, updated_at = ? WHERE id = ? AND status NOT IN ('published', 'publishing')`,
       [new Date().toISOString(), postId],
     );
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
     await recordAuditLog({
       actorId: req.authUser?.id,
       actorEmail: req.authUser?.email,
@@ -2157,6 +2334,7 @@ export async function createApp(): Promise<express.Express> {
   app.delete('/api/posts/:id', requireAuth('delete_post'), async (req: AuthenticatedRequest, res) => {
     const postId = String(req.params['id'] || '');
     const db = await getDb();
+    await syncAutoPublishSlotForPost(postId).catch(() => {});
     const resDel = await db.run(
       `DELETE FROM posts WHERE id = ? AND status NOT IN ('published', 'publishing')`,
       [postId],

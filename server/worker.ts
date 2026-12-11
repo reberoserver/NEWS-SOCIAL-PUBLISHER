@@ -1,8 +1,17 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import os from 'node:os';
 import { closeDb, getDb } from './db.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { cleanupUnusedUploads, executePublishPost, loadAppSettings } from './publisher.ts';
 import { getEffectiveGeminiApiKey, isRuntimeCacheHydrated } from './runtimeConfig.ts';
+import {
+  acquireWorkerLock,
+  getAutoPublishConfig,
+  planDailyAutoPublish,
+  releaseWorkerLock,
+  syncAutoPublishSlotForPost,
+} from './scheduler.ts';
 import { recordAuditLog } from './security.ts';
 import { hydrateRuntimeConfigCache } from './settingsStore.ts';
 
@@ -26,12 +35,20 @@ export async function runWorkerTick(): Promise<{
   let succeeded = 0;
   let failed = 0;
   let recoveredLocks = 0;
+  const ownerToken = `${os.hostname()}:${process.pid}:${crypto.randomUUID()}`;
+  let acquiredDbLock = false;
 
   try {
     const db = await getDb();
     if (!isRuntimeCacheHydrated()) {
       await hydrateRuntimeConfigCache();
     }
+
+    acquiredDbLock = await acquireWorkerLock(db, 'worker_tick', ownerToken, 90_000);
+    if (!acquiredDbLock) {
+      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+    }
+
     const nowIso = new Date().toISOString();
 
     // Purge expired user sessions and expired OAuth states
@@ -39,8 +56,6 @@ export async function runWorkerTick(): Promise<{
     await db.run('DELETE FROM oauth_states WHERE expires_at <= ?', [nowIso]);
 
     // Recover only posts whose active lease has expired (or legacy rows without a lease > 5 min old).
-    // Active slow publications keep their heartbeat lease renewed, so they are never marked failed concurrently.
-    // Recovered rows always move safely to 'failed' (never blind-retrying uncertain external LinkedIn calls).
     const legacyCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     const stalePosts = await db.query<{
       id: string;
@@ -74,6 +89,7 @@ export async function runWorkerTick(): Promise<{
       );
       if (res.changes > 0) {
         recoveredLocks += 1;
+        await syncAutoPublishSlotForPost(stale.id);
         await recordAuditLog({
           actorId: 'system-worker',
           actorEmail: 'scheduler@newsplus.ink',
@@ -85,11 +101,35 @@ export async function runWorkerTick(): Promise<{
       }
     }
 
+    // Run automatic daily publishing planner before dispatching due scheduled posts
+    const autoConfig = await getAutoPublishConfig();
+    if (autoConfig.enabled && !autoConfig.paused) {
+      try {
+        await planDailyAutoPublish();
+      } catch (err) {
+        console.warn('Auto-publish planner skipped:', err instanceof Error ? err.message : err);
+      }
+    }
+
     const duePosts = await db.query<{ id: string }>(
-      `SELECT id FROM posts
-       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ? AND publish_lock_token = ''
-       ORDER BY scheduled_at ASC
-       LIMIT 10`,
+      autoConfig.paused
+        ? `SELECT id FROM posts
+           WHERE status = 'scheduled'
+             AND scheduled_at IS NOT NULL
+             AND scheduled_at <= ?
+             AND publish_lock_token = ''
+             AND is_paused = 0
+             AND auto_scheduled = 0
+           ORDER BY scheduled_at ASC
+           LIMIT 10`
+        : `SELECT id FROM posts
+           WHERE status = 'scheduled'
+             AND scheduled_at IS NOT NULL
+             AND scheduled_at <= ?
+             AND publish_lock_token = ''
+             AND is_paused = 0
+           ORDER BY scheduled_at ASC
+           LIMIT 10`,
       [nowIso],
     );
 
@@ -136,6 +176,14 @@ export async function runWorkerTick(): Promise<{
       }
     }
   } finally {
+    if (acquiredDbLock) {
+      try {
+        const db = await getDb();
+        await releaseWorkerLock(db, 'worker_tick', ownerToken);
+      } catch {
+        // Ignore lock release failure if DB already closed
+      }
+    }
     globalWorker.__workerRunning = false;
   }
 

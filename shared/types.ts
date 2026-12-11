@@ -287,6 +287,10 @@ export interface PostRecord {
   errorMessage: string;
   retryCount: number;
   idempotencyKey: string;
+  autoScheduled?: boolean;
+  autoScheduleDate?: string;
+  autoSlotTime?: string;
+  isPaused?: boolean;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -361,4 +365,78 @@ export interface DashboardSummary {
     articlesSynced: number;
     note: string;
   };
+}
+
+export type AutoApprovalMode = 'approval_required' | 'automatic';
+
+export type AutoSlotStatus =
+  | 'planned'
+  | 'pending_approval'
+  | 'scheduled'
+  | 'paused'
+  | 'published'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export interface AutoPublishConfig {
+  enabled: boolean;
+  paused: boolean;
+  dailyTarget: number;
+  timezone: string;
+  scheduleTimes: string[];
+  selectedAccountIds: string[];
+  approvalMode: AutoApprovalMode;
+  useAi: boolean;
+  tone: 'editorial' | 'executive' | 'breaking' | 'analytical';
+  lastPlannedDate: string;
+  lastRunAt: string | null;
+  lastError: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface AutoPublishSlot {
+  id: string;
+  scheduleDate: string;
+  slotIndex: number;
+  slotTime: string;
+  scheduledAt: string;
+  articleId: string | null;
+  articleTitle: string;
+  postId: string | null;
+  accountId: string | null;
+  accountName: string;
+  platform: SocialPlatform;
+  status: AutoSlotStatus;
+  postStatus?: PostStatus;
+  isPaused?: boolean;
+  retryCount?: number;
+  errorMessage?: string;
+  platformUrl?: string;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutoPublishStatusResponse {
+  config: AutoPublishConfig;
+  scheduleDate: string;
+  nextPublicationAt: string | null;
+  nextSlotTime: string | null;
+  summary: {
+    dailyTarget: number;
+    plannedArticlesToday: number;
+    totalJobsToday: number;
+    publishedToday: number;
+    scheduledToday: number;
+    pendingApprovalToday: number;
+    pausedToday: number;
+    failedToday: number;
+    retryingToday: number;
+    skippedToday: number;
+  };
+  participatingAccounts: SocialAccountSummary[];
+  todaySlots: AutoPublishSlot[];
+  recentHistory: PublishingHistoryItem[];
 }

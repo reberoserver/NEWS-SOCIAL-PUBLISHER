@@ -382,16 +382,29 @@ export async function getDb(): Promise<DbClient> {
     const pgUrl = process.env['DATABASE_URL']?.trim();
     let client: DbClient;
     if (pgUrl) {
-      client = new PostgresDbClient(pgUrl);
-      setActiveSqlitePath(undefined);
+      try {
+        client = new PostgresDbClient(pgUrl);
+        setActiveSqlitePath(undefined);
+        await runMigrations(client);
+      } catch (err) {
+        console.warn(
+          '[AI Studio] PostgreSQL unavailable — falling back to local SQLite:',
+          err instanceof Error ? err.message : err,
+        );
+        const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
+        const resolvedSqlitePath = path.resolve(process.cwd(), configured);
+        client = await SqliteDbClient.open(resolvedSqlitePath);
+        setActiveSqlitePath(resolvedSqlitePath);
+        await runMigrations(client);
+      }
     } else {
       const configured = getConfiguredSqlitePath().value || './data/newsplus_publisher.db';
       const resolvedSqlitePath = path.resolve(process.cwd(), configured);
       client = await SqliteDbClient.open(resolvedSqlitePath);
       setActiveSqlitePath(resolvedSqlitePath);
+      await runMigrations(client);
     }
 
-    await runMigrations(client);
     globalDb.__newsplusDb = client;
     return client;
   })();

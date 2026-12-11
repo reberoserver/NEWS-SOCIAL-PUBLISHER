@@ -12,7 +12,7 @@
     "preview": "vite preview",
     "migrate": "node dist-server/server/migrate.js",
     "worker:once": "node dist-server/server/worker.js --once",
-    "test": "tsx --test src/utils/timezone.test.ts server/rules.test.ts server/integration.test.ts",
+    "test": "tsx --test src/utils/timezone.test.ts server/rules.test.ts server/integration.test.ts server/scheduler.test.ts",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit"
   },

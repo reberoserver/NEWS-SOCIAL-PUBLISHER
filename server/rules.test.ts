@@ -257,3 +257,45 @@ test('formatPlatformContent and validatePostForPlatform enforce platform-specifi
   assert.equal(fbPhotoMissing.ok, false);
 });
 
+import {
+  evaluateAutoPublishEligibility,
+  normalizeScheduleTimes,
+  resolveEffectiveSlotTimes,
+} from './scheduler';
+
+test('auto-scheduler validates and resolves schedule times cleanly', () => {
+  const sorted = normalizeScheduleTimes(['14:40', '08:00', '08:00', '20:00']);
+  assert.deepEqual(sorted, ['08:00', '14:40', '20:00']);
+  assert.throws(() => normalizeScheduleTimes(['25:00']));
+  assert.throws(() => normalizeScheduleTimes([]));
+
+  const expanded = resolveEffectiveSlotTimes(['08:00', '09:00'], 4);
+  assert.equal(expanded.length, 4);
+});
+
+test('evaluateAutoPublishEligibility enforces per-platform media requirements for News+ articles', () => {
+  const articleWithJpg = {
+    title: 'Kigali Innovation Hub',
+    summary: 'Summary of report',
+    article_url: 'https://newsplus.ink/article/hub-1',
+    image_url: 'https://newsplus.ink/media/hub.jpg',
+  };
+  const articleWithPng = {
+    ...articleWithJpg,
+    image_url: 'https://newsplus.ink/media/hub.png',
+  };
+  const articleNoImage = {
+    ...articleWithJpg,
+    image_url: '',
+  };
+
+  assert.equal(evaluateAutoPublishEligibility(articleNoImage, 'linkedin').eligible, true);
+  assert.equal(evaluateAutoPublishEligibility(articleNoImage, 'facebook').eligible, true);
+  assert.equal(evaluateAutoPublishEligibility(articleWithJpg, 'youtube').eligible, false);
+  assert.equal(evaluateAutoPublishEligibility(articleWithJpg, 'instagram').eligible, true);
+  assert.equal(evaluateAutoPublishEligibility(articleWithPng, 'instagram').eligible, false);
+  assert.equal(evaluateAutoPublishEligibility(articleNoImage, 'instagram').eligible, false);
+  assert.equal(evaluateAutoPublishEligibility(articleWithJpg, 'tiktok').eligible, true);
+  assert.equal(evaluateAutoPublishEligibility(articleNoImage, 'tiktok').eligible, false);
+});
+
