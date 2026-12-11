@@ -8,7 +8,7 @@ import test, { after, before } from 'node:test';
 import type { Pool } from 'pg';
 import { createApp } from '../server.ts';
 import { getEnvironmentStatus } from './config.ts';
-import { closeDb, getDb, PostgresDbClient, runMigrations } from './db.ts';
+import { closeDb, getDb, PostgresDbClient, runMigrations, SqliteDbClient } from './db.ts';
 import { LinkedInApiError, validateLinkedInApiVersion } from './linkedin.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { consumeOAuthState, createOAuthState } from './oauthHelpers.ts';
@@ -1077,6 +1077,242 @@ test('atomic publishing finalization: transaction commit, history insert rollbac
   assert.match(executedPgQueries[1]?.sql || '', /UPDATE posts/);
   assert.match(executedPgQueries[2]?.sql || '', /INSERT INTO publishing_history/);
   assert.equal(executedPgQueries[3]?.sql, 'ROLLBACK');
+});
+
+test('SQLite connection serialization: concurrent transactions, mid-transaction ordinary queries/writes, rollback isolation, nested SAVEPOINTs, and publishing finalization', async () => {
+  const isoDbPath = path.join(tempDir, `sqlite-concurrency-${crypto.randomUUID()}.db`);
+  const isoDb = await SqliteDbClient.open(isoDbPath);
+  const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  try {
+    await isoDb.exec(`CREATE TABLE kv_items (id TEXT PRIMARY KEY, val TEXT NOT NULL);`);
+
+    // 1. Two concurrent transactions execute strictly sequentially without interleaving
+    const timeline: string[] = [];
+    const tx1 = isoDb.transaction(async (tx) => {
+      timeline.push('tx1:start');
+      await tx.run(`INSERT INTO kv_items (id, val) VALUES ('t1-a', 'one')`);
+      await pause(25);
+      await tx.run(`INSERT INTO kv_items (id, val) VALUES ('t1-b', 'two')`);
+      timeline.push('tx1:end');
+      return 'tx1-done';
+    });
+    const tx2 = isoDb.transaction(async (tx) => {
+      timeline.push('tx2:start');
+      const rows = await tx.query<{ id: string }>(`SELECT id FROM kv_items ORDER BY id`);
+      await tx.run(`INSERT INTO kv_items (id, val) VALUES ('t2-count', ?)`, [String(rows.length)]);
+      timeline.push('tx2:end');
+      return rows.length;
+    });
+
+    const [tx1Res, tx2Count] = await Promise.all([tx1, tx2]);
+    assert.equal(tx1Res, 'tx1-done');
+    assert.equal(tx2Count, 2);
+    assert.deepEqual(timeline, ['tx1:start', 'tx1:end', 'tx2:start', 'tx2:end']);
+
+    // 2. Ordinary query & get arriving while a transaction is open must wait until tx finishes
+    //    (cannot read uncommitted dirty data if tx rolls back, and sees committed data only after COMMIT)
+    let txCommitOrder: string[] = [];
+    let midTxQueryDone = false;
+    const commitTx = isoDb.transaction(async (tx) => {
+      txCommitOrder.push('tx:begin');
+      await tx.run(`INSERT INTO kv_items (id, val) VALUES ('committed-item', 'visible-after-commit')`);
+      await pause(30);
+      assert.equal(midTxQueryDone, false);
+      txCommitOrder.push('tx:commit');
+    });
+
+    // Give commitTx a tick to enter and hold the connection lock, then issue ordinary query/get
+    await pause(5);
+    const queuedQueryPromise = isoDb
+      .query<{ id: string; val: string }>(`SELECT id, val FROM kv_items WHERE id = 'committed-item'`)
+      .then((rows) => {
+        midTxQueryDone = true;
+        txCommitOrder.push('query:done');
+        return rows;
+      });
+    const queuedGetPromise = isoDb
+      .get<{ val: string }>(`SELECT val FROM kv_items WHERE id = 'committed-item'`)
+      .then((row) => {
+        txCommitOrder.push('get:done');
+        return row;
+      });
+
+    const [, queriedRows, gotRow] = await Promise.all([commitTx, queuedQueryPromise, queuedGetPromise]);
+    assert.equal(queriedRows.length, 1);
+    assert.equal(queriedRows[0]?.val, 'visible-after-commit');
+    assert.equal(gotRow?.val, 'visible-after-commit');
+    assert.deepEqual(txCommitOrder, ['tx:begin', 'tx:commit', 'query:done', 'get:done']);
+
+    // 3. Ordinary write (run & exec) arriving during an open transaction that later ROLLS BACK:
+    //    the rollback must undo ONLY the transaction writes, never the queued ordinary writes!
+    const rollbackTimeline: string[] = [];
+    let ordinaryWriteRanDuringTx = false;
+
+    const failingTx = isoDb.transaction(async (tx) => {
+      rollbackTimeline.push('failtx:begin');
+      await tx.run(`INSERT INTO kv_items (id, val) VALUES ('should-rollback', 'dirty')`);
+      await pause(30);
+      assert.equal(ordinaryWriteRanDuringTx, false);
+      rollbackTimeline.push('failtx:throwing');
+      throw new Error('intentional rollback');
+    });
+
+    await pause(5);
+    const midTxDirtyRead = isoDb.get<{ val: string }>(
+      `SELECT val FROM kv_items WHERE id = 'should-rollback'`,
+    );
+    const midTxOrdinaryRun = isoDb
+      .run(`INSERT INTO kv_items (id, val) VALUES ('ordinary-run-after-rollback', 'persisted')`)
+      .then((res) => {
+        ordinaryWriteRanDuringTx = true;
+        rollbackTimeline.push('ordinary-run:done');
+        return res;
+      });
+    const midTxOrdinaryExec = isoDb
+      .exec(`INSERT INTO kv_items (id, val) VALUES ('ordinary-exec-after-rollback', 'persisted-exec')`)
+      .then(() => {
+        rollbackTimeline.push('ordinary-exec:done');
+      });
+
+    await assert.rejects(() => failingTx, /intentional rollback/);
+    const [dirtyReadRow, runRes] = await Promise.all([
+      midTxDirtyRead,
+      midTxOrdinaryRun,
+      midTxOrdinaryExec,
+    ]);
+    assert.equal(dirtyReadRow, undefined);
+    assert.equal(runRes.changes, 1);
+    assert.deepEqual(rollbackTimeline, [
+      'failtx:begin',
+      'failtx:throwing',
+      'ordinary-run:done',
+      'ordinary-exec:done',
+    ]);
+
+    const ordinaryRows = await isoDb.query<{ id: string; val: string }>(
+      `SELECT id, val FROM kv_items WHERE id IN ('should-rollback', 'ordinary-run-after-rollback', 'ordinary-exec-after-rollback') ORDER BY id`,
+    );
+    assert.deepEqual(
+      ordinaryRows.map((r) => ({ id: r.id, val: r.val })),
+      [
+        { id: 'ordinary-exec-after-rollback', val: 'persisted-exec' },
+        { id: 'ordinary-run-after-rollback', val: 'persisted' },
+      ],
+    );
+
+    // 4. Nested transactions: preserve inner execution without deadlock and isolate caught SAVEPOINT rollbacks
+    await isoDb.transaction(async (outer) => {
+      await outer.run(`INSERT INTO kv_items (id, val) VALUES ('outer-before', 'ok')`);
+
+      await outer.transaction(async (inner) => {
+        await inner.run(`INSERT INTO kv_items (id, val) VALUES ('inner-committed', 'ok')`);
+      });
+
+      await assert.rejects(
+        () =>
+          outer.transaction(async (inner) => {
+            await inner.run(`INSERT INTO kv_items (id, val) VALUES ('inner-rolled-back', 'bad')`);
+            throw new Error('nested inner failure');
+          }),
+        /nested inner failure/,
+      );
+
+      await outer.run(`INSERT INTO kv_items (id, val) VALUES ('outer-after', 'ok')`);
+    });
+
+    const nestedResults = await isoDb.query<{ id: string }>(
+      `SELECT id FROM kv_items WHERE id IN ('outer-before', 'inner-committed', 'inner-rolled-back', 'outer-after') ORDER BY id`,
+    );
+    assert.deepEqual(
+      nestedResults.map((r) => r.id),
+      ['inner-committed', 'outer-after', 'outer-before'],
+    );
+
+    // Uncaught nested error rolls back the entire outer transaction
+    await assert.rejects(
+      () =>
+        isoDb.transaction(async (outer) => {
+          await outer.run(`INSERT INTO kv_items (id, val) VALUES ('outer-will-rollback', 'bad')`);
+          await outer.transaction(async (inner) => {
+            await inner.run(`INSERT INTO kv_items (id, val) VALUES ('inner-will-rollback', 'bad')`);
+            throw new Error('uncaught nested abort');
+          });
+        }),
+      /uncaught nested abort/,
+    );
+    const abortedNested = await isoDb.query<{ id: string }>(
+      `SELECT id FROM kv_items WHERE id IN ('outer-will-rollback', 'inner-will-rollback')`,
+    );
+    assert.equal(abortedNested.length, 0);
+  } finally {
+    await isoDb.close();
+  }
+
+  // 5. Publishing finalization + history insertion with concurrent ordinary DB reads/writes on shared app DB
+  const appDb = await getDb();
+  const accountRow = await appDb.get<{ id: string }>(
+    `SELECT id FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`,
+  );
+  assert.ok(accountRow);
+
+  const postId = crypto.randomUUID();
+  const lockToken = crypto.randomUUID();
+  const nowIso = new Date().toISOString();
+  await appDb.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, account_id, platform,
+       status, ai_generated, approval_required, approved_by, approved_at, idempotency_key, created_by,
+       publish_lock_token, publish_lock_owner, publish_lock_heartbeat_at, publish_lock_expires_at
+     ) VALUES (?, 'Serialized Finalize', 'Testing finalization under concurrent DB ops.', '[]', '[]', ?, 'linkedin',
+       'publishing', 0, 1, 'reberoedu@gmail.com', ?, ?, 'reberoedu@gmail.com',
+       ?, 'worker-serialization', ?, ?)`,
+    [
+      postId,
+      accountRow.id,
+      nowIso,
+      `idem-${postId}`,
+      lockToken,
+      nowIso,
+      new Date(Date.now() + 60_000).toISOString(),
+    ],
+  );
+
+  const [finalizeRes, readAfterRes, concurrentWriteRes] = await Promise.all([
+    finalizePublishedPost(appDb, {
+      postId,
+      accountId: accountRow.id,
+      accountDisplayName: 'Julius Musoni',
+      commentary: 'Serialized Finalize body',
+      articleUrl: '',
+      articleTitle: '',
+      approvedBy: 'reberoedu@gmail.com',
+      platformPostId: 'urn:li:share:serialized-finalize-01',
+      lockToken,
+    }),
+    appDb.get<{ status: string; platform_post_id: string }>(
+      'SELECT status, platform_post_id FROM posts WHERE id = ?',
+      [postId],
+    ),
+    appDb.run(
+      `INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, details, ip_address, created_at)
+       VALUES (?, 'system', 'scheduler@newsplus.ink', 'test.concurrent_ordinary_write', 'post', ?, 'concurrent op', '', ?)`,
+      [crypto.randomUUID(), postId, nowIso],
+    ),
+  ]);
+
+  assert.equal(finalizeRes.ok, true);
+  assert.equal(concurrentWriteRes.changes, 1);
+  assert.equal(readAfterRes?.status, 'published');
+  assert.equal(readAfterRes?.platform_post_id, 'urn:li:share:serialized-finalize-01');
+
+  const histRows = await appDb.query<{ status: string; platform_post_id: string }>(
+    'SELECT status, platform_post_id FROM publishing_history WHERE post_id = ?',
+    [postId],
+  );
+  assert.equal(histRows.length, 1);
+  assert.equal(histRows[0]?.status, 'published');
+  assert.equal(histRows[0]?.platform_post_id, 'urn:li:share:serialized-finalize-01');
 });
 
 test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotation, session rotation, SQLITE_PATH guards, OAuth callback, and News+ retrieval', async () => {

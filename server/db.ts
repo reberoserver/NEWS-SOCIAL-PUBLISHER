@@ -48,10 +48,11 @@ function normalizeSqlValues(params: unknown[]): (string | number | null | Uint8A
   });
 }
 
-class SqliteDbClient implements DbClient {
+export class SqliteDbClient implements DbClient {
   public readonly dialect: DbDialect = 'sqlite';
   private db: NodeSqliteDatabaseSync;
-  private txQueue: Promise<void> = Promise.resolve();
+  private connectionQueue: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(db: NodeSqliteDatabaseSync) {
     this.db = db;
@@ -75,69 +76,140 @@ class SqliteDbClient implements DbClient {
     return new SqliteDbClient(db);
   }
 
-  async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+  private withConnectionLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    const prev = this.connectionQueue;
+    let release!: () => void;
+    this.connectionQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    });
+  }
+
+  private rawQuery<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {
     const stmt = this.db.prepare(sql);
     return stmt.all(...normalizeSqlValues(params)) as T[];
+  }
+
+  private rawGet<T extends Record<string, unknown>>(
+    sql: string,
+    params: unknown[] = [],
+  ): T | undefined {
+    const stmt = this.db.prepare(sql);
+    const row = stmt.get(...normalizeSqlValues(params));
+    return row as T | undefined;
+  }
+
+  private rawRun(sql: string, params: unknown[] = []): DbRunResult {
+    const stmt = this.db.prepare(sql);
+    const res = stmt.run(...normalizeSqlValues(params));
+    return { changes: Number(res.changes ?? 0) };
+  }
+
+  private rawExec(sql: string): void {
+    this.db.exec(sql);
+  }
+
+  async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    return this.withConnectionLock(() => this.rawQuery<T>(sql, params));
   }
 
   async get<T extends Record<string, unknown>>(
     sql: string,
     params: unknown[] = [],
   ): Promise<T | undefined> {
-    const stmt = this.db.prepare(sql);
-    const row = stmt.get(...normalizeSqlValues(params));
-    return row as T | undefined;
+    return this.withConnectionLock(() => this.rawGet<T>(sql, params));
   }
 
   async run(sql: string, params: unknown[] = []): Promise<DbRunResult> {
-    const stmt = this.db.prepare(sql);
-    const res = stmt.run(...normalizeSqlValues(params));
-    return { changes: Number(res.changes ?? 0) };
+    return this.withConnectionLock(() => this.rawRun(sql, params));
   }
 
   async exec(sql: string): Promise<void> {
-    this.db.exec(sql);
+    return this.withConnectionLock(() => this.rawExec(sql));
   }
 
   async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
-    const prev = this.txQueue;
-    let release!: () => void;
-    this.txQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    return this.withConnectionLock(async () => {
+      let txActive = true;
+      let savepointDepth = 0;
 
-    await prev;
-    const txClient: DbClient = {
-      dialect: 'sqlite',
-      query: (sql, params) => this.query(sql, params),
-      get: (sql, params) => this.get(sql, params),
-      run: (sql, params) => this.run(sql, params),
-      exec: (sql) => this.exec(sql),
-      transaction: async <U>(nested: (inner: DbClient) => Promise<U>) => nested(txClient),
-      close: async () => {},
-    };
+      const assertActive = () => {
+        if (!txActive) {
+          throw new Error('Transaction client cannot be used after the transaction has completed.');
+        }
+      };
 
-    try {
-      this.db.exec('BEGIN IMMEDIATE');
+      const txClient: DbClient = {
+        dialect: 'sqlite',
+        query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+          assertActive();
+          return this.rawQuery<R>(sql, params);
+        },
+        get: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+          assertActive();
+          return this.rawGet<R>(sql, params);
+        },
+        run: async (sql: string, params: unknown[] = []) => {
+          assertActive();
+          return this.rawRun(sql, params);
+        },
+        exec: async (sql: string) => {
+          assertActive();
+          this.rawExec(sql);
+        },
+        transaction: async <U>(nested: (inner: DbClient) => Promise<U>) => {
+          assertActive();
+          savepointDepth += 1;
+          const spName = `sp_${savepointDepth}`;
+          this.rawExec(`SAVEPOINT ${spName}`);
+          try {
+            const innerResult = await nested(txClient);
+            this.rawExec(`RELEASE SAVEPOINT ${spName}`);
+            return innerResult;
+          } catch (err) {
+            try {
+              this.rawExec(`ROLLBACK TO SAVEPOINT ${spName}`);
+              this.rawExec(`RELEASE SAVEPOINT ${spName}`);
+            } catch {
+              // Ignore savepoint rollback failure if transaction was already aborted
+            }
+            throw err;
+          }
+        },
+        close: async () => {},
+      };
+
+      this.rawExec('BEGIN IMMEDIATE');
       try {
         const result = await fn(txClient);
-        this.db.exec('COMMIT');
+        this.rawExec('COMMIT');
         return result;
       } catch (err) {
         try {
-          this.db.exec('ROLLBACK');
+          this.rawExec('ROLLBACK');
         } catch {
           // Ignore rollback failure if already aborted
         }
         throw err;
+      } finally {
+        txActive = false;
       }
-    } finally {
-      release();
-    }
+    });
   }
 
   async close(): Promise<void> {
-    this.db.close();
+    await this.withConnectionLock(() => {
+      if (!this.closed) {
+        this.closed = true;
+        this.db.close();
+      }
+    });
   }
 }
 

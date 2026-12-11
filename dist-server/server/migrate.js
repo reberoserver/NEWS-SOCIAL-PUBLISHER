@@ -89,7 +89,8 @@ function normalizeSqlValues(params) {
 var SqliteDbClient = class _SqliteDbClient {
   constructor(db) {
     this.dialect = "sqlite";
-    this.txQueue = Promise.resolve();
+    this.connectionQueue = Promise.resolve();
+    this.closed = false;
     this.db = db;
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   }
@@ -109,59 +110,120 @@ var SqliteDbClient = class _SqliteDbClient {
     const db = new sqliteMod.DatabaseSync(filePath);
     return new _SqliteDbClient(db);
   }
-  async query(sql, params = []) {
+  withConnectionLock(fn) {
+    const prev = this.connectionQueue;
+    let release;
+    this.connectionQueue = new Promise((resolve) => {
+      release = resolve;
+    });
+    return prev.then(async () => {
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    });
+  }
+  rawQuery(sql, params = []) {
     const stmt = this.db.prepare(sql);
     return stmt.all(...normalizeSqlValues(params));
   }
-  async get(sql, params = []) {
+  rawGet(sql, params = []) {
     const stmt = this.db.prepare(sql);
     const row = stmt.get(...normalizeSqlValues(params));
     return row;
   }
-  async run(sql, params = []) {
+  rawRun(sql, params = []) {
     const stmt = this.db.prepare(sql);
     const res = stmt.run(...normalizeSqlValues(params));
     return { changes: Number(res.changes ?? 0) };
   }
-  async exec(sql) {
+  rawExec(sql) {
     this.db.exec(sql);
   }
+  async query(sql, params = []) {
+    return this.withConnectionLock(() => this.rawQuery(sql, params));
+  }
+  async get(sql, params = []) {
+    return this.withConnectionLock(() => this.rawGet(sql, params));
+  }
+  async run(sql, params = []) {
+    return this.withConnectionLock(() => this.rawRun(sql, params));
+  }
+  async exec(sql) {
+    return this.withConnectionLock(() => this.rawExec(sql));
+  }
   async transaction(fn) {
-    const prev = this.txQueue;
-    let release;
-    this.txQueue = new Promise((resolve) => {
-      release = resolve;
-    });
-    await prev;
-    const txClient = {
-      dialect: "sqlite",
-      query: (sql, params) => this.query(sql, params),
-      get: (sql, params) => this.get(sql, params),
-      run: (sql, params) => this.run(sql, params),
-      exec: (sql) => this.exec(sql),
-      transaction: async (nested) => nested(txClient),
-      close: async () => {
-      }
-    };
-    try {
-      this.db.exec("BEGIN IMMEDIATE");
+    return this.withConnectionLock(async () => {
+      let txActive = true;
+      let savepointDepth = 0;
+      const assertActive = () => {
+        if (!txActive) {
+          throw new Error("Transaction client cannot be used after the transaction has completed.");
+        }
+      };
+      const txClient = {
+        dialect: "sqlite",
+        query: async (sql, params = []) => {
+          assertActive();
+          return this.rawQuery(sql, params);
+        },
+        get: async (sql, params = []) => {
+          assertActive();
+          return this.rawGet(sql, params);
+        },
+        run: async (sql, params = []) => {
+          assertActive();
+          return this.rawRun(sql, params);
+        },
+        exec: async (sql) => {
+          assertActive();
+          this.rawExec(sql);
+        },
+        transaction: async (nested) => {
+          assertActive();
+          savepointDepth += 1;
+          const spName = `sp_${savepointDepth}`;
+          this.rawExec(`SAVEPOINT ${spName}`);
+          try {
+            const innerResult = await nested(txClient);
+            this.rawExec(`RELEASE SAVEPOINT ${spName}`);
+            return innerResult;
+          } catch (err) {
+            try {
+              this.rawExec(`ROLLBACK TO SAVEPOINT ${spName}`);
+              this.rawExec(`RELEASE SAVEPOINT ${spName}`);
+            } catch {
+            }
+            throw err;
+          }
+        },
+        close: async () => {
+        }
+      };
+      this.rawExec("BEGIN IMMEDIATE");
       try {
         const result = await fn(txClient);
-        this.db.exec("COMMIT");
+        this.rawExec("COMMIT");
         return result;
       } catch (err) {
         try {
-          this.db.exec("ROLLBACK");
+          this.rawExec("ROLLBACK");
         } catch {
         }
         throw err;
+      } finally {
+        txActive = false;
       }
-    } finally {
-      release();
-    }
+    });
   }
   async close() {
-    this.db.close();
+    await this.withConnectionLock(() => {
+      if (!this.closed) {
+        this.closed = true;
+        this.db.close();
+      }
+    });
   }
 };
 var PostgresDbClient = class {
