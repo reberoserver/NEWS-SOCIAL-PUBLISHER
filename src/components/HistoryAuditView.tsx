@@ -38,7 +38,10 @@ export function HistoryAuditView({
   }, [history, statusFilter, search]);
 
   const handleDownloadCsv = () => {
-    const escape = (val: string) => `"${val.replace(/"/g, '""')}"`;
+    const escape = (val: string) => {
+      const safeVal = /^[=+\-@\t\r]/.test(val) ? `'${val}` : val;
+      return `"${safeVal.replace(/"/g, '""')}"`;
+    };
     const header = [
       'Date (Africa/Kigali)',
       'Platform',

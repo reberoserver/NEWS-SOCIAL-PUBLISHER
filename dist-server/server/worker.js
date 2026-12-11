@@ -1,0 +1,1161 @@
+// server/worker.ts
+import "dotenv/config";
+
+// server/db.ts
+import fs from "node:fs";
+import path from "node:path";
+import { Pool } from "pg";
+function toPgPlaceholders(sql) {
+  let index = 0;
+  let inSingleQuote = false;
+  let result = "";
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'" && sql[i - 1] !== "\\") {
+      inSingleQuote = !inSingleQuote;
+      result += ch;
+    } else if (ch === "?" && !inSingleQuote) {
+      index += 1;
+      result += `$${index}`;
+    } else {
+      result += ch;
+    }
+  }
+  return result;
+}
+function normalizeSqlValues(params) {
+  return params.map((p) => {
+    if (p === void 0) return null;
+    if (typeof p === "boolean") return p ? 1 : 0;
+    if (p instanceof Date) return p.toISOString();
+    return p;
+  });
+}
+var SqliteDbClient = class _SqliteDbClient {
+  constructor(db) {
+    this.dialect = "sqlite";
+    this.db = db;
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  }
+  static async open(filePath) {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    let sqliteMod;
+    try {
+      sqliteMod = await import("node:sqlite");
+    } catch {
+      throw new Error(
+        "SQLite fallback requires Node.js 22.5+ (built-in node:sqlite). Set DATABASE_URL to use PostgreSQL on Node 20."
+      );
+    }
+    const db = new sqliteMod.DatabaseSync(filePath);
+    return new _SqliteDbClient(db);
+  }
+  async query(sql, params = []) {
+    const stmt = this.db.prepare(sql);
+    return stmt.all(...normalizeSqlValues(params));
+  }
+  async get(sql, params = []) {
+    const stmt = this.db.prepare(sql);
+    const row = stmt.get(...normalizeSqlValues(params));
+    return row;
+  }
+  async run(sql, params = []) {
+    const stmt = this.db.prepare(sql);
+    const res = stmt.run(...normalizeSqlValues(params));
+    return { changes: Number(res.changes ?? 0) };
+  }
+  async exec(sql) {
+    this.db.exec(sql);
+  }
+  async close() {
+    this.db.close();
+  }
+};
+var PostgresDbClient = class {
+  constructor(connectionString) {
+    this.dialect = "postgres";
+    this.pool = new Pool({
+      connectionString,
+      ssl: process.env["PGSSL"] === "disable" ? false : process.env["NODE_ENV"] === "production" ? { rejectUnauthorized: false } : false
+    });
+  }
+  async query(sql, params = []) {
+    const res = await this.pool.query(toPgPlaceholders(sql), params);
+    return res.rows;
+  }
+  async get(sql, params = []) {
+    const rows = await this.query(sql, params);
+    return rows[0];
+  }
+  async run(sql, params = []) {
+    const res = await this.pool.query(toPgPlaceholders(sql), params);
+    return { changes: res.rowCount ?? 0 };
+  }
+  async exec(sql) {
+    await this.pool.query(sql);
+  }
+  async close() {
+    await this.pool.end();
+  }
+};
+var globalDb = globalThis;
+async function runMigrations(db) {
+  const dir = path.resolve(
+    process.cwd(),
+    "migrations",
+    db.dialect === "postgres" ? "postgres" : "sqlite"
+  );
+  if (!fs.existsSync(dir)) return;
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  if (db.dialect === "postgres") {
+    await db.exec(
+      `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW());`
+    );
+  } else {
+    await db.exec(
+      `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (datetime('now')));`
+    );
+  }
+  for (const file of files) {
+    const existing = await db.get(
+      "SELECT version FROM schema_migrations WHERE version = ?",
+      [file]
+    );
+    if (existing) continue;
+    const sql = fs.readFileSync(path.join(dir, file), "utf8");
+    await db.exec("BEGIN");
+    try {
+      await db.exec(sql);
+      await db.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
+      await db.exec("COMMIT");
+    } catch (err) {
+      await db.exec("ROLLBACK").catch(() => {
+      });
+      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const defaults = [
+    ["require_approval_for_all", "true"],
+    ["require_approval_for_ai", "true"],
+    ["auto_fetch_newsplus", "true"],
+    ["auto_draft_top_articles", "false"],
+    ["default_timezone", "Africa/Kigali"],
+    ["target_linkedin_profile_url", "https://www.linkedin.com/in/musonijulius/"]
+  ];
+  for (const [key, value] of defaults) {
+    const existing = await db.get(
+      "SELECT key FROM app_settings WHERE key = ?",
+      [key]
+    );
+    if (!existing) {
+      await db.run("INSERT INTO app_settings (key, value) VALUES (?, ?)", [key, value]);
+    }
+  }
+}
+async function getDb() {
+  if (globalDb.__newsplusDb) return globalDb.__newsplusDb;
+  if (globalDb.__newsplusDbInit) return globalDb.__newsplusDbInit;
+  globalDb.__newsplusDbInit = (async () => {
+    const pgUrl = process.env["DATABASE_URL"]?.trim();
+    const client = pgUrl ? new PostgresDbClient(pgUrl) : await SqliteDbClient.open(
+      path.resolve(process.cwd(), process.env["SQLITE_PATH"] || "./data/newsplus_publisher.db")
+    );
+    await runMigrations(client);
+    globalDb.__newsplusDb = client;
+    return client;
+  })();
+  return globalDb.__newsplusDbInit;
+}
+async function closeDb() {
+  if (globalDb.__newsplusDb) {
+    await globalDb.__newsplusDb.close();
+    globalDb.__newsplusDb = void 0;
+  }
+  globalDb.__newsplusDbInit = void 0;
+}
+
+// server/newsplus.ts
+import crypto2 from "node:crypto";
+
+// server/ai.ts
+import { GoogleGenAI, Type } from "@google/genai";
+var MODEL_NAME = "gemini-4-hydrogen";
+function getAiClient() {
+  const apiKey = process.env["GEMINI_API_KEY"]?.trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    throw new Error(
+      "GEMINI_API_KEY is not configured. Add your Gemini API key in Settings > Secrets or .env to use AI Content Studio."
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+}
+async function generateLinkedInDraftFromArticle(input) {
+  const ai = getAiClient();
+  const prompt = [
+    `Write an authoritative, engaging LinkedIn post for Julius Musoni / News+ based on this news article.`,
+    `Tone: ${input.tone || "editorial executive insight"}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || "No summary provided."}`,
+    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    `Canonical News+ Link (MUST include in the post text): ${input.articleUrl}`,
+    `Requirements:`,
+    `- Strong opening hook (1-2 lines, no emojis overload, zero clickbait).`,
+    `- Concise analytical takeaway in 2 short paragraphs.`,
+    `- Clear call-to-action with the News+ article URL included verbatim.`,
+    `- Provide 3-5 relevant LinkedIn hashtags separately in the hashtags array.`
+  ].join("\n");
+  const response = await ai.models.generateContent({
+    model: MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: "You are a senior digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write crisp, factual, high-signal LinkedIn posts without hype or hallucinated claims.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          content: {
+            type: Type.STRING,
+            description: "The LinkedIn post body text including the News+ URL."
+          },
+          hashtags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: "3 to 5 relevant hashtags without spaces."
+          }
+        },
+        required: ["content", "hashtags"]
+      }
+    }
+  });
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  if (!parsed.content) {
+    throw new Error("Gemini returned an empty post draft.");
+  }
+  return {
+    content: parsed.content.trim(),
+    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
+  };
+}
+
+// server/rules.ts
+function normalizeHashtag(raw) {
+  const cleaned = raw.trim().replace(/^#+/, "").replace(/[^\p{L}\p{N}_]/gu, "");
+  return cleaned ? `#${cleaned}` : "";
+}
+function normalizeHashtags(tags) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const tag of tags) {
+    const norm = normalizeHashtag(tag);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+var LINKEDIN_MAX_COMMENTARY_LENGTH = 3e3;
+function buildLinkedInCommentary(content, hashtags, articleUrl) {
+  const base = content.trim();
+  const normalizedTags = normalizeHashtags(hashtags);
+  const missingTags = normalizedTags.filter(
+    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
+  );
+  const parts = [base];
+  if (articleUrl && articleUrl.trim() && !base.includes(articleUrl.trim())) {
+    parts.push(`Read full story on News+: ${articleUrl.trim()}`);
+  }
+  if (missingTags.length > 0) {
+    parts.push(missingTags.join(" "));
+  }
+  const combined = parts.filter(Boolean).join("\n\n");
+  if (combined.length <= LINKEDIN_MAX_COMMENTARY_LENGTH) {
+    return combined;
+  }
+  return `${combined.slice(0, LINKEDIN_MAX_COMMENTARY_LENGTH - 1).trimEnd()}\u2026`;
+}
+function validateApprovalForPublish(post, settings) {
+  if (post.status === "published") {
+    return { ok: false, reason: "Post has already been published." };
+  }
+  if (post.status === "publishing") {
+    return { ok: false, reason: "Post publication is already in progress." };
+  }
+  if (post.status === "cancelled") {
+    return { ok: false, reason: "Cancelled posts cannot be published." };
+  }
+  const mustBeApproved = post.approvalRequired || settings.require_approval_for_all || post.aiGenerated && settings.require_approval_for_ai;
+  if (mustBeApproved && (!post.approvedBy || !post.approvedAt)) {
+    return {
+      ok: false,
+      reason: post.aiGenerated ? "Approval policy blocks publishing AI-generated content until an Admin approves it." : "Approval policy requires Admin approval before publishing or scheduling."
+    };
+  }
+  return { ok: true };
+}
+
+// server/security.ts
+import crypto from "node:crypto";
+var globalSec = globalThis;
+function getSessionSecret() {
+  const configured = process.env["SESSION_SECRET"]?.trim();
+  if (configured && configured.length >= 16) return configured;
+  if (!globalSec.__ephemeralSessionSecret) {
+    globalSec.__ephemeralSessionSecret = crypto.randomBytes(32).toString("hex");
+  }
+  return globalSec.__ephemeralSessionSecret;
+}
+function getEncryptionKey() {
+  const raw = process.env["TOKEN_ENCRYPTION_KEY"]?.trim();
+  if (raw) {
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      return Buffer.from(raw, "hex");
+    }
+    const b64 = Buffer.from(raw, "base64");
+    if (b64.length === 32) return b64;
+    return crypto.createHash("sha256").update(raw, "utf8").digest();
+  }
+  if (!globalSec.__ephemeralEncKey) {
+    globalSec.__ephemeralEncKey = crypto.scryptSync(
+      getSessionSecret(),
+      "newsplus-social-publisher-token-salt",
+      32
+    );
+  }
+  return globalSec.__ephemeralEncKey;
+}
+function encryptSecret(plaintext) {
+  if (!plaintext) return "";
+  const key = getEncryptionKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `v1:${iv.toString("base64")}:${authTag.toString("base64")}:${encrypted.toString("base64")}`;
+}
+function decryptSecret(ciphertext) {
+  if (!ciphertext) return "";
+  const parts = ciphertext.split(":");
+  if (parts.length !== 4 || parts[0] !== "v1") {
+    throw new Error("Invalid encrypted token format");
+  }
+  const key = getEncryptionKey();
+  const iv = Buffer.from(parts[1], "base64");
+  const authTag = Buffer.from(parts[2], "base64");
+  const data = Buffer.from(parts[3], "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
+  return decrypted.toString("utf8");
+}
+function isPrivateOrLoopbackIp(hostname) {
+  const lower = hostname.toLowerCase();
+  if (lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "0.0.0.0" || lower.endsWith(".local") || lower.endsWith(".internal")) {
+    return true;
+  }
+  if (/^10\./.test(lower)) return true;
+  if (/^192\.168\./.test(lower)) return true;
+  if (/^169\.254\./.test(lower)) return true;
+  const match172 = /^172\.(\d+)\./.exec(lower);
+  if (match172) {
+    const second = Number(match172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+function validateExternalHttpUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("Only HTTP/HTTPS URLs are allowed");
+  }
+  if (isPrivateOrLoopbackIp(parsed.hostname)) {
+    throw new Error("Private or loopback addresses are blocked");
+  }
+  return parsed;
+}
+async function recordAuditLog(entry) {
+  try {
+    const db = await getDb();
+    await db.run(
+      `INSERT INTO audit_logs (id, actor_id, actor_email, action, resource_type, resource_id, details, ip_address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        crypto.randomUUID(),
+        entry.actorId ?? "",
+        entry.actorEmail ?? "",
+        entry.action,
+        entry.resourceType ?? "",
+        entry.resourceId ?? "",
+        entry.details ?? "",
+        entry.ipAddress ?? ""
+      ]
+    );
+  } catch (err) {
+    console.error("Failed to record audit log:", err);
+  }
+}
+
+// server/newsplus.ts
+function getNewsPlusBaseUrl() {
+  return (process.env["NEWSPLUS_API_BASE"]?.trim() || "https://newsplus.ink").replace(/\/+$/, "");
+}
+function decodeHtmlEntities(input) {
+  return input.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10))).replace(/\s+/g, " ").trim();
+}
+async function syncNewsPlusArticles(limit = 25) {
+  const baseUrl = getNewsPlusBaseUrl();
+  const endpoint = `${baseUrl}/api/articles?limit=${Math.min(Math.max(limit, 1), 50)}`;
+  const resp = await fetch(endpoint, {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(12e3)
+  });
+  if (!resp.ok) {
+    throw new Error(`News+ API responded with HTTP ${resp.status}`);
+  }
+  const payload = await resp.json();
+  const rawArticles = Array.isArray(payload.articles) ? payload.articles : [];
+  const db = await getDb();
+  let inserted = 0;
+  let updated = 0;
+  for (const raw of rawArticles) {
+    if (!raw.id || !raw.title) continue;
+    const articleUrl = `${baseUrl}/article/${encodeURIComponent(raw.id)}`;
+    const cleanTitle = decodeHtmlEntities(raw.title);
+    const summary = decodeHtmlEntities(raw.summaryMedium || raw.summaryShort || raw.summaryDetailed || "");
+    const imageUrl = (raw.featuredImage || "").trim();
+    const category = (raw.category || "News").trim();
+    const region = (raw.region || "Global").trim();
+    const publisherName = (raw.mainPublisher?.name || "News+").trim();
+    const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+    const existing = await db.get(
+      "SELECT id FROM news_articles WHERE external_id = ?",
+      [raw.id]
+    );
+    if (existing) {
+      await db.run(
+        `UPDATE news_articles
+         SET title = ?, article_url = ?, original_url = ?, summary = ?, image_url = ?,
+             category = ?, region = ?, publisher_name = ?, published_at = ?, fetched_at = ?
+         WHERE id = ?`,
+        [
+          cleanTitle,
+          articleUrl,
+          raw.originalUrl || "",
+          summary,
+          imageUrl,
+          category,
+          region,
+          publisherName,
+          publishedAt,
+          (/* @__PURE__ */ new Date()).toISOString(),
+          existing.id
+        ]
+      );
+      updated += 1;
+    } else {
+      await db.run(
+        `INSERT INTO news_articles (
+           id, external_id, title, article_url, original_url, summary, image_url,
+           category, region, publisher_name, published_at, fetched_at, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
+        [
+          crypto2.randomUUID(),
+          raw.id,
+          cleanTitle,
+          articleUrl,
+          raw.originalUrl || "",
+          summary,
+          imageUrl,
+          category,
+          region,
+          publisherName,
+          publishedAt,
+          (/* @__PURE__ */ new Date()).toISOString()
+        ]
+      );
+      inserted += 1;
+    }
+  }
+  return { fetched: rawArticles.length, inserted, updated };
+}
+async function createDraftFromNewsArticle(params) {
+  const db = await getDb();
+  const article = await db.get("SELECT * FROM news_articles WHERE id = ?", [params.articleId]);
+  if (!article) {
+    throw new Error("News+ article not found");
+  }
+  const existingPost = await db.get(
+    `SELECT id, status FROM posts WHERE article_id = ? AND status <> 'cancelled' LIMIT 1`,
+    [article.id]
+  );
+  if (existingPost) {
+    return { postId: existingPost.id, duplicate: true };
+  }
+  let content = "";
+  let hashtags = [];
+  if (params.useAi) {
+    const aiDraft = await generateLinkedInDraftFromArticle({
+      title: article.title,
+      summary: article.summary,
+      articleUrl: article.article_url,
+      category: article.category,
+      region: article.region,
+      publisherName: article.publisher_name,
+      tone: params.tone || "editorial"
+    });
+    content = aiDraft.content;
+    hashtags = normalizeHashtags(aiDraft.hashtags);
+  } else {
+    const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
+
+` : "";
+    content = `${article.title}
+
+${cleanSummary}Read the full report on News+: ${article.article_url}`;
+    hashtags = normalizeHashtags([
+      "NewsPlus",
+      article.category || "WorldNews",
+      article.region || "Africa"
+    ]);
+  }
+  if (!content.includes(article.article_url)) {
+    content = `${content.trim()}
+
+Read full coverage on News+: ${article.article_url}`;
+  }
+  let targetAccountId = params.accountId ?? null;
+  if (!targetAccountId) {
+    const defaultAcc = await db.get(
+      `SELECT id FROM social_accounts WHERE platform = 'linkedin' AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`
+    );
+    targetAccountId = defaultAcc?.id ?? null;
+  }
+  const postId = crypto2.randomUUID();
+  const idempotencyKey = `article-${article.external_id}-${crypto2.randomBytes(6).toString("hex")}`;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.run(
+    `INSERT INTO posts (
+       id, title, content, hashtags_json, media_urls_json, article_id,
+       article_url, article_title, article_summary, article_image_url,
+       account_id, platform, status, ai_generated, approval_required,
+       idempotency_key, created_by, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, 'linkedin', 'draft', ?, 1, ?, ?, ?, ?)`,
+    [
+      postId,
+      article.title,
+      content,
+      JSON.stringify(hashtags),
+      article.id,
+      article.article_url,
+      article.title,
+      article.summary,
+      article.image_url,
+      targetAccountId,
+      params.useAi ? 1 : 0,
+      idempotencyKey,
+      params.actorEmail,
+      now,
+      now
+    ]
+  );
+  await db.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ?`, [article.id]);
+  await recordAuditLog({
+    actorId: params.actorId,
+    actorEmail: params.actorEmail,
+    action: params.useAi ? "article.ai_draft_created" : "article.draft_created",
+    resourceType: "post",
+    resourceId: postId,
+    details: `Article: ${article.title}`
+  });
+  return { postId, duplicate: false };
+}
+
+// server/publisher.ts
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
+
+// server/oauthHelpers.ts
+var STATE_TTL_MS = 10 * 60 * 1e3;
+var globalOAuth = globalThis;
+var pendingStates = globalOAuth.__linkedinPendingStates ??= /* @__PURE__ */ new Map();
+
+// server/linkedin.ts
+var LINKEDIN_TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken";
+var LINKEDIN_POSTS_URL = "https://api.linkedin.com/rest/posts";
+var LINKEDIN_IMAGES_INIT_URL = "https://api.linkedin.com/rest/images?action=initializeUpload";
+function getLinkedInApiVersion() {
+  return process.env["LINKEDIN_API_VERSION"]?.trim() || "202611";
+}
+async function refreshLinkedInToken(refreshToken) {
+  const clientId = process.env["LINKEDIN_CLIENT_ID"]?.trim() || "";
+  const clientSecret = process.env["LINKEDIN_CLIENT_SECRET"]?.trim() || "";
+  if (!clientId || !clientSecret) {
+    throw new Error("LinkedIn client credentials are not configured.");
+  }
+  const resp = await fetch(LINKEDIN_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json"
+    },
+    body: new URLSearchParams({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: clientId,
+      client_secret: clientSecret
+    })
+  });
+  const data = await resp.json();
+  if (!resp.ok || !data.access_token) {
+    throw new Error(data.error_description || data.error || `Refresh failed (${resp.status})`);
+  }
+  return {
+    access_token: data.access_token,
+    expires_in: Number(data.expires_in ?? 5184e3),
+    refresh_token: data.refresh_token || refreshToken,
+    refresh_token_expires_in: data.refresh_token_expires_in,
+    scope: data.scope
+  };
+}
+async function uploadImageBufferToLinkedIn(accessToken, ownerUrn, imageBuffer, mimeType) {
+  const version = getLinkedInApiVersion();
+  const initResp = await fetch(LINKEDIN_IMAGES_INIT_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Linkedin-Version": version,
+      "X-Restli-Protocol-Version": "2.0.0",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      initializeUploadRequest: {
+        owner: ownerUrn
+      }
+    })
+  });
+  const initBody = await initResp.json();
+  if (!initResp.ok || !initBody.value?.uploadUrl || !initBody.value?.image) {
+    throw new Error(
+      initBody.message || `LinkedIn image initializeUpload failed (${initResp.status})`
+    );
+  }
+  const uploadResp = await fetch(initBody.value.uploadUrl, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": mimeType || "image/jpeg"
+    },
+    body: new Uint8Array(imageBuffer)
+  });
+  if (!uploadResp.ok) {
+    const errText = await uploadResp.text().catch(() => "");
+    throw new Error(`LinkedIn image binary upload failed (${uploadResp.status}): ${errText.slice(0, 200)}`);
+  }
+  return initBody.value.image;
+}
+async function fetchExternalImageBuffer(imageUrl) {
+  try {
+    const parsed = validateExternalHttpUrl(imageUrl);
+    const resp = await fetch(parsed.toString(), {
+      signal: AbortSignal.timeout(1e4),
+      headers: { Accept: "image/*" }
+    });
+    if (!resp.ok) return null;
+    const ct = resp.headers.get("content-type") || "image/jpeg";
+    if (!ct.startsWith("image/")) return null;
+    const arr = await resp.arrayBuffer();
+    if (arr.byteLength === 0 || arr.byteLength > 8 * 1024 * 1024) return null;
+    return { buffer: Buffer.from(arr), mimeType: ct.split(";")[0] };
+  } catch {
+    return null;
+  }
+}
+var LinkedInApiError = class extends Error {
+  constructor(message, statusCode, retryAfterSec) {
+    super(message);
+    this.statusCode = statusCode;
+    this.isTokenExpired = statusCode === 401;
+    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422;
+    this.retryAfterSec = retryAfterSec;
+  }
+};
+async function publishToLinkedInPostsApi(input) {
+  const version = getLinkedInApiVersion();
+  const ownerUrn = input.personId.startsWith("urn:li:") ? input.personId : `urn:li:person:${input.personId}`;
+  let contentPayload;
+  if (input.images && input.images.length > 0) {
+    const uploadedUrns = [];
+    for (let i = 0; i < Math.min(input.images.length, 20); i++) {
+      const img = input.images[i];
+      const urn = await uploadImageBufferToLinkedIn(
+        input.accessToken,
+        ownerUrn,
+        img.buffer,
+        img.mimeType
+      );
+      uploadedUrns.push({
+        id: urn,
+        altText: (img.altText || `Post attachment ${i + 1}`).slice(0, 300)
+      });
+    }
+    if (uploadedUrns.length === 1) {
+      contentPayload = {
+        media: {
+          id: uploadedUrns[0].id,
+          altText: uploadedUrns[0].altText
+        }
+      };
+    } else if (uploadedUrns.length >= 2) {
+      contentPayload = {
+        multiImage: {
+          images: uploadedUrns
+        }
+      };
+    }
+  } else if (input.article && input.article.source) {
+    let thumbnailUrn;
+    if (input.article.thumbnailImage) {
+      try {
+        thumbnailUrn = await uploadImageBufferToLinkedIn(
+          input.accessToken,
+          ownerUrn,
+          input.article.thumbnailImage.buffer,
+          input.article.thumbnailImage.mimeType
+        );
+      } catch (err) {
+        console.warn("Article thumbnail upload failed, publishing without thumbnail:", err);
+      }
+    }
+    contentPayload = {
+      article: {
+        source: input.article.source,
+        title: (input.article.title || "News+ Article").slice(0, 200),
+        description: (input.article.description || "").slice(0, 400),
+        ...thumbnailUrn ? { thumbnail: thumbnailUrn } : {}
+      }
+    };
+  }
+  const body = {
+    author: ownerUrn,
+    commentary: input.commentary,
+    visibility: "PUBLIC",
+    distribution: {
+      feedDistribution: "MAIN_FEED",
+      targetEntities: [],
+      thirdPartyDistributionChannels: []
+    },
+    lifecycleState: "PUBLISHED",
+    isReshareDisabledByAuthor: false,
+    ...contentPayload ? { content: contentPayload } : {}
+  };
+  const resp = await fetch(LINKEDIN_POSTS_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${input.accessToken}`,
+      "Linkedin-Version": version,
+      "X-Restli-Protocol-Version": "2.0.0",
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  if (!resp.ok) {
+    const retryAfterHeader = resp.headers.get("retry-after");
+    const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : void 0;
+    let message = `LinkedIn Posts API error (${resp.status})`;
+    try {
+      const errJson = await resp.json();
+      if (errJson.message) message = `${errJson.message} (${resp.status})`;
+    } catch {
+      const txt = await resp.text().catch(() => "");
+      if (txt) message = `${txt.slice(0, 220)} (${resp.status})`;
+    }
+    throw new LinkedInApiError(message, resp.status, Number.isFinite(retryAfterSec) ? retryAfterSec : void 0);
+  }
+  const restliId = resp.headers.get("x-restli-id") || resp.headers.get("x-linkedin-id") || "";
+  return {
+    platformPostId: restliId || `published-${Date.now()}`,
+    rawStatus: resp.status
+  };
+}
+
+// server/publisher.ts
+var UPLOADS_DIR = path2.resolve(process.cwd(), "data", "uploads");
+function getUploadsDir() {
+  if (!fs2.existsSync(UPLOADS_DIR)) {
+    fs2.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+  return UPLOADS_DIR;
+}
+async function loadAppSettings() {
+  const db = await getDb();
+  const rows = await db.query("SELECT key, value FROM app_settings");
+  const map = {};
+  for (const row of rows) {
+    map[row.key] = row.value;
+  }
+  return {
+    require_approval_for_all: map["require_approval_for_all"] !== "false",
+    require_approval_for_ai: map["require_approval_for_ai"] !== "false",
+    auto_fetch_newsplus: map["auto_fetch_newsplus"] !== "false",
+    auto_draft_top_articles: map["auto_draft_top_articles"] === "true",
+    default_timezone: map["default_timezone"] || "Africa/Kigali",
+    target_linkedin_profile_url: map["target_linkedin_profile_url"] || "https://www.linkedin.com/in/musonijulius/"
+  };
+}
+function loadLocalUploadBuffer(mediaUrl) {
+  const prefix = "/api/uploads/";
+  if (!mediaUrl.startsWith(prefix)) return null;
+  const filename = mediaUrl.slice(prefix.length);
+  if (!/^[a-zA-Z0-9._-]+$/.test(filename)) return null;
+  const baseDir = getUploadsDir();
+  const resolved = path2.resolve(baseDir, filename);
+  if (!resolved.startsWith(baseDir + path2.sep) || !fs2.existsSync(resolved)) {
+    return null;
+  }
+  const buffer = fs2.readFileSync(resolved);
+  const ext = path2.extname(filename).toLowerCase();
+  const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+  return { buffer, mimeType };
+}
+async function executePublishPost(postId, actor) {
+  const db = await getDb();
+  const settings = await loadAppSettings();
+  const post = await db.get("SELECT * FROM posts WHERE id = ?", [postId]);
+  if (!post) {
+    return { ok: false, postId, error: "Post not found." };
+  }
+  const approvalCheck = validateApprovalForPublish(
+    {
+      aiGenerated: Boolean(post.ai_generated),
+      approvalRequired: Boolean(post.approval_required),
+      approvedBy: post.approved_by,
+      approvedAt: post.approved_at,
+      status: post.status
+    },
+    settings
+  );
+  if (!approvalCheck.ok) {
+    return { ok: false, postId, error: approvalCheck.reason };
+  }
+  const account = post.account_id ? await db.get("SELECT * FROM social_accounts WHERE id = ?", [post.account_id]) : await db.get(
+    `SELECT * FROM social_accounts WHERE platform = 'linkedin' AND status = 'connected' ORDER BY updated_at DESC LIMIT 1`
+  );
+  if (!account || account.status === "disconnected") {
+    return {
+      ok: false,
+      postId,
+      error: "No connected LinkedIn account. Connect your LinkedIn profile in Accounts before publishing."
+    };
+  }
+  if (account.status === "expired") {
+    return {
+      ok: false,
+      postId,
+      error: "LinkedIn access token has expired. Reconnect your LinkedIn account to resume publishing."
+    };
+  }
+  const lockRes = await db.run(
+    `UPDATE posts
+     SET status = 'publishing', updated_at = ?
+     WHERE id = ? AND status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'failed')`,
+    [(/* @__PURE__ */ new Date()).toISOString(), postId]
+  );
+  if (lockRes.changes === 0) {
+    return {
+      ok: false,
+      postId,
+      error: "Post is already publishing or has already been published."
+    };
+  }
+  let accessToken = "";
+  try {
+    accessToken = decryptSecret(account.encrypted_access_token);
+  } catch {
+    await markPublishFailure(db, post, account, actor, "Stored OAuth token could not be decrypted.");
+    return { ok: false, postId, error: "Stored OAuth token could not be decrypted." };
+  }
+  if (account.token_expires_at && new Date(account.token_expires_at).getTime() <= Date.now() + 5 * 60 * 1e3) {
+    if (account.encrypted_refresh_token) {
+      try {
+        const refreshPlain = decryptSecret(account.encrypted_refresh_token);
+        const refreshed = await refreshLinkedInToken(refreshPlain);
+        accessToken = refreshed.access_token;
+        const newExpires = new Date(Date.now() + refreshed.expires_in * 1e3).toISOString();
+        await db.run(
+          `UPDATE social_accounts
+           SET encrypted_access_token = ?, encrypted_refresh_token = ?, token_expires_at = ?, status = 'connected', updated_at = ?
+           WHERE id = ?`,
+          [
+            encryptSecret(refreshed.access_token),
+            refreshed.refresh_token ? encryptSecret(refreshed.refresh_token) : account.encrypted_refresh_token,
+            newExpires,
+            (/* @__PURE__ */ new Date()).toISOString(),
+            account.id
+          ]
+        );
+      } catch {
+        await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
+          (/* @__PURE__ */ new Date()).toISOString(),
+          account.id
+        ]);
+        const msg = "LinkedIn access token expired and refresh failed. Please reconnect LinkedIn.";
+        await markPublishFailure(db, post, account, actor, msg);
+        return { ok: false, postId, error: msg };
+      }
+    } else {
+      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
+        (/* @__PURE__ */ new Date()).toISOString(),
+        account.id
+      ]);
+      const msg = "LinkedIn access token expired. Please reconnect your LinkedIn account.";
+      await markPublishFailure(db, post, account, actor, msg);
+      return { ok: false, postId, error: msg };
+    }
+  }
+  try {
+    const hashtags = JSON.parse(post.hashtags_json || "[]");
+    const mediaUrls = JSON.parse(post.media_urls_json || "[]");
+    const commentary = buildLinkedInCommentary(post.content, hashtags, post.article_url);
+    const images = [];
+    for (const url of mediaUrls.slice(0, 20)) {
+      const local = loadLocalUploadBuffer(url);
+      if (local) {
+        images.push({ ...local, altText: post.title || "LinkedIn image attachment" });
+        continue;
+      }
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        const fetched = await fetchExternalImageBuffer(url);
+        if (fetched) {
+          images.push({ ...fetched, altText: post.title || "LinkedIn image attachment" });
+        }
+      }
+    }
+    let articlePayload;
+    if (images.length === 0 && post.article_url) {
+      let thumb;
+      if (post.article_image_url) {
+        const fetchedThumb = await fetchExternalImageBuffer(post.article_image_url);
+        if (fetchedThumb) thumb = fetchedThumb;
+      }
+      articlePayload = {
+        source: post.article_url,
+        title: post.article_title || post.title || "News+ Story",
+        description: post.article_summary || "",
+        thumbnailImage: thumb
+      };
+    }
+    const result = await publishToLinkedInPostsApi({
+      accessToken,
+      personId: account.platform_account_id,
+      commentary,
+      images: images.length > 0 ? images : void 0,
+      article: articlePayload
+    });
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    await db.run(
+      `UPDATE posts
+       SET status = 'published', account_id = ?, published_at = ?, platform_post_id = ?,
+           error_message = '', updated_at = ?
+       WHERE id = ?`,
+      [account.id, now, result.platformPostId, now, post.id]
+    );
+    await db.run(
+      `INSERT INTO publishing_history (
+         id, post_id, account_id, platform, account_name, post_content,
+         article_url, article_title, status, platform_post_id, error_details,
+         approved_by, published_at, created_at
+       ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'published', ?, '', ?, ?, ?)`,
+      [
+        crypto3.randomUUID(),
+        post.id,
+        account.id,
+        account.display_name,
+        commentary,
+        post.article_url || "",
+        post.article_title || "",
+        result.platformPostId,
+        post.approved_by || actor.email,
+        now,
+        now
+      ]
+    );
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "post.published",
+      resourceType: "post",
+      resourceId: post.id,
+      details: `Published to LinkedIn (${account.display_name}) -> ${result.platformPostId}`
+    });
+    return { ok: true, postId: post.id, platformPostId: result.platformPostId };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Unknown LinkedIn publishing error";
+    if (err instanceof LinkedInApiError && err.isTokenExpired) {
+      await db.run(`UPDATE social_accounts SET status = 'expired', updated_at = ? WHERE id = ?`, [
+        (/* @__PURE__ */ new Date()).toISOString(),
+        account.id
+      ]);
+    }
+    await markPublishFailure(db, post, account, actor, message);
+    return { ok: false, postId: post.id, error: message };
+  }
+}
+async function markPublishFailure(db, post, account, actor, errorMessage) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  await db.run(
+    `UPDATE posts
+     SET status = 'failed', error_message = ?, retry_count = ?, updated_at = ?
+     WHERE id = ?`,
+    [errorMessage, Number(post.retry_count || 0) + 1, now, post.id]
+  );
+  await db.run(
+    `INSERT INTO publishing_history (
+       id, post_id, account_id, platform, account_name, post_content,
+       article_url, article_title, status, platform_post_id, error_details,
+       approved_by, published_at, created_at
+     ) VALUES (?, ?, ?, 'linkedin', ?, ?, ?, ?, 'failed', '', ?, ?, ?, ?)`,
+    [
+      crypto3.randomUUID(),
+      post.id,
+      account.id,
+      account.display_name,
+      post.content,
+      post.article_url || "",
+      post.article_title || "",
+      errorMessage,
+      post.approved_by || "",
+      now,
+      now
+    ]
+  );
+  await recordAuditLog({
+    actorId: actor.id,
+    actorEmail: actor.email,
+    action: "post.publish_failed",
+    resourceType: "post",
+    resourceId: post.id,
+    details: errorMessage
+  });
+}
+
+// server/worker.ts
+var globalWorker = globalThis;
+async function runWorkerTick() {
+  if (globalWorker.__workerRunning) {
+    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+  }
+  globalWorker.__workerRunning = true;
+  let processed = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let recoveredLocks = 0;
+  try {
+    const db = await getDb();
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
+    const staleCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
+    const stalePosts = await db.query(
+      `SELECT id FROM posts WHERE status = 'publishing' AND updated_at <= ?`,
+      [staleCutoff]
+    );
+    for (const stale of stalePosts) {
+      const recoveryMsg = "Interrupted mid-publication (process restarted). Verify on LinkedIn before retrying to avoid duplicate posts.";
+      const res = await db.run(
+        `UPDATE posts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'publishing'`,
+        [recoveryMsg, nowIso, stale.id]
+      );
+      if (res.changes > 0) {
+        recoveredLocks += 1;
+        await recordAuditLog({
+          actorId: "system-worker",
+          actorEmail: "scheduler@newsplus.ink",
+          action: "post.lock_recovered",
+          resourceType: "post",
+          resourceId: stale.id,
+          details: recoveryMsg
+        });
+      }
+    }
+    const duePosts = await db.query(
+      `SELECT id FROM posts
+       WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= ?
+       ORDER BY scheduled_at ASC
+       LIMIT 10`,
+      [nowIso]
+    );
+    for (const row of duePosts) {
+      processed += 1;
+      const result = await executePublishPost(row.id, {
+        id: "system-worker",
+        email: "scheduler@newsplus.ink"
+      });
+      if (result.ok) succeeded += 1;
+      else failed += 1;
+    }
+    const nowMs = Date.now();
+    const lastSync = globalWorker.__lastNewsSyncAt ?? 0;
+    if (nowMs - lastSync >= 30 * 60 * 1e3) {
+      globalWorker.__lastNewsSyncAt = nowMs;
+      const settings = await loadAppSettings();
+      if (settings.auto_fetch_newsplus) {
+        try {
+          await syncNewsPlusArticles(20);
+          if (settings.auto_draft_top_articles) {
+            const fresh = await db.query(
+              `SELECT id FROM news_articles WHERE status = 'new' ORDER BY published_at DESC LIMIT 2`
+            );
+            for (const art of fresh) {
+              await createDraftFromNewsArticle({
+                articleId: art.id,
+                actorId: "system-worker",
+                actorEmail: "automation@newsplus.ink",
+                useAi: Boolean(process.env["GEMINI_API_KEY"] && process.env["GEMINI_API_KEY"] !== "MY_GEMINI_API_KEY")
+              });
+            }
+          }
+        } catch (err) {
+          console.warn("Background News+ sync skipped:", err instanceof Error ? err.message : err);
+        }
+      }
+    }
+  } finally {
+    globalWorker.__workerRunning = false;
+  }
+  return { processed, succeeded, failed, recoveredLocks };
+}
+function startBackgroundWorker() {
+  if (globalWorker.__workerTimer) return;
+  setTimeout(() => {
+    void runWorkerTick();
+  }, 5e3);
+  globalWorker.__workerTimer = setInterval(() => {
+    void runWorkerTick();
+  }, 3e4);
+}
+if (process.argv.includes("--once")) {
+  runWorkerTick().then(async (stats) => {
+    console.log("Worker tick complete:", JSON.stringify(stats));
+    await closeDb();
+    process.exit(0);
+  }).catch((err) => {
+    console.error("Worker tick error:", err);
+    process.exit(1);
+  });
+}
+export {
+  runWorkerTick,
+  startBackgroundWorker
+};

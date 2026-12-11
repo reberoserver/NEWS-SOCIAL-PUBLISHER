@@ -1,7 +1,8 @@
 import 'dotenv/config';
-import { getDb } from './db.ts';
+import { closeDb, getDb } from './db.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { executePublishPost, loadAppSettings } from './publisher.ts';
+import { recordAuditLog } from './security.ts';
 
 const globalWorker = globalThis as typeof globalThis & {
   __workerTimer?: ReturnType<typeof setInterval>;
@@ -9,18 +10,54 @@ const globalWorker = globalThis as typeof globalThis & {
   __lastNewsSyncAt?: number;
 };
 
-export async function runWorkerTick(): Promise<{ processed: number; succeeded: number; failed: number }> {
+export async function runWorkerTick(): Promise<{
+  processed: number;
+  succeeded: number;
+  failed: number;
+  recoveredLocks: number;
+}> {
   if (globalWorker.__workerRunning) {
-    return { processed: 0, succeeded: 0, failed: 0 };
+    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
   }
   globalWorker.__workerRunning = true;
   let processed = 0;
   let succeeded = 0;
   let failed = 0;
+  let recoveredLocks = 0;
 
   try {
     const db = await getDb();
     const nowIso = new Date().toISOString();
+
+    // Purge expired user sessions
+    await db.run('DELETE FROM sessions WHERE expires_at <= ?', [nowIso]);
+
+    // Recover any post stuck in 'publishing' for more than 5 minutes after a process crash/restart.
+    // Transition safely to 'failed' so the admin can verify LinkedIn before retrying (prevents duplicate sends).
+    const staleCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const stalePosts = await db.query<{ id: string }>(
+      `SELECT id FROM posts WHERE status = 'publishing' AND updated_at <= ?`,
+      [staleCutoff],
+    );
+    for (const stale of stalePosts) {
+      const recoveryMsg =
+        'Interrupted mid-publication (process restarted). Verify on LinkedIn before retrying to avoid duplicate posts.';
+      const res = await db.run(
+        `UPDATE posts SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ? AND status = 'publishing'`,
+        [recoveryMsg, nowIso, stale.id],
+      );
+      if (res.changes > 0) {
+        recoveredLocks += 1;
+        await recordAuditLog({
+          actorId: 'system-worker',
+          actorEmail: 'scheduler@newsplus.ink',
+          action: 'post.lock_recovered',
+          resourceType: 'post',
+          resourceId: stale.id,
+          details: recoveryMsg,
+        });
+      }
+    }
 
     const duePosts = await db.query<{ id: string }>(
       `SELECT id FROM posts
@@ -71,7 +108,7 @@ export async function runWorkerTick(): Promise<{ processed: number; succeeded: n
     globalWorker.__workerRunning = false;
   }
 
-  return { processed, succeeded, failed };
+  return { processed, succeeded, failed, recoveredLocks };
 }
 
 export function startBackgroundWorker(): void {
@@ -85,13 +122,12 @@ export function startBackgroundWorker(): void {
   }, 30_000);
 }
 
-// Standalone cron execution support (`npx tsx server/worker.ts --once`)
+// Standalone cron execution support (`node server/worker.ts --once` or `node dist-server/server/worker.js --once`)
 if (process.argv.includes('--once')) {
   runWorkerTick()
     .then(async (stats) => {
       console.log('Worker tick complete:', JSON.stringify(stats));
-      const db = await getDb();
-      await db.close();
+      await closeDb();
       process.exit(0);
     })
     .catch((err) => {

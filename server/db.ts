@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync as NodeSqliteDatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
 
 export type DbDialect = 'postgres' | 'sqlite';
@@ -48,15 +48,28 @@ function normalizeSqlValues(params: unknown[]): (string | number | null | Uint8A
 
 class SqliteDbClient implements DbClient {
   public readonly dialect: DbDialect = 'sqlite';
-  private db: DatabaseSync;
+  private db: NodeSqliteDatabaseSync;
 
-  constructor(filePath: string) {
+  constructor(db: NodeSqliteDatabaseSync) {
+    this.db = db;
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  }
+
+  static async open(filePath: string): Promise<SqliteDbClient> {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    this.db = new DatabaseSync(filePath);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    let sqliteMod: typeof import('node:sqlite');
+    try {
+      sqliteMod = await import('node:sqlite');
+    } catch {
+      throw new Error(
+        'SQLite fallback requires Node.js 22.5+ (built-in node:sqlite). Set DATABASE_URL to use PostgreSQL on Node 20.',
+      );
+    }
+    const db = new sqliteMod.DatabaseSync(filePath);
+    return new SqliteDbClient(db);
   }
 
   async query<T extends Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
@@ -95,7 +108,12 @@ class PostgresDbClient implements DbClient {
   constructor(connectionString: string) {
     this.pool = new Pool({
       connectionString,
-      ssl: process.env['PGSSL'] === 'disable' ? false : process.env['NODE_ENV'] === 'production' ? { rejectUnauthorized: false } : false,
+      ssl:
+        process.env['PGSSL'] === 'disable'
+          ? false
+          : process.env['NODE_ENV'] === 'production'
+            ? { rejectUnauthorized: false }
+            : false,
     });
   }
 
@@ -161,8 +179,15 @@ export async function runMigrations(db: DbClient): Promise<void> {
     );
     if (existing) continue;
     const sql = fs.readFileSync(path.join(dir, file), 'utf8');
-    await db.exec(sql);
-    await db.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
+    await db.exec('BEGIN');
+    try {
+      await db.exec(sql);
+      await db.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
+      await db.exec('COMMIT');
+    } catch (err) {
+      await db.exec('ROLLBACK').catch(() => {});
+      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   const defaults: Array<[string, string]> = [
@@ -179,10 +204,7 @@ export async function runMigrations(db: DbClient): Promise<void> {
       [key],
     );
     if (!existing) {
-      await db.run(
-        'INSERT INTO app_settings (key, value) VALUES (?, ?)',
-        [key, value],
-      );
+      await db.run('INSERT INTO app_settings (key, value) VALUES (?, ?)', [key, value]);
     }
   }
 }
@@ -195,7 +217,9 @@ export async function getDb(): Promise<DbClient> {
     const pgUrl = process.env['DATABASE_URL']?.trim();
     const client: DbClient = pgUrl
       ? new PostgresDbClient(pgUrl)
-      : new SqliteDbClient(path.resolve(process.cwd(), process.env['SQLITE_PATH'] || './data/newsplus_publisher.db'));
+      : await SqliteDbClient.open(
+          path.resolve(process.cwd(), process.env['SQLITE_PATH'] || './data/newsplus_publisher.db'),
+        );
 
     await runMigrations(client);
     globalDb.__newsplusDb = client;
@@ -204,3 +228,12 @@ export async function getDb(): Promise<DbClient> {
 
   return globalDb.__newsplusDbInit;
 }
+
+export async function closeDb(): Promise<void> {
+  if (globalDb.__newsplusDb) {
+    await globalDb.__newsplusDb.close();
+    globalDb.__newsplusDb = undefined;
+  }
+  globalDb.__newsplusDbInit = undefined;
+}
+

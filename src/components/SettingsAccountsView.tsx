@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Copy, ExternalLink, Linkedin, ShieldCheck, Unplug, UserPlus } from 'lucide-react';
+import { Copy, ExternalLink, Linkedin, Server, ShieldCheck, Unplug, UserPlus } from 'lucide-react';
 import type {
   AppSettingsMap,
   SocialAccountSummary,
@@ -18,6 +18,25 @@ interface LinkedInConfigInfo {
   targetProfileUrl: string;
 }
 
+interface EnvStatusReport {
+  readyForProduction: boolean;
+  nodeVersion: string;
+  databaseDialect: 'postgres' | 'sqlite';
+  linkedinConfigured: boolean;
+  geminiConfigured: boolean;
+  appUrl: string;
+  linkedinApiVersion: string;
+  newsplusApiBase: string;
+  warnings: string[];
+  checks: Array<{
+    key: string;
+    requiredFor: string;
+    configured: boolean;
+    valid: boolean;
+    note: string;
+  }>;
+}
+
 interface SettingsAccountsViewProps {
   user: WorkspaceUser;
   accounts: SocialAccountSummary[];
@@ -33,6 +52,7 @@ export function SettingsAccountsView({
 }: SettingsAccountsViewProps) {
   const isAdmin = user.role === 'admin';
   const [config, setConfig] = useState<LinkedInConfigInfo | null>(null);
+  const [envStatus, setEnvStatus] = useState<EnvStatusReport | null>(null);
   const [teamUsers, setTeamUsers] = useState<WorkspaceUser[]>([]);
   const [localSettings, setLocalSettings] = useState<AppSettingsMap | null>(settings);
 
@@ -66,6 +86,9 @@ export function SettingsAccountsView({
     if (isAdmin) {
       apiFetch<{ users: WorkspaceUser[] }>('/api/users')
         .then((res) => setTeamUsers(res.users))
+        .catch(() => {});
+      apiFetch<EnvStatusReport>('/api/system/env-status')
+        .then(setEnvStatus)
         .catch(() => {});
     }
   }, [isAdmin]);
@@ -192,6 +215,19 @@ export function SettingsAccountsView({
     }
   };
 
+  const handleToggleUserActive = async (target: WorkspaceUser) => {
+    const nextActive = !target.active;
+    try {
+      await apiFetch(`/api/users/${target.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ active: nextActive }),
+      });
+      setTeamUsers((prev) => prev.map((u) => (u.id === target.id ? { ...u, active: nextActive } : u)));
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Update failed' });
+    }
+  };
+
   const effectiveCallbackUri = `${window.location.origin}/auth/callback`;
 
   return (
@@ -211,15 +247,15 @@ export function SettingsAccountsView({
 
       {/* LinkedIn OAuth Connection & Setup */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-6 space-y-5">
-          <div className="flex items-start justify-between gap-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-lg bg-[#0A66C2]/15 border border-[#0A66C2]/30 flex items-center justify-center">
+        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-4 sm:p-6 space-y-5 min-w-0">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-lg bg-[#0A66C2]/15 border border-[#0A66C2]/30 flex items-center justify-center shrink-0">
                 <Linkedin className="w-5 h-5 text-[#388bfd]" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2 className="text-base font-semibold text-white">Direct LinkedIn OAuth 2.0</h2>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-slate-400 break-all">
                   Target Profile: https://www.linkedin.com/in/musonijulius/
                 </p>
               </div>
@@ -278,14 +314,14 @@ export function SettingsAccountsView({
         </section>
 
         {/* LinkedIn Developer Requirements */}
-        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-6 space-y-4">
+        <section className="lg:col-span-6 bg-[#111827] border border-white/10 rounded-xl p-4 sm:p-6 space-y-4 min-w-0">
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-base font-semibold text-white">LinkedIn Developer Portal Setup</h2>
             <a
               href="https://www.linkedin.com/developers/apps"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300"
+              className="inline-flex items-center gap-1 text-xs text-blue-400 hover:text-blue-300 shrink-0"
             >
               Developer Portal <ExternalLink className="w-3 h-3" />
             </a>
@@ -294,8 +330,8 @@ export function SettingsAccountsView({
           <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
             <div>
               <p className="font-medium text-white">1. Authorized Redirect URL</p>
-              <div className="mt-1.5 flex items-center gap-2">
-                <code className="flex-1 px-3 py-2 bg-[#090d16] border border-white/10 rounded-md font-mono text-[11px] text-blue-300 truncate">
+              <div className="mt-1.5 flex items-center gap-2 min-w-0">
+                <code className="flex-1 min-w-0 px-3 py-2 bg-[#090d16] border border-white/10 rounded-md font-mono text-[11px] text-blue-300 truncate">
                   {effectiveCallbackUri}
                 </code>
                 <button
@@ -483,20 +519,73 @@ export function SettingsAccountsView({
             {teamUsers.map((member) => (
               <div key={member.id} className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div>
-                  <p className="font-medium text-white">{member.name}</p>
+                  <p className="font-medium text-white">
+                    {member.name} {!member.active && <span className="text-red-400">(Disabled)</span>}
+                  </p>
                   <p className="text-slate-400">{member.email}</p>
                 </div>
-                <select
-                  aria-label={`Role for ${member.email}`}
-                  disabled={member.id === user.id}
-                  value={member.role}
-                  onChange={(e) => handleToggleUserRole(member, e.target.value as UserRole)}
-                  className="px-2.5 py-1.5 bg-[#090d16] border border-white/10 rounded-md text-slate-200 disabled:opacity-50"
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label={`Role for ${member.email}`}
+                    disabled={member.id === user.id}
+                    value={member.role}
+                    onChange={(e) => handleToggleUserRole(member, e.target.value as UserRole)}
+                    className="px-2.5 py-1.5 bg-[#090d16] border border-white/10 rounded-md text-slate-200 disabled:opacity-50"
+                  >
+                    <option value="admin">Admin</option>
+                    <option value="editor">Editor</option>
+                    <option value="viewer">Viewer</option>
+                  </select>
+                  {member.id !== user.id && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleUserActive(member)}
+                      className={`px-2.5 py-1.5 rounded-md border cursor-pointer ${
+                        member.active
+                          ? 'text-red-300 border-red-500/25 bg-red-500/10 hover:bg-red-500/20'
+                          : 'text-emerald-300 border-emerald-500/25 bg-emerald-500/10 hover:bg-emerald-500/20'
+                      }`}
+                    >
+                      {member.active ? 'Disable' : 'Enable'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Environment & Runtime Readiness */}
+      {isAdmin && envStatus && (
+        <section className="bg-[#111827] border border-white/10 rounded-xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
+            <div className="flex items-center gap-2">
+              <Server className="w-4 h-4 text-blue-400" />
+              <h2 className="text-base font-semibold text-white">Environment &amp; Runtime Status</h2>
+            </div>
+            <span className="text-xs font-mono text-slate-400">
+              {envStatus.nodeVersion} · {envStatus.databaseDialect.toUpperCase()} · API v{envStatus.linkedinApiVersion}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {envStatus.checks.map((chk) => (
+              <div
+                key={chk.key}
+                className="p-3 rounded-lg bg-[#090d16] border border-white/10 flex items-start justify-between gap-3"
+              >
+                <div className="min-w-0">
+                  <p className="font-mono text-slate-200 truncate">{chk.key}</p>
+                  <p className="text-slate-400 mt-0.5">{chk.note}</p>
+                </div>
+                <span
+                  className={`font-medium whitespace-nowrap ${
+                    chk.configured && chk.valid ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
                 >
-                  <option value="admin">Admin</option>
-                  <option value="editor">Editor</option>
-                  <option value="viewer">Viewer</option>
-                </select>
+                  {chk.configured && chk.valid ? 'Ready' : 'Action needed'}
+                </span>
               </div>
             ))}
           </div>

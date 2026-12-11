@@ -15,6 +15,7 @@ import type {
   WorkspaceUser,
 } from './shared/types.ts';
 import { generateTopicLinkedInPost, transformPostContent } from './server/ai.ts';
+import { getEnvironmentStatus, logStartupConfigWarnings } from './server/config.ts';
 import { getDb } from './server/db.ts';
 import {
   LINKEDIN_OAUTH_SCOPES,
@@ -48,6 +49,8 @@ import {
   hashToken,
   isAllowedRequestOrigin,
   recordAuditLog,
+  sanitizeSafeHttpUrl,
+  timingSafeEqualStrings,
   verifyPassword,
 } from './server/security.ts';
 import { startBackgroundWorker } from './server/worker.ts';
@@ -221,9 +224,16 @@ function mapAccountRow(row: Record<string, unknown>): SocialAccountSummary {
 
 async function startServer() {
   await getDb();
+  logStartupConfigWarnings();
 
   const app = express();
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '15mb' }));
   app.use(cookieParser());
 
@@ -240,6 +250,11 @@ async function startServer() {
   app.get('/api/health', async (_req, res) => {
     const db = await getDb();
     res.json({ ok: true, dialect: db.dialect, timestamp: new Date().toISOString() });
+  });
+
+  // Safe configuration & environment validation status (Admin only, zero secret values returned)
+  app.get('/api/system/env-status', requireAuth('manage_settings'), (_req, res) => {
+    res.json(getEnvironmentStatus());
   });
 
   // --------------------------------------------------------------------------
@@ -359,7 +374,7 @@ async function startServer() {
     }>('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
 
     // Configured ADMIN_PASSCODE overrides fallback for the primary admin email
-    if (envPasscode && email === envAdminEmail && password === envPasscode) {
+    if (envPasscode && email === envAdminEmail && timingSafeEqualStrings(password, envPasscode)) {
       if (!user) {
         const adminId = crypto.randomUUID();
         const pwHash = await hashPassword(password);
@@ -748,6 +763,13 @@ async function startServer() {
 
     const summary: DashboardSummary = {
       counts: {
+        total:
+          (countMap.get('published') ?? 0) +
+          (countMap.get('scheduled') ?? 0) +
+          (countMap.get('draft') ?? 0) +
+          (countMap.get('pending_approval') ?? 0) +
+          (countMap.get('publishing') ?? 0) +
+          (countMap.get('failed') ?? 0),
         published: countMap.get('published') ?? 0,
         scheduled: countMap.get('scheduled') ?? 0,
         drafts: countMap.get('draft') ?? 0,
@@ -969,7 +991,7 @@ async function startServer() {
     res.status(201).json({ url: `/api/uploads/${filename}` });
   });
 
-  app.get('/api/uploads/:filename', (req, res) => {
+  app.get('/api/uploads/:filename', requireAuth('view_workspace'), (req, res) => {
     const filename = String(req.params['filename'] || '');
     if (!/^[a-zA-Z0-9._-]+$/.test(filename)) {
       res.status(400).json({ error: 'Invalid filename' });
@@ -981,7 +1003,8 @@ async function startServer() {
       res.status(404).json({ error: 'Image not found' });
       return;
     }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     res.sendFile(resolved);
   });
 
@@ -1017,14 +1040,23 @@ async function startServer() {
     }
     const title = String(req.body?.title || '').trim();
     const hashtags = normalizeHashtags(Array.isArray(req.body?.hashtags) ? req.body.hashtags : []);
-    const mediaUrls = Array.isArray(req.body?.mediaUrls)
+    const rawMediaUrls = Array.isArray(req.body?.mediaUrls)
       ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 20)
       : [];
+    let mediaUrls: string[];
+    let articleUrl: string;
+    let articleImageUrl: string;
+    try {
+      mediaUrls = rawMediaUrls.map((u) => (u.startsWith('/api/uploads/') ? u : sanitizeSafeHttpUrl(u)));
+      articleUrl = sanitizeSafeHttpUrl(String(req.body?.articleUrl || ''));
+      articleImageUrl = sanitizeSafeHttpUrl(String(req.body?.articleImageUrl || ''));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL' });
+      return;
+    }
     const articleId = typeof req.body?.articleId === 'string' && req.body.articleId ? req.body.articleId : null;
-    const articleUrl = String(req.body?.articleUrl || '').trim();
     const articleTitle = String(req.body?.articleTitle || '').trim();
     const articleSummary = String(req.body?.articleSummary || '').trim();
-    const articleImageUrl = String(req.body?.articleImageUrl || '').trim();
     const accountId = typeof req.body?.accountId === 'string' && req.body.accountId ? req.body.accountId : null;
     const aiGenerated = Boolean(req.body?.aiGenerated);
     const submitForApproval = Boolean(req.body?.submitForApproval);
@@ -1119,13 +1151,21 @@ async function startServer() {
     const nextHashtags = Array.isArray(req.body?.hashtags)
       ? normalizeHashtags(req.body.hashtags)
       : (JSON.parse(String(existing['hashtags_json'] || '[]')) as string[]);
-    const nextMedia = Array.isArray(req.body?.mediaUrls)
+    const rawNextMedia = Array.isArray(req.body?.mediaUrls)
       ? (req.body.mediaUrls as unknown[]).map(String).filter(Boolean).slice(0, 20)
       : (JSON.parse(String(existing['media_urls_json'] || '[]')) as string[]);
-    const nextArticleUrl =
-      typeof req.body?.articleUrl === 'string'
-        ? req.body.articleUrl.trim()
-        : String(existing['article_url'] || '');
+    let nextMedia: string[];
+    let nextArticleUrl: string;
+    try {
+      nextMedia = rawNextMedia.map((u) => (u.startsWith('/api/uploads/') ? u : sanitizeSafeHttpUrl(u)));
+      nextArticleUrl =
+        typeof req.body?.articleUrl === 'string'
+          ? sanitizeSafeHttpUrl(req.body.articleUrl)
+          : String(existing['article_url'] || '');
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid URL' });
+      return;
+    }
     const nextAccountId =
       req.body?.accountId !== undefined
         ? req.body.accountId
@@ -1450,7 +1490,12 @@ async function startServer() {
       pairs.push(['auto_draft_top_articles', String(body.auto_draft_top_articles)]);
     }
     if (typeof body.target_linkedin_profile_url === 'string' && body.target_linkedin_profile_url.trim()) {
-      pairs.push(['target_linkedin_profile_url', body.target_linkedin_profile_url.trim()]);
+      try {
+        pairs.push(['target_linkedin_profile_url', sanitizeSafeHttpUrl(body.target_linkedin_profile_url)]);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid profile URL' });
+        return;
+      }
     }
 
     const now = new Date().toISOString();

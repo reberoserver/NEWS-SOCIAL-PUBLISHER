@@ -189,6 +189,27 @@ export function validateExternalHttpUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export function sanitizeSafeHttpUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('URL must be a valid http:// or https:// address.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only http:// and https:// URLs are permitted.');
+  }
+  return parsed.toString();
+}
+
+export function timingSafeEqualStrings(a: string, b: string): boolean {
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
 export async function recordAuditLog(entry: {
   actorId?: string;
   actorEmail?: string;

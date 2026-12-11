@@ -28,6 +28,7 @@ export function DashboardView({ summary, loading, onRefresh, onNavigate }: Dashb
   }
 
   const counts = summary?.counts ?? {
+    total: 0,
     published: 0,
     scheduled: 0,
     drafts: 0,
@@ -41,8 +42,14 @@ export function DashboardView({ summary, loading, onRefresh, onNavigate }: Dashb
 
   return (
     <div className="space-y-6">
-      {/* KPI Row — full width 4-column grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* KPI Row — full width 5-column grid */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="bg-[#111827] border border-white/10 rounded-xl p-5">
+          <p className="text-xs font-medium text-slate-400">Total Posts</p>
+          <p className="mt-2 text-3xl font-semibold text-white tabular-nums">{counts.total}</p>
+          <p className="mt-2 text-xs text-slate-400 tabular-nums">All active workflow posts</p>
+        </div>
+
         <div className="bg-[#111827] border border-white/10 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-400">Published Posts</p>
           <p className="mt-2 text-3xl font-semibold text-white tabular-nums">{counts.published}</p>

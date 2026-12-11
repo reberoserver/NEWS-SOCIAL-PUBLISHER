@@ -243,12 +243,14 @@ export interface PublishToLinkedInResult {
 export class LinkedInApiError extends Error {
   public readonly statusCode: number;
   public readonly isTokenExpired: boolean;
+  public readonly isPermanent: boolean;
   public readonly retryAfterSec?: number;
 
   constructor(message: string, statusCode: number, retryAfterSec?: number) {
     super(message);
     this.statusCode = statusCode;
     this.isTokenExpired = statusCode === 401;
+    this.isPermanent = statusCode === 400 || statusCode === 401 || statusCode === 403 || statusCode === 422;
     this.retryAfterSec = retryAfterSec;
   }
 }

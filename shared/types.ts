@@ -125,6 +125,7 @@ export interface AppSettingsMap {
 
 export interface DashboardSummary {
   counts: {
+    total: number;
     published: number;
     scheduled: number;
     drafts: number;
