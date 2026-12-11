@@ -58,7 +58,12 @@ import {
 } from './server/oauthHelpers.ts';
 import { getPlatformAdapter } from './server/platforms/registry.ts';
 import type { OAuthAccountUpsertItem } from './server/platforms/types.ts';
-import { executePublishPost, getUploadsDir, loadAppSettings } from './server/publisher.ts';
+import {
+  executePublishPost,
+  getUploadsDir,
+  loadAppSettings,
+  validateMediaMagicBytes,
+} from './server/publisher.ts';
 import {
   canUserPerform,
   inferMediaKind,
@@ -1400,6 +1405,10 @@ export async function createApp(): Promise<express.Express> {
       : mime.includes('gif')
         ? '.gif'
         : '.jpg';
+    if (!validateMediaMagicBytes(buffer, ext)) {
+      res.status(400).json({ error: 'Uploaded image content does not match its declared format.' });
+      return;
+    }
     const filename = `${crypto.randomUUID()}${ext}`;
     const uploadsDir = getUploadsDir();
     const targetPath = path.resolve(uploadsDir, filename);
@@ -1464,14 +1473,37 @@ export async function createApp(): Promise<express.Express> {
       };
       const allowedExts = new Set(['.mp4', '.mov', '.webm', '.jpg', '.jpeg', '.png', '.gif', '.webp']);
 
-      let ext = mimeToExt[rawHeaderMime] || '';
+      let ext = (mimeToExt[rawHeaderMime] || '') as
+        | '.mp4'
+        | '.mov'
+        | '.webm'
+        | '.jpg'
+        | '.png'
+        | '.gif'
+        | '.webp'
+        | '';
       if (!ext && allowedExts.has(extFromName)) {
-        ext = extFromName === '.jpeg' ? '.jpg' : extFromName;
+        ext = (extFromName === '.jpeg' ? '.jpg' : extFromName) as
+          | '.mp4'
+          | '.mov'
+          | '.webm'
+          | '.jpg'
+          | '.png'
+          | '.gif'
+          | '.webp';
       }
       if (!ext) {
         res.status(400).json({
           error:
             'Unsupported media format. Upload MP4, MOV, WebM video or JPEG, PNG, GIF, WebP image.',
+        });
+        return;
+      }
+
+      if (!validateMediaMagicBytes(buffer, ext)) {
+        res.status(400).json({
+          error:
+            'Media file binary header does not match the declared file type or appears corrupted.',
         });
         return;
       }
@@ -1525,6 +1557,7 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     res.sendFile(resolved);
   });
@@ -1544,7 +1577,8 @@ export async function createApp(): Promise<express.Express> {
       return;
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'public, max-age=900');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, no-store');
     res.sendFile(resolved);
   });
 

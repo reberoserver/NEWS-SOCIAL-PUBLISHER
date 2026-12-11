@@ -1084,21 +1084,23 @@ async function runMigrations(db) {
       }
       await db.transaction(async (tx) => {
         await tx.exec(sql);
+        if (needsForeignKeyOff) {
+          const fkViolations = await tx.query("PRAGMA foreign_key_check;");
+          if (fkViolations.length > 0) {
+            throw new Error(
+              `Foreign key integrity check failed after ${file}: ${JSON.stringify(fkViolations.slice(0, 5))}`
+            );
+          }
+        }
         await tx.run("INSERT INTO schema_migrations (version) VALUES (?)", [file]);
       });
-      if (needsForeignKeyOff) {
-        const fkViolations = await db.query("PRAGMA foreign_key_check;");
-        await db.exec("PRAGMA foreign_keys = ON;");
-        if (fkViolations.length > 0) {
-          throw new Error(`Foreign key integrity check failed after ${file}`);
-        }
-      }
     } catch (err) {
+      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
       if (needsForeignKeyOff) {
         await db.exec("PRAGMA foreign_keys = ON;").catch(() => {
         });
       }
-      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   const defaults = [
@@ -4310,6 +4312,79 @@ function getUploadsDir() {
   }
   return UPLOADS_DIR;
 }
+function validateMediaMagicBytes(buffer, expectedExt) {
+  if (!buffer || buffer.byteLength < 4) return false;
+  switch (expectedExt) {
+    case ".jpg":
+      return buffer.byteLength >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255;
+    case ".png":
+      return buffer.byteLength >= 8 && buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71 && buffer[4] === 13 && buffer[5] === 10 && buffer[6] === 26 && buffer[7] === 10;
+    case ".gif": {
+      if (buffer.byteLength < 6) return false;
+      const sig = buffer.subarray(0, 6).toString("ascii");
+      return sig === "GIF87a" || sig === "GIF89a";
+    }
+    case ".webp":
+      return buffer.byteLength >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP";
+    case ".mp4":
+      return buffer.byteLength >= 12 && buffer.subarray(4, 8).toString("ascii") === "ftyp";
+    case ".mov": {
+      if (buffer.byteLength < 8) return false;
+      const box = buffer.subarray(4, 8).toString("ascii");
+      return box === "ftyp" || box === "moov" || box === "wide" || box === "mdat" || box === "free";
+    }
+    case ".webm":
+      return buffer.byteLength >= 4 && buffer[0] === 26 && buffer[1] === 69 && buffer[2] === 223 && buffer[3] === 163;
+    default:
+      return false;
+  }
+}
+async function cleanupUnusedUploads(options = {}) {
+  const minAgeMs = Math.max(options.minAgeMs ?? 24 * 60 * 60 * 1e3, 0);
+  const uploadsDir = getUploadsDir();
+  const entries = fs3.readdirSync(uploadsDir, { withFileTypes: true });
+  const files = entries.filter((e) => e.isFile()).map((e) => e.name);
+  if (files.length === 0) return { scanned: 0, deleted: [] };
+  const db = await getDb();
+  const rows = await db.query(
+    `SELECT media_urls_json, media_items_json FROM posts WHERE status <> 'cancelled'`
+  );
+  const referenced = /* @__PURE__ */ new Set();
+  const recordUrl = (u) => {
+    if (typeof u === "string" && u.startsWith("/api/uploads/")) {
+      const base = u.slice("/api/uploads/".length);
+      if (/^[a-zA-Z0-9._-]+$/.test(base)) referenced.add(base);
+    }
+  };
+  for (const row of rows) {
+    try {
+      const urls = JSON.parse(row.media_urls_json || "[]");
+      if (Array.isArray(urls)) urls.forEach(recordUrl);
+    } catch {
+    }
+    try {
+      const items = JSON.parse(row.media_items_json || "[]");
+      if (Array.isArray(items)) items.forEach((it) => it?.url && recordUrl(it.url));
+    } catch {
+    }
+  }
+  const cutoffMs = Date.now() - minAgeMs;
+  const deleted = [];
+  for (const file of files) {
+    if (referenced.has(file)) continue;
+    const resolved = path4.resolve(uploadsDir, file);
+    if (!resolved.startsWith(uploadsDir + path4.sep)) continue;
+    try {
+      const stat = fs3.statSync(resolved);
+      if (stat.mtimeMs <= cutoffMs) {
+        fs3.unlinkSync(resolved);
+        deleted.push(file);
+      }
+    } catch {
+    }
+  }
+  return { scanned: files.length, deleted };
+}
 async function loadAppSettings() {
   const db = await getDb();
   const rows = await db.query("SELECT key, value FROM app_settings");
@@ -4722,6 +4797,51 @@ async function executePublishPost(postId, actor, options = {}) {
     const rawMessage = err instanceof Error ? err.message : `Unknown ${spec.label} publishing error`;
     const isPlatformErr = err instanceof PlatformApiError;
     const isUncertainOutcome = !isPlatformErr || err.isUncertain;
+    const canAutoRetry = isPlatformErr && !err.isPermanent && !err.isUncertain && Number(post.retry_count || 0) < 3;
+    if (canAutoRetry) {
+      const nextAttempt = Number(post.retry_count || 0) + 1;
+      const delaySec = Math.min(
+        900,
+        Math.max(30, err.retryAfterSec ?? 60 * Math.pow(2, nextAttempt - 1))
+      );
+      const retryAt = new Date(Date.now() + delaySec * 1e3).toISOString();
+      const scheduledRes = await db.run(
+        `UPDATE posts
+         SET status = 'scheduled',
+             scheduled_at = ?,
+             retry_count = ?,
+             error_message = ?,
+             publish_lock_token = '',
+             publish_lock_owner = '',
+             publish_lock_heartbeat_at = NULL,
+             publish_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+        [
+          retryAt,
+          nextAttempt,
+          `Rate limited/transient ${spec.label} response (${rawMessage}). Retry #${nextAttempt} scheduled for ${retryAt}.`,
+          (/* @__PURE__ */ new Date()).toISOString(),
+          post.id,
+          lockToken
+        ]
+      );
+      if (scheduledRes.changes === 1) {
+        await recordAuditLog({
+          actorId: actor.id,
+          actorEmail: actor.email,
+          action: "post.retry_scheduled",
+          resourceType: "post",
+          resourceId: post.id,
+          details: `Scheduled retry #${nextAttempt} at ${retryAt} after transient error: ${rawMessage}`
+        });
+        return {
+          ok: false,
+          postId: post.id,
+          error: `Transient ${spec.label} error; retry #${nextAttempt} scheduled in ${delaySec}s.`
+        };
+      }
+    }
     const message = isUncertainOutcome ? `Uncertain ${spec.label} API outcome (${rawMessage}). Automatic retry is disabled; verify on ${spec.label} before retrying manually.` : rawMessage;
     await markPublishFailure(db, { ...post, platform }, account, actor, lockToken, message, {
       markAccountExpired: isPlatformErr && err.isTokenExpired
@@ -6726,6 +6846,11 @@ async function runWorkerTick() {
           console.warn("Background News+ sync skipped:", err instanceof Error ? err.message : err);
         }
       }
+      try {
+        await cleanupUnusedUploads();
+      } catch (err) {
+        console.warn("Upload cleanup skipped:", err instanceof Error ? err.message : err);
+      }
     }
   } finally {
     globalWorker.__workerRunning = false;
@@ -7850,6 +7975,10 @@ async function createApp() {
       return;
     }
     const ext = mime.includes("png") ? ".png" : mime.includes("gif") ? ".gif" : ".jpg";
+    if (!validateMediaMagicBytes(buffer, ext)) {
+      res.status(400).json({ error: "Uploaded image content does not match its declared format." });
+      return;
+    }
     const filename = `${crypto7.randomUUID()}${ext}`;
     const uploadsDir = getUploadsDir();
     const targetPath = path6.resolve(uploadsDir, filename);
@@ -7917,6 +8046,12 @@ async function createApp() {
         });
         return;
       }
+      if (!validateMediaMagicBytes(buffer, ext)) {
+        res.status(400).json({
+          error: "Media file binary header does not match the declared file type or appears corrupted."
+        });
+        return;
+      }
       const filename = `${crypto7.randomUUID()}${ext}`;
       const uploadsDir = getUploadsDir();
       const targetPath = path6.resolve(uploadsDir, filename);
@@ -7948,6 +8083,7 @@ async function createApp() {
       return;
     }
     res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
     res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
     res.sendFile(resolved);
   });
@@ -7966,7 +8102,8 @@ async function createApp() {
       return;
     }
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Cache-Control", "public, max-age=900");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res.setHeader("Cache-Control", "private, no-store");
     res.sendFile(resolved);
   });
   app.get("/api/posts", requireAuth("view_workspace"), async (req, res) => {

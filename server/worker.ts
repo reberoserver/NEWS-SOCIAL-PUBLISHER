@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { closeDb, getDb } from './db.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
-import { executePublishPost, loadAppSettings } from './publisher.ts';
+import { cleanupUnusedUploads, executePublishPost, loadAppSettings } from './publisher.ts';
 import { getEffectiveGeminiApiKey, isRuntimeCacheHydrated } from './runtimeConfig.ts';
 import { recordAuditLog } from './security.ts';
 import { hydrateRuntimeConfigCache } from './settingsStore.ts';
@@ -128,6 +128,11 @@ export async function runWorkerTick(): Promise<{
         } catch (err) {
           console.warn('Background News+ sync skipped:', err instanceof Error ? err.message : err);
         }
+      }
+      try {
+        await cleanupUnusedUploads();
+      } catch (err) {
+        console.warn('Upload cleanup skipped:', err instanceof Error ? err.message : err);
       }
     }
   } finally {

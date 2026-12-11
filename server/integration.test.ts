@@ -12,7 +12,12 @@ import { closeDb, getDb, PostgresDbClient, runMigrations, SqliteDbClient } from 
 import { LinkedInApiError, validateLinkedInApiVersion } from './linkedin.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { consumeOAuthState, createOAuthState } from './oauthHelpers.ts';
-import { executePublishPost, finalizePublishedPost, getUploadsDir } from './publisher.ts';
+import {
+  cleanupUnusedUploads,
+  executePublishPost,
+  finalizePublishedPost,
+  getUploadsDir,
+} from './publisher.ts';
 import { resolvePostStatusAfterEdit } from './rules.ts';
 import {
   getBootstrapConfigPath,
@@ -2999,6 +3004,342 @@ test('multi-account same-platform distribution, token refresh, audit locks, medi
     const uploadsDir = getUploadsDir();
     if (uploadedPngFile) fs.rmSync(path.join(uploadsDir, uploadedPngFile), { force: true });
     if (uploadedVidFile) fs.rmSync(path.join(uploadsDir, uploadedVidFile), { force: true });
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('SQLite migration atomic FK rollback, media magic-byte security & cleanup, multi-account IG/YT/TT & cancel recovery, and transient backoff retry', async () => {
+  const realFetch = originalFetch;
+
+  // 1. Verify SQLite migration runner atomically rolls back if PRAGMA foreign_key_check fails (never leaving broken migration in schema_migrations)
+  const fkTestDir = fs.mkdtempSync(path.join(tempDir, 'fk-rollback-'));
+  const fkMigrationsRoot = path.join(fkTestDir, 'migrations', 'sqlite');
+  fs.mkdirSync(fkMigrationsRoot, { recursive: true });
+  const srcMigrations = path.resolve(process.cwd(), 'migrations', 'sqlite');
+  for (const f of fs.readdirSync(srcMigrations).filter((x) => x.endsWith('.sql'))) {
+    fs.copyFileSync(path.join(srcMigrations, f), path.join(fkMigrationsRoot, f));
+  }
+  // Write a synthetic broken migration 999 that disables FKs and inserts a dangling orphan row
+  fs.writeFileSync(
+    path.join(fkMigrationsRoot, '999_broken_fk.sql'),
+    `-- @disable_foreign_keys\nINSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES ('bad-sess', 'nonexistent-user-id', 'hash-bad', '2099-01-01T00:00:00Z');`,
+    'utf8',
+  );
+  const fkDbPath = path.join(fkTestDir, 'fk.db');
+  const fkDb = await SqliteDbClient.open(fkDbPath);
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(fkTestDir);
+    await assert.rejects(() => runMigrations(fkDb), /Foreign key integrity check failed/i);
+    const badApplied = await fkDb.get<{ version: string }>(
+      `SELECT version FROM schema_migrations WHERE version = '999_broken_fk.sql'`,
+    );
+    assert.equal(badApplied, undefined);
+    const orphanSess = await fkDb.get<{ id: string }>(
+      `SELECT id FROM sessions WHERE id = 'bad-sess'`,
+    );
+    assert.equal(orphanSess, undefined);
+    const fkSetting = await fkDb.get<{ foreign_keys: number }>('PRAGMA foreign_keys;');
+    assert.equal(Number(fkSetting?.foreign_keys), 1);
+  } finally {
+    process.chdir(prevCwd);
+    await fkDb.close();
+  }
+
+  // 2. App-level tests for media magic-byte validation, cleanup, multi-account IG/YT/TT, cancellation re-publish, failure isolation, and 429 retry
+  const app = await createApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  const httpCall = async (
+    urlPath: string,
+    opts: { method?: string; cookie?: string; body?: unknown; rawBody?: Buffer; headers?: Record<string, string> } = {},
+  ) => {
+    const headers: Record<string, string> = { ...(opts.headers || {}) };
+    if (opts.cookie) headers['Cookie'] = opts.cookie;
+    if (opts.method && opts.method !== 'GET') headers['Origin'] = baseUrl;
+    if (opts.body !== undefined && !opts.rawBody) headers['Content-Type'] = 'application/json';
+    const resp = await realFetch(`${baseUrl}${urlPath}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.rawBody
+        ? new Uint8Array(opts.rawBody)
+        : opts.body !== undefined
+          ? JSON.stringify(opts.body)
+          : undefined,
+    });
+    const text = await resp.text();
+    let json: Record<string, unknown> | null = null;
+    try {
+      json = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      json = null;
+    }
+    return { status: resp.status, json, text, setCookies: resp.headers.getSetCookie?.() || [] };
+  };
+
+  let keptJpg = '';
+  let keptVid = '';
+  let orphanFile = '';
+  try {
+    const db = await getDb();
+    const adminRow = await db.get<{ id: string }>(
+      `SELECT id FROM users WHERE LOWER(email) = 'reberoedu@gmail.com'`,
+    );
+    assert.ok(adminRow);
+
+    let loginRes = await httpCall('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'reberoedu@gmail.com', password: 'KigaliAdmin#2027!' },
+    });
+    if (loginRes.status !== 200) {
+      loginRes = await httpCall('/api/auth/login', {
+        method: 'POST',
+        body: { email: 'reberoedu@gmail.com', password: 'ReberoAdmin#2026' },
+      });
+    }
+    assert.equal(loginRes.status, 200);
+    const adminCookie = loginRes.setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    // 2a. Reject HTML/XSS script disguised as image/jpeg via both /api/uploads and /api/uploads/media
+    const spoofedDataUrl = `data:image/jpeg;base64,${Buffer.from('<script>alert(1)</script>').toString('base64')}`;
+    const spoofBase64Res = await httpCall('/api/uploads', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { dataUrl: spoofedDataUrl },
+    });
+    assert.equal(spoofBase64Res.status, 400);
+
+    const spoofBinRes = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: Buffer.from('<script>alert(1)</script>', 'utf8'),
+      headers: { 'Content-Type': 'image/jpeg', 'x-file-name': 'evil.jpg' },
+    });
+    assert.equal(spoofBinRes.status, 400);
+
+    // Upload real JPEG + MP4 and verify cleanupUnusedUploads removes unreferenced stale files only
+    const jpgUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: TINY_JPEG,
+      headers: { 'Content-Type': 'image/jpeg', 'x-file-name': 'keep.jpg' },
+    });
+    assert.equal(jpgUp.status, 201);
+    keptJpg = path.basename(String(jpgUp.json?.['url']));
+
+    const vidUp = await httpCall('/api/uploads/media', {
+      method: 'POST',
+      cookie: adminCookie,
+      rawBody: Buffer.from('00000018667479706d703432', 'hex'),
+      headers: { 'Content-Type': 'video/mp4', 'x-file-name': 'keep.mp4' },
+    });
+    assert.equal(vidUp.status, 201);
+    keptVid = path.basename(String(vidUp.json?.['url']));
+
+    orphanFile = `orphan-${crypto.randomUUID()}.jpg`;
+    const orphanPath = path.join(getUploadsDir(), orphanFile);
+    fs.writeFileSync(orphanPath, TINY_JPEG);
+    const staleTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(orphanPath, staleTime, staleTime);
+
+    // 2b. Seed second IG, YT, and TT accounts and verify same-platform multi-account distribution + cancel recovery + failure isolation
+    const nowIso = new Date().toISOString();
+    const farExp = new Date(Date.now() + 3600 * 1000).toISOString();
+    const encTok = encryptSecret('multi-acct-tok');
+    const ig2Id = crypto.randomUUID();
+    const yt2Id = crypto.randomUUID();
+    const tt2Id = crypto.randomUUID();
+
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'instagram', 'business', 'ig_biz_2', '@newsplus_biz2', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [ig2Id, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'youtube', 'channel', 'UC_NEWSPLUS_2', 'NewsPlus Channel 2', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [yt2Id, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'tiktok', 'creator', 'tt_open_2', 'NewsPlus TikTok 2', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [tt2Id, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+
+    const ig1Id = crypto.randomUUID();
+    const yt1Id = crypto.randomUUID();
+    const tt1Id = crypto.randomUUID();
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'instagram', 'business', ?, '@newsplus_biz1', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [ig1Id, `ig_biz_1_${ig1Id.slice(0, 6)}`, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'youtube', 'channel', ?, 'NewsPlus Channel 1', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [yt1Id, `UC_NEWSPLUS_1_${yt1Id.slice(0, 6)}`, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+    await db.run(
+      `INSERT INTO social_accounts (id, platform, account_type, platform_account_id, display_name, encrypted_access_token, token_expires_at, status, metadata_json, connected_by, created_at, updated_at)
+       VALUES (?, 'tiktok', 'creator', ?, 'NewsPlus TikTok 1', ?, ?, 'connected', '{}', ?, ?, ?)`,
+      [tt1Id, `tt_open_1_${tt1Id.slice(0, 6)}`, encTok, farExp, adminRow.id, nowIso, nowIso],
+    );
+    const ig1 = { id: ig1Id };
+    const yt1 = { id: yt1Id };
+    const tt1 = { id: tt1Id };
+
+    const articleId = crypto.randomUUID();
+    await db.run(
+      `INSERT INTO news_articles (id, external_id, title, article_url, summary, status, fetched_at)
+       VALUES (?, ?, 'Multi-Account Matrix Story', 'https://newsplus.ink/article/matrix-1', 'Summary', 'new', ?)`,
+      [articleId, `matrix-${articleId}`, nowIso],
+    );
+
+    const distAll = await httpCall(`/api/articles/${articleId}/distribute`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        accountIds: [ig1.id, ig2Id, yt1.id, yt2Id, tt1.id, tt2Id],
+        useAi: false,
+        mediaUrls: [`/api/uploads/${keptJpg}`],
+      },
+    });
+    assert.equal(distAll.status, 201);
+    const createdAll = distAll.json?.['results'] as Array<{
+      postId: string;
+      platform: string;
+      accountId: string;
+      duplicate: boolean;
+    }>;
+    assert.equal(createdAll.length, 6);
+    assert.equal(createdAll.every((r) => !r.duplicate && Boolean(r.postId)), true);
+
+    // Attach keptJpg to IG posts and keptVid to YT/TT posts, approve all, and test cancel + recreate
+    const igFirstPostId = createdAll.find((c) => c.accountId === ig1.id)!.postId;
+    const cancelRes = await httpCall(`/api/posts/${igFirstPostId}/cancel`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(cancelRes.status, 200);
+
+    // Cancelling allows recreating a new post for the exact same (articleId, ig1.id)
+    const recreateRes = await httpCall('/api/posts', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {
+        platform: 'instagram',
+        accountId: ig1.id,
+        articleId,
+        articleUrl: 'https://newsplus.ink/article/matrix-1',
+        title: 'Recreated IG Post',
+        content: 'Recreated after cancel',
+        mediaUrls: [`/api/uploads/${keptJpg}`],
+        mediaItems: [{ url: `/api/uploads/${keptJpg}`, kind: 'image', mimeType: 'image/jpeg' }],
+      },
+    });
+    assert.equal(recreateRes.status, 201);
+    const recreatedIg1Id = String((recreateRes.json?.['post'] as Record<string, unknown>)['id']);
+
+    // Run cleanupUnusedUploads now: orphanFile MUST be deleted, keptJpg (referenced by live posts) MUST stay!
+    const cleanupRes = await cleanupUnusedUploads({ minAgeMs: 60_000 });
+    assert.equal(cleanupRes.deleted.includes(orphanFile), true);
+    assert.equal(fs.existsSync(orphanPath), false);
+    assert.equal(fs.existsSync(path.join(getUploadsDir(), keptJpg)), true);
+
+    // Approve recreated IG1 + IG2 and simulate IG1 failing while IG2 succeeds independently
+    const ig2PostId = createdAll.find((c) => c.accountId === ig2Id)!.postId;
+    await db.run(
+      `UPDATE posts SET media_urls_json = ?, media_items_json = ?, status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [
+        JSON.stringify([`/api/uploads/${keptJpg}`]),
+        JSON.stringify([{ url: `/api/uploads/${keptJpg}`, kind: 'image', mimeType: 'image/jpeg' }]),
+        nowIso,
+        ig2PostId,
+      ],
+    );
+    await db.run(
+      `UPDATE posts SET status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [nowIso, recreatedIg1Id],
+    );
+    // Reference keptVid on a YT post for exponential backoff retry test
+    const yt2PostId = createdAll.find((c) => c.accountId === yt2Id)!.postId;
+    await db.run(
+      `UPDATE posts SET media_urls_json = ?, media_items_json = ?, status = 'approved', approved_by = 'reberoedu@gmail.com', approved_at = ? WHERE id = ?`,
+      [
+        JSON.stringify([`/api/uploads/${keptVid}`]),
+        JSON.stringify([{ url: `/api/uploads/${keptVid}`, kind: 'video', mimeType: 'video/mp4' }]),
+        nowIso,
+        yt2PostId,
+      ],
+    );
+
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      // Fail IG1 container creation permanently, succeed IG2 container & publish
+      if (url.includes('/ig_biz_2/media_publish')) {
+        return new Response(JSON.stringify({ id: 'ig_pub_2_ok' }), { status: 200 });
+      }
+      if (url.includes('/ig_cont_2')) {
+        return new Response(JSON.stringify({ status_code: 'FINISHED' }), { status: 200 });
+      }
+      if (url.includes('/ig_biz_2/media')) {
+        return new Response(JSON.stringify({ id: 'ig_cont_2' }), { status: 200 });
+      }
+      if (url.includes('/media') && !url.includes('ig_biz_2')) {
+        return new Response(
+          JSON.stringify({ error: { message: 'IG Account 1 permission error', code: 10 } }),
+          { status: 403 },
+        );
+      }
+      // Return HTTP 429 rate-limit on YouTube upload initiation to verify exponential backoff scheduling
+      if (url.startsWith('https://www.googleapis.com/upload/youtube/v3/videos')) {
+        return new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
+          status: 429,
+          headers: { 'Retry-After': '120' },
+        });
+      }
+      return realFetch(input as RequestInfo, init);
+    }) as typeof fetch;
+
+    const failIg1 = await executePublishPost(recreatedIg1Id, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(failIg1.ok, false);
+
+    // IG2 still publishes cleanly — failure on IG1 did NOT cancel or affect IG2
+    const okIg2 = await executePublishPost(ig2PostId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(okIg2.ok, true);
+    assert.equal(okIg2.platformPostId, 'ig_pub_2_ok');
+
+    // Transient 429 on YT2 schedules automatic backoff retry ('scheduled', retry_count = 1, cleared lock)
+    const retryYt2 = await executePublishPost(yt2PostId, {
+      id: adminRow.id,
+      email: 'reberoedu@gmail.com',
+    });
+    assert.equal(retryYt2.ok, false);
+    assert.match(retryYt2.error || '', /retry #1 scheduled/i);
+    const yt2After = await db.get<{ status: string; retry_count: number; publish_lock_token: string }>(
+      'SELECT status, retry_count, publish_lock_token FROM posts WHERE id = ?',
+      [yt2PostId],
+    );
+    assert.equal(yt2After?.status, 'scheduled');
+    assert.equal(Number(yt2After?.retry_count), 1);
+    assert.equal(yt2After?.publish_lock_token, '');
+  } finally {
+    globalThis.fetch = originalFetch;
+    const uploadsDir = getUploadsDir();
+    if (keptJpg) fs.rmSync(path.join(uploadsDir, keptJpg), { force: true });
+    if (keptVid) fs.rmSync(path.join(uploadsDir, keptVid), { force: true });
+    if (orphanFile) fs.rmSync(path.join(uploadsDir, orphanFile), { force: true });
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

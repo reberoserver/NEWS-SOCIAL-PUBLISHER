@@ -36,6 +36,113 @@ export function getUploadsDir(): string {
   return UPLOADS_DIR;
 }
 
+export function validateMediaMagicBytes(
+  buffer: Buffer,
+  expectedExt: '.jpg' | '.png' | '.gif' | '.webp' | '.mp4' | '.mov' | '.webm',
+): boolean {
+  if (!buffer || buffer.byteLength < 4) return false;
+  switch (expectedExt) {
+    case '.jpg':
+      return buffer.byteLength >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    case '.png':
+      return (
+        buffer.byteLength >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+      );
+    case '.gif': {
+      if (buffer.byteLength < 6) return false;
+      const sig = buffer.subarray(0, 6).toString('ascii');
+      return sig === 'GIF87a' || sig === 'GIF89a';
+    }
+    case '.webp':
+      return (
+        buffer.byteLength >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    case '.mp4':
+      return buffer.byteLength >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+    case '.mov': {
+      if (buffer.byteLength < 8) return false;
+      const box = buffer.subarray(4, 8).toString('ascii');
+      return box === 'ftyp' || box === 'moov' || box === 'wide' || box === 'mdat' || box === 'free';
+    }
+    case '.webm':
+      return (
+        buffer.byteLength >= 4 &&
+        buffer[0] === 0x1a &&
+        buffer[1] === 0x45 &&
+        buffer[2] === 0xdf &&
+        buffer[3] === 0xa3
+      );
+    default:
+      return false;
+  }
+}
+
+export async function cleanupUnusedUploads(options: { minAgeMs?: number } = {}): Promise<{
+  scanned: number;
+  deleted: string[];
+}> {
+  const minAgeMs = Math.max(options.minAgeMs ?? 24 * 60 * 60 * 1000, 0);
+  const uploadsDir = getUploadsDir();
+  const entries = fs.readdirSync(uploadsDir, { withFileTypes: true });
+  const files = entries.filter((e) => e.isFile()).map((e) => e.name);
+  if (files.length === 0) return { scanned: 0, deleted: [] };
+
+  const db = await getDb();
+  const rows = await db.query<{ media_urls_json: string; media_items_json: string | null }>(
+    `SELECT media_urls_json, media_items_json FROM posts WHERE status <> 'cancelled'`,
+  );
+
+  const referenced = new Set<string>();
+  const recordUrl = (u: string) => {
+    if (typeof u === 'string' && u.startsWith('/api/uploads/')) {
+      const base = u.slice('/api/uploads/'.length);
+      if (/^[a-zA-Z0-9._-]+$/.test(base)) referenced.add(base);
+    }
+  };
+  for (const row of rows) {
+    try {
+      const urls = JSON.parse(row.media_urls_json || '[]') as string[];
+      if (Array.isArray(urls)) urls.forEach(recordUrl);
+    } catch {
+      // Ignore malformed JSON row
+    }
+    try {
+      const items = JSON.parse(row.media_items_json || '[]') as Array<{ url?: string }>;
+      if (Array.isArray(items)) items.forEach((it) => it?.url && recordUrl(it.url));
+    } catch {
+      // Ignore malformed JSON row
+    }
+  }
+
+  const cutoffMs = Date.now() - minAgeMs;
+  const deleted: string[] = [];
+  for (const file of files) {
+    if (referenced.has(file)) continue;
+    const resolved = path.resolve(uploadsDir, file);
+    if (!resolved.startsWith(uploadsDir + path.sep)) continue;
+    try {
+      const stat = fs.statSync(resolved);
+      if (stat.mtimeMs <= cutoffMs) {
+        fs.unlinkSync(resolved);
+        deleted.push(file);
+      }
+    } catch {
+      // Ignore concurrent deletion
+    }
+  }
+  return { scanned: files.length, deleted };
+}
+
 export async function loadAppSettings(): Promise<AppSettingsMap> {
   const db = await getDb();
   const rows = await db.query<{ key: string; value: string }>('SELECT key, value FROM app_settings');
@@ -552,6 +659,54 @@ export async function executePublishPost(
     const rawMessage = err instanceof Error ? err.message : `Unknown ${spec.label} publishing error`;
     const isPlatformErr = err instanceof PlatformApiError;
     const isUncertainOutcome = !isPlatformErr || err.isUncertain;
+    const canAutoRetry =
+      isPlatformErr && !err.isPermanent && !err.isUncertain && Number(post.retry_count || 0) < 3;
+
+    if (canAutoRetry) {
+      const nextAttempt = Number(post.retry_count || 0) + 1;
+      const delaySec = Math.min(
+        900,
+        Math.max(30, err.retryAfterSec ?? 60 * Math.pow(2, nextAttempt - 1)),
+      );
+      const retryAt = new Date(Date.now() + delaySec * 1000).toISOString();
+      const scheduledRes = await db.run(
+        `UPDATE posts
+         SET status = 'scheduled',
+             scheduled_at = ?,
+             retry_count = ?,
+             error_message = ?,
+             publish_lock_token = '',
+             publish_lock_owner = '',
+             publish_lock_heartbeat_at = NULL,
+             publish_lock_expires_at = NULL,
+             updated_at = ?
+         WHERE id = ? AND status = 'publishing' AND publish_lock_token = ?`,
+        [
+          retryAt,
+          nextAttempt,
+          `Rate limited/transient ${spec.label} response (${rawMessage}). Retry #${nextAttempt} scheduled for ${retryAt}.`,
+          new Date().toISOString(),
+          post.id,
+          lockToken,
+        ],
+      );
+      if (scheduledRes.changes === 1) {
+        await recordAuditLog({
+          actorId: actor.id,
+          actorEmail: actor.email,
+          action: 'post.retry_scheduled',
+          resourceType: 'post',
+          resourceId: post.id,
+          details: `Scheduled retry #${nextAttempt} at ${retryAt} after transient error: ${rawMessage}`,
+        });
+        return {
+          ok: false,
+          postId: post.id,
+          error: `Transient ${spec.label} error; retry #${nextAttempt} scheduled in ${delaySec}s.`,
+        };
+      }
+    }
+
     const message = isUncertainOutcome
       ? `Uncertain ${spec.label} API outcome (${rawMessage}). Automatic retry is disabled; verify on ${spec.label} before retrying manually.`
       : rawMessage;

@@ -336,20 +336,22 @@ export async function runMigrations(db: DbClient): Promise<void> {
       }
       await db.transaction(async (tx) => {
         await tx.exec(sql);
+        if (needsForeignKeyOff) {
+          const fkViolations = await tx.query<Record<string, unknown>>('PRAGMA foreign_key_check;');
+          if (fkViolations.length > 0) {
+            throw new Error(
+              `Foreign key integrity check failed after ${file}: ${JSON.stringify(fkViolations.slice(0, 5))}`,
+            );
+          }
+        }
         await tx.run('INSERT INTO schema_migrations (version) VALUES (?)', [file]);
       });
-      if (needsForeignKeyOff) {
-        const fkViolations = await db.query<Record<string, unknown>>('PRAGMA foreign_key_check;');
-        await db.exec('PRAGMA foreign_keys = ON;');
-        if (fkViolations.length > 0) {
-          throw new Error(`Foreign key integrity check failed after ${file}`);
-        }
-      }
     } catch (err) {
+      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
       if (needsForeignKeyOff) {
         await db.exec('PRAGMA foreign_keys = ON;').catch(() => {});
       }
-      throw new Error(`Migration ${file} failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
