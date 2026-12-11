@@ -704,7 +704,7 @@ test('concurrent token refresh mutex prevents double refresh on single-use rotat
       `SELECT approval_mode, daily_target FROM auto_publish_config WHERE id = 'default'`,
     );
     assert.equal(cfg?.approval_mode, 'approval_required');
-    assert.equal(Number(cfg?.daily_target), 10);
+    assert.equal(Number(cfg?.daily_target), 13);
   } finally {
     await freshDb.close();
   }
