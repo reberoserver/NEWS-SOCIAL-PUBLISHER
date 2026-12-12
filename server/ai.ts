@@ -1,5 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getPlatformSpec } from '../shared/platforms.ts';
+import { normalizeHashtags } from './rules.ts';
 import type { SocialPlatform } from '../shared/types.ts';
 import { getEffectiveGeminiApiKey } from './runtimeConfig.ts';
 
@@ -26,7 +27,7 @@ function getAiClient(overrideApiKey?: string): GoogleGenAI {
 function getPlatformPromptGuidelines(platform: SocialPlatform): string {
   switch (platform) {
     case 'linkedin':
-      return 'LinkedIn: executive analytical commentary (600–1,400 chars), crisp hook, short paragraphs, 3–5 professional hashtags, include full canonical URL if provided.';
+      return 'LinkedIn: executive analytical commentary (600–1,400 chars), crisp factual hook, short readable paragraphs, and 4–10 highly relevant professional hashtags (never exceed 10; avoid generic or repetitive tags). Include the full canonical News+ URL if provided. Keep the headline compelling but accurate; do not use clickbait.';
     case 'facebook':
       return 'Facebook Page: conversational newsroom summary (200–650 chars) inviting thoughtful discussion, 2–3 hashtags, include the article URL cleanly.';
     case 'instagram':
@@ -141,7 +142,7 @@ export async function generatePlatformDraftFromArticle(input: {
   return {
     title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
     content: parsed.content.trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
+    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, spec.maxHashtags),
   };
 }
 
@@ -153,9 +154,9 @@ export async function generateLinkedInDraftFromArticle(input: {
   region?: string;
   publisherName?: string;
   tone?: string;
-}): Promise<{ content: string; hashtags: string[] }> {
+}): Promise<{ title: string; content: string; hashtags: string[] }> {
   const res = await generatePlatformDraftFromArticle({ ...input, platform: 'linkedin' });
-  return { content: res.content, hashtags: res.hashtags };
+  return { title: res.title, content: res.content, hashtags: res.hashtags };
 }
 
 export async function generateMultiPlatformArticleDrafts(input: {
@@ -231,7 +232,7 @@ export async function generateMultiPlatformArticleDrafts(input: {
       out[p] = {
         title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
         content: item.content.trim(),
-        hashtags: Array.isArray(item.hashtags) ? item.hashtags : [],
+        hashtags: normalizeHashtags(Array.isArray(item.hashtags) ? item.hashtags : []).slice(0, spec.maxHashtags),
       };
     }
   }
