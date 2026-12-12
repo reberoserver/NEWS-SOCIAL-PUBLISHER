@@ -173,6 +173,19 @@ export const linkedinAdapter: PlatformAdapter = {
         altText: m.altText || input.title || 'LinkedIn image attachment',
       }));
 
+    // News+ article featured images should be uploaded as the main feed media,
+    // not only attached as the small thumbnail on a LinkedIn article link card.
+    // Explicitly attached images retain priority; if the article image is unavailable,
+    // the existing article-link card remains the fallback.
+    const articleImage = input.articleThumbnail
+      ? [{
+          buffer: input.articleThumbnail.buffer,
+          mimeType: input.articleThumbnail.mimeType || 'image/jpeg',
+          altText: input.articleTitle || input.title || 'News+ article image',
+        }]
+      : [];
+    const publishImages = images.length > 0 ? images : articleImage;
+
     if (requestedImages.length > 0 && images.length === 0 && videos.length === 0 && !input.articleUrl) {
       throw new PlatformApiError(
         'linkedin',
@@ -236,9 +249,9 @@ export const linkedinAdapter: PlatformAdapter = {
         accessToken: input.accessToken,
         personId: input.account.platformAccountId,
         commentary: input.formattedText,
-        images: images.length > 0 ? images : undefined,
+        images: publishImages.length > 0 ? publishImages : undefined,
         article:
-          images.length === 0 && input.articleUrl
+          publishImages.length === 0 && input.articleUrl
             ? {
                 source: input.articleUrl,
                 title: input.articleTitle || input.title || 'News+ Story',
