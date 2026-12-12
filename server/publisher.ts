@@ -660,6 +660,32 @@ export async function executePublishPost(
       }
     }
 
+    // For LinkedIn News+ article posts, prefer a native image post over a link-preview card.
+    // Keep explicitly attached media first; only use the article's featured image when no image
+    // or video has already been attached. If fetching the featured image fails, retain the
+    // existing article-thumbnail fallback so the post can still publish as a link post.
+    if (
+      platform === 'linkedin' &&
+      !mediaPayloads.some((item) => item.kind === 'image' || item.kind === 'video') &&
+      post.article_url &&
+      post.article_image_url
+    ) {
+      const fetchedArticleImage = await fetchExternalMediaBuffer(
+        post.article_image_url,
+        8 * 1024 * 1024,
+      );
+      if (fetchedArticleImage && fetchedArticleImage.mimeType.startsWith('image/')) {
+        mediaPayloads.push({
+          url: post.article_image_url,
+          kind: 'image',
+          mimeType: fetchedArticleImage.mimeType,
+          buffer: fetchedArticleImage.buffer,
+          publicFetchUrl: post.article_image_url,
+          altText: post.article_title || post.title || 'News+ article image',
+        });
+      }
+    }
+
     let articleThumbnail: { buffer: Buffer; mimeType: string } | undefined;
     if (mediaPayloads.length === 0 && post.article_url && post.article_image_url) {
       const fetchedThumb = await fetchExternalMediaBuffer(post.article_image_url, 8 * 1024 * 1024);
