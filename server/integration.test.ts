@@ -442,10 +442,12 @@ test('end-to-end DB + LinkedIn API mock publishing: approval gate, text post, ar
   });
   assert.equal(articlePubRes.ok, true);
   const lastArticleContent = capturedBodies[capturedBodies.length - 1]['content'] as {
-    article?: { source: string; thumbnail?: string };
+    media?: { id: string; altText?: string };
+    article?: unknown;
   };
-  assert.equal(lastArticleContent.article?.source, 'https://newsplus.ink/article/art-kigali-01');
-  assert.equal(lastArticleContent.article?.thumbnail, 'urn:li:image:thumb-001');
+  assert.equal(lastArticleContent.media?.id, 'urn:li:image:thumb-001');
+  assert.match(lastArticleContent.media?.altText || '', /Kigali Innovation Hub Expands/);
+  assert.equal(lastArticleContent.article, undefined);
 
   // 6. Multi-image local upload post via mocked LinkedIn /rest/images + multiImage payload
   const uploadsDir = getUploadsDir();
