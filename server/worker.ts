@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import type { WorkerTelemetrySnapshot } from '../shared/types.ts';
-import { appCache } from './cache.ts';
+import { CACHE_KEYS, appCache } from './cache.ts';
 import { closeDb, getDb } from './db.ts';
 import { runDailyHousekeepingIfDue } from './housekeeping.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
@@ -335,6 +335,12 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
       await runDailyHousekeepingIfDue({ now });
     } catch (hkErr) {
       console.warn('Daily housekeeping check skipped:', hkErr instanceof Error ? hkErr.message : hkErr);
+    }
+
+    if (recoveredLocks > 0 || expiredCatchup > 0 || processed > 0) {
+      appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+      appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+      appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
     }
 
     appCache.pruneExpired(nowMs);

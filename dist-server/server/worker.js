@@ -4215,7 +4215,8 @@ async function generatePlatformDraftFromArticle(params) {
     region: params.region,
     maxTags: params.platform === "instagram" ? 7 : 5
   });
-  const dateLabel = params.publishedAt ? new Date(params.publishedAt).toISOString().slice(0, 10) : "";
+  const parsedPubDate = params.publishedAt ? new Date(params.publishedAt) : null;
+  const dateLabel = parsedPubDate && !Number.isNaN(parsedPubDate.getTime()) ? parsedPubDate.toISOString().slice(0, 10) : "";
   const headlineLine = lead ? `${lead} ${title}` : title;
   const trimmedTitle = headlineLine.slice(0, spec.maxTitleLength);
   if (params.platform === "instagram") {
@@ -4472,7 +4473,8 @@ async function syncNewsPlusArticles(limit = 25, overrideFeeds) {
     const category = (raw.category || "News").trim();
     const region = (raw.region || "Global").trim();
     const publisherName = (raw.mainPublisher?.name || "News+").trim();
-    const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+    const parsedPub = raw.publishedAt ? new Date(raw.publishedAt) : null;
+    const publishedAt = parsedPub && !Number.isNaN(parsedPub.getTime()) ? parsedPub.toISOString() : (/* @__PURE__ */ new Date()).toISOString();
     const outcome = await upsertClassifiedArticle(db, {
       externalId: raw.id,
       title: cleanTitle,
@@ -5066,6 +5068,8 @@ async function syncAutoPublishSlotForPost(postId) {
       postId
     ]
   );
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 }
 async function planForSingleDate(params) {
   const {
@@ -5664,6 +5668,9 @@ async function planDailyAutoPublish(options = {}) {
       details: `Planned ${primaryResult.plannedSlots} slots (${primaryResult.createdPosts} posts, ${primaryResult.skippedSlots} skipped slots, ${primaryResult.skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`
     });
   }
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
   return primaryResult;
 }
 
@@ -7461,6 +7468,11 @@ async function runWorkerTick(options = {}) {
       await runDailyHousekeepingIfDue({ now });
     } catch (hkErr) {
       console.warn("Daily housekeeping check skipped:", hkErr instanceof Error ? hkErr.message : hkErr);
+    }
+    if (recoveredLocks > 0 || expiredCatchup > 0 || processed > 0) {
+      appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+      appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+      appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
     }
     appCache.pruneExpired(nowMs);
   } catch (err) {

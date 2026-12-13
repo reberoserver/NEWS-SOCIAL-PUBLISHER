@@ -187,9 +187,11 @@ export async function generatePlatformDraftFromArticle(params: {
     maxTags: params.platform === 'instagram' ? 7 : 5,
   });
 
-  const dateLabel = params.publishedAt
-    ? new Date(params.publishedAt).toISOString().slice(0, 10)
-    : '';
+  const parsedPubDate = params.publishedAt ? new Date(params.publishedAt) : null;
+  const dateLabel =
+    parsedPubDate && !Number.isNaN(parsedPubDate.getTime())
+      ? parsedPubDate.toISOString().slice(0, 10)
+      : '';
   const headlineLine = lead ? `${lead} ${title}` : title;
   const trimmedTitle = headlineLine.slice(0, spec.maxTitleLength);
 

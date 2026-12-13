@@ -1341,7 +1341,8 @@ async function generatePlatformDraftFromArticle(params) {
     region: params.region,
     maxTags: params.platform === "instagram" ? 7 : 5
   });
-  const dateLabel = params.publishedAt ? new Date(params.publishedAt).toISOString().slice(0, 10) : "";
+  const parsedPubDate = params.publishedAt ? new Date(params.publishedAt) : null;
+  const dateLabel = parsedPubDate && !Number.isNaN(parsedPubDate.getTime()) ? parsedPubDate.toISOString().slice(0, 10) : "";
   const headlineLine = lead ? `${lead} ${title}` : title;
   const trimmedTitle = headlineLine.slice(0, spec.maxTitleLength);
   if (params.platform === "instagram") {
@@ -5334,7 +5335,8 @@ async function syncNewsPlusArticles(limit = 25, overrideFeeds) {
     const category = (raw.category || "News").trim();
     const region = (raw.region || "Global").trim();
     const publisherName = (raw.mainPublisher?.name || "News+").trim();
-    const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+    const parsedPub = raw.publishedAt ? new Date(raw.publishedAt) : null;
+    const publishedAt = parsedPub && !Number.isNaN(parsedPub.getTime()) ? parsedPub.toISOString() : (/* @__PURE__ */ new Date()).toISOString();
     const outcome = await upsertClassifiedArticle(db, {
       externalId: raw.id,
       title: cleanTitle,
@@ -6194,6 +6196,9 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
     details: `enabled=${nextEnabled}, paused=${nextPaused}, interval=${nextInterval}m, target=${nextDailyTarget}, rwandaMin=${nextRwandaShare}%, tz=${nextTimezone}, mode=${nextApprovalMode}, accounts=${nextSelectedAccountIds.length}`,
     ipAddress
   });
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
   return getAutoPublishConfig();
 }
 async function pauseAutoScheduler(actor, ipAddress = "") {
@@ -6245,6 +6250,8 @@ async function syncAutoPublishSlotForPost(postId) {
       postId
     ]
   );
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 }
 async function planForSingleDate(params) {
   const {
@@ -6843,6 +6850,9 @@ async function planDailyAutoPublish(options = {}) {
       details: `Planned ${primaryResult.plannedSlots} slots (${primaryResult.createdPosts} posts, ${primaryResult.skippedSlots} skipped slots, ${primaryResult.skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`
     });
   }
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
   return primaryResult;
 }
 async function getAutoPublishDashboardStatus(scheduleDateOverride, referenceDate) {
@@ -6960,6 +6970,7 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride, referenceDate
      FROM posts
      WHERE auto_scheduled = ?
        AND status IN ('scheduled', 'pending_approval')
+       AND archived_at IS NULL
        AND is_paused = ?
        AND scheduled_at IS NOT NULL
      ORDER BY scheduled_at ASC
@@ -6971,6 +6982,7 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride, referenceDate
     `SELECT COUNT(*) as cnt
      FROM posts
      WHERE auto_scheduled = ?
+       AND archived_at IS NULL
        AND status IN ('scheduled', 'pending_approval')`,
     [true]
   );
@@ -9812,6 +9824,11 @@ async function runWorkerTick(options = {}) {
     } catch (hkErr) {
       console.warn("Daily housekeeping check skipped:", hkErr instanceof Error ? hkErr.message : hkErr);
     }
+    if (recoveredLocks > 0 || expiredCatchup > 0 || processed > 0) {
+      appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+      appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+      appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
+    }
     appCache.pruneExpired(nowMs);
   } catch (err) {
     tickFinalStatus = "error";
@@ -11329,7 +11346,7 @@ async function createApp() {
       `SELECT p.*, sa.display_name as account_name
        FROM posts p
        LEFT JOIN social_accounts sa ON sa.id = p.account_id
-       WHERE p.status = 'scheduled'
+       WHERE p.status = 'scheduled' AND p.archived_at IS NULL
        ORDER BY p.scheduled_at ASC LIMIT 8`
     );
     const historyTotals = await db.query(
@@ -11523,7 +11540,8 @@ async function createApp() {
              FROM posts p
              LEFT JOIN social_accounts sa ON sa.id = p.account_id
              WHERE p.article_id IN (${articleIds.map(() => "?").join(",")})
-               AND p.status <> 'cancelled'`,
+               AND p.status <> 'cancelled'
+               AND p.archived_at IS NULL`,
       articleIds
     ) : [];
     const linksByArticle = /* @__PURE__ */ new Map();
@@ -12218,6 +12236,7 @@ async function createApp() {
       resourceId: postId,
       ipAddress: getClientIp(req)
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
   app.post("/api/posts/:id/approve", requireAuth("approve_post"), async (req, res) => {
@@ -12273,6 +12292,7 @@ async function createApp() {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId]
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated) });
   });
   app.post("/api/posts/:id/reject", requireAuth("approve_post"), async (req, res) => {
@@ -12294,6 +12314,7 @@ async function createApp() {
       resourceId: postId,
       ipAddress: getClientIp(req)
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
   app.post("/api/posts/:id/schedule", requireAuth("schedule_post"), async (req, res) => {
@@ -12365,6 +12386,7 @@ async function createApp() {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId]
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated) });
   });
   app.post("/api/posts/:id/pause", requireAuth("schedule_post"), async (req, res) => {
@@ -12399,6 +12421,7 @@ async function createApp() {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId]
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated) });
   });
   app.post("/api/posts/:id/resume", requireAuth("schedule_post"), async (req, res) => {
@@ -12433,6 +12456,7 @@ async function createApp() {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId]
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated) });
   });
   app.post("/api/posts/:id/cancel", requireAuth("schedule_post"), async (req, res) => {
@@ -12452,6 +12476,7 @@ async function createApp() {
       resourceId: postId,
       ipAddress: getClientIp(req)
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
   app.post("/api/posts/:id/publish", requireAuth("publish_post"), async (req, res) => {
@@ -12465,6 +12490,7 @@ async function createApp() {
       id: req.authUser.id,
       email: req.authUser.email
     });
+    invalidateWorkspaceCaches();
     if (!result.ok) {
       res.status(400).json(result);
       return;

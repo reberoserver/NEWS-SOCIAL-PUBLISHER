@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after, before } from 'node:test';
 import { createApp } from '../server.ts';
-import { generateMultiPlatformArticleDrafts, transformPostContent } from './ai.ts';
+import {
+  generateMultiPlatformArticleDrafts,
+  generatePlatformDraftFromArticle,
+  transformPostContent,
+} from './ai.ts';
 import { AppCache, CACHE_KEYS, appCache } from './cache.ts';
 import { closeDb, getDb } from './db.ts';
 import {
@@ -26,7 +30,7 @@ import {
   runHousekeepingNow,
   updateHousekeepingConfig,
 } from './housekeeping.ts';
-import { createDraftFromNewsArticle } from './newsplus.ts';
+import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { cleanupUnusedUploads, getUploadsDir } from './publisher.ts';
 import { acquireWorkerLock, releaseWorkerLock } from './scheduler.ts';
 import {
@@ -858,6 +862,64 @@ test('System Health, Housekeeping API, Pagination, and Bounded Cache HTTP integr
     });
     assert.equal(createdPost.status, 201);
     assert.equal(appCache.get(CACHE_KEYS.DASHBOARD_SUMMARY), undefined);
+
+    const createdPostId = String((createdPost.json?.['post'] as Record<string, unknown>)['id']);
+    await httpCall('/api/dashboard', { cookie: adminCookie });
+    assert.ok(appCache.get(CACHE_KEYS.DASHBOARD_SUMMARY));
+    const approvedRes = await httpCall(`/api/posts/${createdPostId}/approve`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(approvedRes.status, 200);
+    assert.equal(appCache.get(CACHE_KEYS.DASHBOARD_SUMMARY), undefined);
+
+    await httpCall('/api/dashboard', { cookie: adminCookie });
+    assert.ok(appCache.get(CACHE_KEYS.DASHBOARD_SUMMARY));
+    const pausedRes = await httpCall(`/api/posts/${createdPostId}/pause`, {
+      method: 'POST',
+      cookie: adminCookie,
+      body: {},
+    });
+    assert.equal(pausedRes.status, 200);
+    assert.equal(appCache.get(CACHE_KEYS.DASHBOARD_SUMMARY), undefined);
+
+    // Malformed upstream publishedAt must not crash offline drafting or News+ sync
+    const safeDraft = await generatePlatformDraftFromArticle({
+      platform: 'linkedin',
+      title: 'Kigali Innovation City Expands Tech Hub',
+      summary: 'New research facilities open in Kigali this quarter.',
+      articleUrl: 'https://newsplus.ink/article/malformed-date-test',
+      publishedAt: 'not-a-valid-date',
+    });
+    assert.ok(safeDraft.title.includes('Kigali Innovation City'));
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          articles: [
+            {
+              id: 'malformed-pubdate-1',
+              title: 'Rwanda Fintech Exports Reach New Milestone',
+              summaryShort: 'Kigali-based fintech startups expand across East Africa.',
+              featuredImage: 'https://newsplus.ink/images/fintech.jpg',
+              category: 'Business',
+              region: 'Rwanda',
+              mainPublisher: { name: 'News+' },
+              publishedAt: 'invalid-upstream-date-value',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+    try {
+      const syncOutcome = await syncNewsPlusArticles(5, []);
+      assert.equal(syncOutcome.fetched, 1);
+      assert.equal(syncOutcome.inserted + syncOutcome.updated, 1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   } finally {
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));

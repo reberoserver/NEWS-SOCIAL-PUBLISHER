@@ -1093,7 +1093,7 @@ export async function createApp(): Promise<express.Express> {
       `SELECT p.*, sa.display_name as account_name
        FROM posts p
        LEFT JOIN social_accounts sa ON sa.id = p.account_id
-       WHERE p.status = 'scheduled'
+       WHERE p.status = 'scheduled' AND p.archived_at IS NULL
        ORDER BY p.scheduled_at ASC LIMIT 8`,
     );
 
@@ -1352,7 +1352,8 @@ export async function createApp(): Promise<express.Express> {
              FROM posts p
              LEFT JOIN social_accounts sa ON sa.id = p.account_id
              WHERE p.article_id IN (${articleIds.map(() => '?').join(',')})
-               AND p.status <> 'cancelled'`,
+               AND p.status <> 'cancelled'
+               AND p.archived_at IS NULL`,
             articleIds,
           )
         : [];
@@ -2230,6 +2231,7 @@ export async function createApp(): Promise<express.Express> {
       resourceId: postId,
       ipAddress: getClientIp(req),
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
 
@@ -2286,6 +2288,7 @@ export async function createApp(): Promise<express.Express> {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated!) });
   });
 
@@ -2307,6 +2310,7 @@ export async function createApp(): Promise<express.Express> {
       resourceId: postId,
       ipAddress: getClientIp(req),
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
 
@@ -2380,6 +2384,7 @@ export async function createApp(): Promise<express.Express> {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated!) });
   });
 
@@ -2414,6 +2419,7 @@ export async function createApp(): Promise<express.Express> {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated!) });
   });
 
@@ -2448,6 +2454,7 @@ export async function createApp(): Promise<express.Express> {
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
     );
+    invalidateWorkspaceCaches();
     res.json({ post: mapPostRow(updated!) });
   });
 
@@ -2467,6 +2474,7 @@ export async function createApp(): Promise<express.Express> {
       resourceId: postId,
       ipAddress: getClientIp(req),
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
 
@@ -2481,6 +2489,7 @@ export async function createApp(): Promise<express.Express> {
       id: req.authUser!.id,
       email: req.authUser!.email,
     });
+    invalidateWorkspaceCaches();
     if (!result.ok) {
       res.status(400).json(result);
       return;

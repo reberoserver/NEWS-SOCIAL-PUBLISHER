@@ -280,7 +280,11 @@ export async function syncNewsPlusArticles(
     const category = (raw.category || 'News').trim();
     const region = (raw.region || 'Global').trim();
     const publisherName = (raw.mainPublisher?.name || 'News+').trim();
-    const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : new Date().toISOString();
+    const parsedPub = raw.publishedAt ? new Date(raw.publishedAt) : null;
+    const publishedAt =
+      parsedPub && !Number.isNaN(parsedPub.getTime())
+        ? parsedPub.toISOString()
+        : new Date().toISOString();
 
     const outcome = await upsertClassifiedArticle(db, {
       externalId: raw.id,

@@ -28,6 +28,7 @@ import {
   zonedLocalToUtcIso,
 } from '../src/utils/timezone.ts';
 import { generateMultiPlatformArticleDrafts } from './ai.ts';
+import { CACHE_KEYS, appCache } from './cache.ts';
 import { getDb, type DbClient } from './db.ts';
 import {
   DEFAULT_EDITORIAL_WEIGHTS,
@@ -692,6 +693,10 @@ export async function updateAutoPublishConfig(
     ipAddress,
   });
 
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
+
   return getAutoPublishConfig();
 }
 
@@ -763,6 +768,8 @@ export async function syncAutoPublishSlotForPost(postId: string): Promise<void> 
       postId,
     ],
   );
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 }
 
 export interface PlanDailyOptions {
@@ -1530,6 +1537,10 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
     });
   }
 
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
+
   return primaryResult;
 }
 
@@ -1666,6 +1677,7 @@ export async function getAutoPublishDashboardStatus(
      FROM posts
      WHERE auto_scheduled = ?
        AND status IN ('scheduled', 'pending_approval')
+       AND archived_at IS NULL
        AND is_paused = ?
        AND scheduled_at IS NOT NULL
      ORDER BY scheduled_at ASC
@@ -1681,6 +1693,7 @@ export async function getAutoPublishDashboardStatus(
     `SELECT COUNT(*) as cnt
      FROM posts
      WHERE auto_scheduled = ?
+       AND archived_at IS NULL
        AND status IN ('scheduled', 'pending_approval')`,
     [true],
   );
