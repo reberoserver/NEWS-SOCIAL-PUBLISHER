@@ -205,6 +205,288 @@ function getPlatformSpec(platform) {
 // server/ai.ts
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
+// server/rules.ts
+var ROLE_PERMISSIONS = {
+  viewer: /* @__PURE__ */ new Set(["view_workspace"]),
+  editor: /* @__PURE__ */ new Set([
+    "view_workspace",
+    "create_post",
+    "edit_post",
+    "use_ai",
+    "sync_articles",
+    "schedule_post"
+  ]),
+  admin: /* @__PURE__ */ new Set([
+    "view_workspace",
+    "create_post",
+    "edit_post",
+    "delete_post",
+    "use_ai",
+    "sync_articles",
+    "approve_post",
+    "schedule_post",
+    "publish_post",
+    "manage_accounts",
+    "manage_settings",
+    "manage_users",
+    "view_audit_logs"
+  ])
+};
+function canUserPerform(role, action) {
+  return ROLE_PERMISSIONS[role]?.has(action) ?? false;
+}
+function normalizeHashtag(raw) {
+  const cleaned = raw.trim().replace(/^#+/, "").replace(/[^\p{L}\p{N}_]/gu, "");
+  return cleaned ? `#${cleaned}` : "";
+}
+function normalizeHashtags(tags) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const tag of tags) {
+    const norm = normalizeHashtag(tag);
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(norm);
+    }
+  }
+  return out;
+}
+var LINKEDIN_MAX_COMMENTARY_LENGTH = 3e3;
+function buildLinkedInCommentary(content, hashtags, articleUrl) {
+  const base = content.trim();
+  const normalizedTags = normalizeHashtags(hashtags);
+  const missingTags = normalizedTags.filter(
+    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
+  );
+  const parts = [base];
+  if (articleUrl && articleUrl.trim() && !base.includes(articleUrl.trim())) {
+    parts.push(`Read full story on News+: ${articleUrl.trim()}`);
+  }
+  if (missingTags.length > 0) {
+    parts.push(missingTags.join(" "));
+  }
+  const combined = parts.filter(Boolean).join("\n\n");
+  if (combined.length <= LINKEDIN_MAX_COMMENTARY_LENGTH) {
+    return combined;
+  }
+  return `${combined.slice(0, LINKEDIN_MAX_COMMENTARY_LENGTH - 1).trimEnd()}\u2026`;
+}
+function formatPlatformContent(platform, input) {
+  if (platform === "linkedin") {
+    const text = buildLinkedInCommentary(input.content, input.hashtags, input.articleUrl);
+    return {
+      text,
+      title: (input.title || "").trim(),
+      hashtags: normalizeHashtags(input.hashtags)
+    };
+  }
+  const spec = getPlatformSpec(platform);
+  const base = input.content.trim();
+  const normalizedTags = normalizeHashtags(input.hashtags).slice(0, spec.maxHashtags);
+  const missingTags = normalizedTags.filter(
+    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
+  );
+  const parts = [base];
+  const urlTrimmed = (input.articleUrl || "").trim();
+  if ((platform === "facebook" || platform === "youtube") && urlTrimmed && !base.includes(urlTrimmed)) {
+    parts.push(`Full story on News+: ${urlTrimmed}`);
+  } else if (platform === "instagram" && urlTrimmed && !base.includes(urlTrimmed) && !base.toLowerCase().includes("newsplus.ink")) {
+    parts.push("Full coverage on News+ (newsplus.ink)");
+  }
+  if (missingTags.length > 0) {
+    parts.push(missingTags.join(" "));
+  }
+  let combined = parts.filter(Boolean).join("\n\n");
+  if (combined.length > spec.maxCaptionLength) {
+    combined = `${combined.slice(0, spec.maxCaptionLength - 1).trimEnd()}\u2026`;
+  }
+  const formattedTitle = (input.title || "").trim().slice(0, spec.maxTitleLength);
+  return {
+    text: combined,
+    title: formattedTitle,
+    hashtags: normalizedTags
+  };
+}
+function inferMediaKind(url, mimeType) {
+  if (mimeType?.startsWith("video/")) return "video";
+  const cleanUrl = url.split("?")[0].toLowerCase();
+  if (cleanUrl.endsWith(".mp4") || cleanUrl.endsWith(".mov") || cleanUrl.endsWith(".webm") || cleanUrl.endsWith(".m4v")) {
+    return "video";
+  }
+  return "image";
+}
+function normalizeMediaItems(mediaUrls, mediaItems) {
+  const byUrl = /* @__PURE__ */ new Map();
+  for (const item of mediaItems || []) {
+    if (!item?.url) continue;
+    byUrl.set(item.url, {
+      url: item.url,
+      kind: item.kind === "video" ? "video" : inferMediaKind(item.url, item.mimeType),
+      mimeType: item.mimeType,
+      fileName: item.fileName,
+      sizeBytes: item.sizeBytes
+    });
+  }
+  for (const url of mediaUrls || []) {
+    if (!url || byUrl.has(url)) continue;
+    byUrl.set(url, {
+      url,
+      kind: inferMediaKind(url)
+    });
+  }
+  return Array.from(byUrl.values());
+}
+function validatePostForPlatform(input, complianceOverride) {
+  const compliance = complianceOverride ?? input.compliance;
+  const spec = getPlatformSpec(input.platform);
+  const images = input.mediaItems.filter((m) => m.kind === "image");
+  const videos = input.mediaItems.filter((m) => m.kind === "video");
+  if (!input.content.trim()) {
+    return { ok: false, reason: "Post text / caption cannot be empty." };
+  }
+  const formatted = formatPlatformContent(input.platform, {
+    content: input.content,
+    hashtags: input.hashtags,
+    articleUrl: input.articleUrl,
+    title: input.platformConfig?.youtubeTitle || input.title
+  });
+  if (formatted.text.length > spec.maxCaptionLength) {
+    return {
+      ok: false,
+      reason: `${spec.label} caption exceeds maximum ${spec.maxCaptionLength} characters.`
+    };
+  }
+  if (input.platform === "instagram") {
+    if (images.length === 0 && videos.length === 0) {
+      return {
+        ok: false,
+        reason: "Instagram Graph API requires at least one JPEG image or Reels video. Text-only Instagram posts are not permitted."
+      };
+    }
+    if (images.length > spec.mediaLimits.maxImages) {
+      return {
+        ok: false,
+        reason: `Instagram supports at most ${spec.mediaLimits.maxImages} images per carousel.`
+      };
+    }
+    for (const img of images) {
+      const mime = (img.mimeType || "").toLowerCase();
+      const urlClean = img.url.split("?")[0].toLowerCase();
+      const isNonJpegMime = Boolean(mime && mime !== "image/jpeg" && mime !== "image/jpg");
+      const isExplicitNonJpegExt = !mime && /\.(png|gif|webp|bmp|svg)$/i.test(urlClean);
+      if (isNonJpegMime || isExplicitNonJpegExt) {
+        return {
+          ok: false,
+          reason: "Instagram Graph API image containers only accept JPEG (image/jpeg) files. Upload a .jpg/.jpeg image or a Reels MP4/MOV video."
+        };
+      }
+    }
+  }
+  if (input.platform === "youtube") {
+    if (videos.length === 0) {
+      return {
+        ok: false,
+        reason: "YouTube Data API v3 requires a video upload (MP4, MOV, or WebM) to publish a video."
+      };
+    }
+    const ytTitle = (input.platformConfig?.youtubeTitle || input.title || "").trim();
+    if (!ytTitle) {
+      return {
+        ok: false,
+        reason: "YouTube requires a Video Title (max 100 characters)."
+      };
+    }
+    const ytAudited = compliance?.youtubeAppAudited ?? true;
+    const requestedYtPrivacy = input.platformConfig?.youtubePrivacyStatus || "private";
+    if (!ytAudited && requestedYtPrivacy !== "private") {
+      return {
+        ok: false,
+        reason: 'YouTube app has not passed Google API Services Compliance Audit (YOUTUBE_APP_AUDITED=false). Unaudited apps can only upload with "private" visibility.'
+      };
+    }
+  }
+  if (input.platform === "tiktok") {
+    if (videos.length === 0 && images.length === 0) {
+      return {
+        ok: false,
+        reason: "TikTok Content Posting API v2 requires a video file or photo carousel images."
+      };
+    }
+    const ttAudited = compliance?.tiktokAppAudited ?? true;
+    const requestedTtPrivacy = input.platformConfig?.tiktokPrivacyLevel || "SELF_ONLY";
+    if (!ttAudited && requestedTtPrivacy !== "SELF_ONLY") {
+      return {
+        ok: false,
+        reason: 'TikTok app has not passed Content Posting API Audit (TIKTOK_APP_AUDITED=false). Unaudited apps are restricted to "SELF_ONLY" (private) visibility.'
+      };
+    }
+  }
+  if (input.platform === "facebook") {
+    if (images.length > spec.mediaLimits.maxImages) {
+      return {
+        ok: false,
+        reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`
+      };
+    }
+    const fbType = input.platformConfig?.facebookPostType || "auto";
+    if (fbType === "photo" && images.length === 0) {
+      return {
+        ok: false,
+        reason: "Facebook Page photo post requires at least 1 attached image."
+      };
+    }
+    if (fbType === "video" && videos.length === 0) {
+      return {
+        ok: false,
+        reason: "Facebook Page video post requires an attached video."
+      };
+    }
+    if (fbType === "link" && !(input.articleUrl || "").trim()) {
+      return {
+        ok: false,
+        reason: "Facebook Page link post requires an Attached Article URL."
+      };
+    }
+  }
+  if (input.platform === "linkedin" && images.length > spec.mediaLimits.maxImages) {
+    return {
+      ok: false,
+      reason: `LinkedIn supports up to ${spec.mediaLimits.maxImages} images per post.`
+    };
+  }
+  return { ok: true };
+}
+function validateApprovalForPublish(post, settings) {
+  if (post.status === "published") {
+    return { ok: false, reason: "Post has already been published." };
+  }
+  if (post.status === "publishing") {
+    return { ok: false, reason: "Post publication is already in progress." };
+  }
+  if (post.status === "cancelled") {
+    return { ok: false, reason: "Cancelled posts cannot be published." };
+  }
+  const mustBeApproved = post.approvalRequired || settings.require_approval_for_all || post.aiGenerated && settings.require_approval_for_ai;
+  if (mustBeApproved && (!post.approvedBy || !post.approvedAt)) {
+    return {
+      ok: false,
+      reason: post.aiGenerated ? "Approval policy blocks publishing AI-generated content until an Admin approves it." : "Approval policy requires Admin approval before publishing or scheduling."
+    };
+  }
+  return { ok: true };
+}
+function resolvePostStatusAfterEdit(currentStatus, contentChanged) {
+  if (currentStatus === "published" || currentStatus === "publishing") {
+    return { status: currentStatus, clearApproval: false };
+  }
+  if (contentChanged && (currentStatus === "approved" || currentStatus === "scheduled")) {
+    return { status: "pending_approval", clearApproval: true };
+  }
+  return { status: currentStatus, clearApproval: false };
+}
+
 // server/runtimeConfig.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -576,7 +858,7 @@ function getAiClient(overrideApiKey) {
 function getPlatformPromptGuidelines(platform) {
   switch (platform) {
     case "linkedin":
-      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp hook, short paragraphs, 3\u20135 professional hashtags, include full canonical URL if provided.";
+      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp factual hook, short readable paragraphs, and 4\u201310 highly relevant professional hashtags (never exceed 10; avoid generic or repetitive tags). Include the full canonical News+ URL if provided. Keep the headline compelling but accurate; do not use clickbait.";
     case "facebook":
       return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20133 hashtags, include the article URL cleanly.";
     case "instagram":
@@ -667,7 +949,7 @@ async function generatePlatformDraftFromArticle(input) {
   return {
     title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
     content: parsed.content.trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
+    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, spec.maxHashtags)
   };
 }
 async function generateMultiPlatformArticleDrafts(input) {
@@ -720,7 +1002,7 @@ async function generateMultiPlatformArticleDrafts(input) {
       out[p] = {
         title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
         content: item.content.trim(),
-        hashtags: Array.isArray(item.hashtags) ? item.hashtags : []
+        hashtags: normalizeHashtags(Array.isArray(item.hashtags) ? item.hashtags : []).slice(0, spec.maxHashtags)
       };
     }
   }
@@ -2147,290 +2429,6 @@ function logStartupConfigWarnings() {
 
 // server/newsplus.ts
 import crypto4 from "node:crypto";
-
-// server/rules.ts
-var ROLE_PERMISSIONS = {
-  viewer: /* @__PURE__ */ new Set(["view_workspace"]),
-  editor: /* @__PURE__ */ new Set([
-    "view_workspace",
-    "create_post",
-    "edit_post",
-    "use_ai",
-    "sync_articles",
-    "schedule_post"
-  ]),
-  admin: /* @__PURE__ */ new Set([
-    "view_workspace",
-    "create_post",
-    "edit_post",
-    "delete_post",
-    "use_ai",
-    "sync_articles",
-    "approve_post",
-    "schedule_post",
-    "publish_post",
-    "manage_accounts",
-    "manage_settings",
-    "manage_users",
-    "view_audit_logs"
-  ])
-};
-function canUserPerform(role, action) {
-  return ROLE_PERMISSIONS[role]?.has(action) ?? false;
-}
-function normalizeHashtag(raw) {
-  const cleaned = raw.trim().replace(/^#+/, "").replace(/[^\p{L}\p{N}_]/gu, "");
-  return cleaned ? `#${cleaned}` : "";
-}
-function normalizeHashtags(tags) {
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const tag of tags) {
-    const norm = normalizeHashtag(tag);
-    if (!norm) continue;
-    const key = norm.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(norm);
-    }
-  }
-  return out;
-}
-var LINKEDIN_MAX_COMMENTARY_LENGTH = 3e3;
-function buildLinkedInCommentary(content, hashtags, articleUrl) {
-  const base = content.trim();
-  const normalizedTags = normalizeHashtags(hashtags);
-  const missingTags = normalizedTags.filter(
-    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
-  );
-  const parts = [base];
-  if (articleUrl && articleUrl.trim() && !base.includes(articleUrl.trim())) {
-    parts.push(`Read full story on News+: ${articleUrl.trim()}`);
-  }
-  if (missingTags.length > 0) {
-    parts.push(missingTags.join(" "));
-  }
-  const combined = parts.filter(Boolean).join("\n\n");
-  if (combined.length <= LINKEDIN_MAX_COMMENTARY_LENGTH) {
-    return combined;
-  }
-  return `${combined.slice(0, LINKEDIN_MAX_COMMENTARY_LENGTH - 1).trimEnd()}\u2026`;
-}
-function formatPlatformContent(platform, input) {
-  if (platform === "linkedin") {
-    const text = buildLinkedInCommentary(input.content, input.hashtags, input.articleUrl);
-    return {
-      text,
-      title: (input.title || "").trim(),
-      hashtags: normalizeHashtags(input.hashtags)
-    };
-  }
-  const spec = getPlatformSpec(platform);
-  const base = input.content.trim();
-  const normalizedTags = normalizeHashtags(input.hashtags).slice(0, spec.maxHashtags);
-  const missingTags = normalizedTags.filter(
-    (tag) => !base.toLowerCase().includes(tag.toLowerCase())
-  );
-  const parts = [base];
-  const urlTrimmed = (input.articleUrl || "").trim();
-  if ((platform === "facebook" || platform === "youtube") && urlTrimmed && !base.includes(urlTrimmed)) {
-    parts.push(`Full story on News+: ${urlTrimmed}`);
-  } else if (platform === "instagram" && urlTrimmed && !base.includes(urlTrimmed) && !base.toLowerCase().includes("newsplus.ink")) {
-    parts.push("Full coverage on News+ (newsplus.ink)");
-  }
-  if (missingTags.length > 0) {
-    parts.push(missingTags.join(" "));
-  }
-  let combined = parts.filter(Boolean).join("\n\n");
-  if (combined.length > spec.maxCaptionLength) {
-    combined = `${combined.slice(0, spec.maxCaptionLength - 1).trimEnd()}\u2026`;
-  }
-  const formattedTitle = (input.title || "").trim().slice(0, spec.maxTitleLength);
-  return {
-    text: combined,
-    title: formattedTitle,
-    hashtags: normalizedTags
-  };
-}
-function inferMediaKind(url, mimeType) {
-  if (mimeType?.startsWith("video/")) return "video";
-  const cleanUrl = url.split("?")[0].toLowerCase();
-  if (cleanUrl.endsWith(".mp4") || cleanUrl.endsWith(".mov") || cleanUrl.endsWith(".webm") || cleanUrl.endsWith(".m4v")) {
-    return "video";
-  }
-  return "image";
-}
-function normalizeMediaItems(mediaUrls, mediaItems) {
-  const byUrl = /* @__PURE__ */ new Map();
-  for (const item of mediaItems || []) {
-    if (!item?.url) continue;
-    byUrl.set(item.url, {
-      url: item.url,
-      kind: item.kind === "video" ? "video" : inferMediaKind(item.url, item.mimeType),
-      mimeType: item.mimeType,
-      fileName: item.fileName,
-      sizeBytes: item.sizeBytes
-    });
-  }
-  for (const url of mediaUrls || []) {
-    if (!url || byUrl.has(url)) continue;
-    byUrl.set(url, {
-      url,
-      kind: inferMediaKind(url)
-    });
-  }
-  return Array.from(byUrl.values());
-}
-function validatePostForPlatform(input, complianceOverride) {
-  const compliance = complianceOverride ?? input.compliance;
-  const spec = getPlatformSpec(input.platform);
-  const images = input.mediaItems.filter((m) => m.kind === "image");
-  const videos = input.mediaItems.filter((m) => m.kind === "video");
-  if (!input.content.trim()) {
-    return { ok: false, reason: "Post text / caption cannot be empty." };
-  }
-  const formatted = formatPlatformContent(input.platform, {
-    content: input.content,
-    hashtags: input.hashtags,
-    articleUrl: input.articleUrl,
-    title: input.platformConfig?.youtubeTitle || input.title
-  });
-  if (formatted.text.length > spec.maxCaptionLength) {
-    return {
-      ok: false,
-      reason: `${spec.label} caption exceeds maximum ${spec.maxCaptionLength} characters.`
-    };
-  }
-  if (input.platform === "instagram") {
-    if (images.length === 0 && videos.length === 0) {
-      return {
-        ok: false,
-        reason: "Instagram Graph API requires at least one JPEG image or Reels video. Text-only Instagram posts are not permitted."
-      };
-    }
-    if (images.length > spec.mediaLimits.maxImages) {
-      return {
-        ok: false,
-        reason: `Instagram supports at most ${spec.mediaLimits.maxImages} images per carousel.`
-      };
-    }
-    for (const img of images) {
-      const mime = (img.mimeType || "").toLowerCase();
-      const urlClean = img.url.split("?")[0].toLowerCase();
-      const isNonJpegMime = Boolean(mime && mime !== "image/jpeg" && mime !== "image/jpg");
-      const isExplicitNonJpegExt = !mime && /\.(png|gif|webp|bmp|svg)$/i.test(urlClean);
-      if (isNonJpegMime || isExplicitNonJpegExt) {
-        return {
-          ok: false,
-          reason: "Instagram Graph API image containers only accept JPEG (image/jpeg) files. Upload a .jpg/.jpeg image or a Reels MP4/MOV video."
-        };
-      }
-    }
-  }
-  if (input.platform === "youtube") {
-    if (videos.length === 0) {
-      return {
-        ok: false,
-        reason: "YouTube Data API v3 requires a video upload (MP4, MOV, or WebM) to publish a video."
-      };
-    }
-    const ytTitle = (input.platformConfig?.youtubeTitle || input.title || "").trim();
-    if (!ytTitle) {
-      return {
-        ok: false,
-        reason: "YouTube requires a Video Title (max 100 characters)."
-      };
-    }
-    const ytAudited = compliance?.youtubeAppAudited ?? true;
-    const requestedYtPrivacy = input.platformConfig?.youtubePrivacyStatus || "private";
-    if (!ytAudited && requestedYtPrivacy !== "private") {
-      return {
-        ok: false,
-        reason: 'YouTube app has not passed Google API Services Compliance Audit (YOUTUBE_APP_AUDITED=false). Unaudited apps can only upload with "private" visibility.'
-      };
-    }
-  }
-  if (input.platform === "tiktok") {
-    if (videos.length === 0 && images.length === 0) {
-      return {
-        ok: false,
-        reason: "TikTok Content Posting API v2 requires a video file or photo carousel images."
-      };
-    }
-    const ttAudited = compliance?.tiktokAppAudited ?? true;
-    const requestedTtPrivacy = input.platformConfig?.tiktokPrivacyLevel || "SELF_ONLY";
-    if (!ttAudited && requestedTtPrivacy !== "SELF_ONLY") {
-      return {
-        ok: false,
-        reason: 'TikTok app has not passed Content Posting API Audit (TIKTOK_APP_AUDITED=false). Unaudited apps are restricted to "SELF_ONLY" (private) visibility.'
-      };
-    }
-  }
-  if (input.platform === "facebook") {
-    if (images.length > spec.mediaLimits.maxImages) {
-      return {
-        ok: false,
-        reason: `Facebook Pages support up to ${spec.mediaLimits.maxImages} attached photos per post.`
-      };
-    }
-    const fbType = input.platformConfig?.facebookPostType || "auto";
-    if (fbType === "photo" && images.length === 0) {
-      return {
-        ok: false,
-        reason: "Facebook Page photo post requires at least 1 attached image."
-      };
-    }
-    if (fbType === "video" && videos.length === 0) {
-      return {
-        ok: false,
-        reason: "Facebook Page video post requires an attached video."
-      };
-    }
-    if (fbType === "link" && !(input.articleUrl || "").trim()) {
-      return {
-        ok: false,
-        reason: "Facebook Page link post requires an Attached Article URL."
-      };
-    }
-  }
-  if (input.platform === "linkedin" && images.length > spec.mediaLimits.maxImages) {
-    return {
-      ok: false,
-      reason: `LinkedIn supports up to ${spec.mediaLimits.maxImages} images per post.`
-    };
-  }
-  return { ok: true };
-}
-function validateApprovalForPublish(post, settings) {
-  if (post.status === "published") {
-    return { ok: false, reason: "Post has already been published." };
-  }
-  if (post.status === "publishing") {
-    return { ok: false, reason: "Post publication is already in progress." };
-  }
-  if (post.status === "cancelled") {
-    return { ok: false, reason: "Cancelled posts cannot be published." };
-  }
-  const mustBeApproved = post.approvalRequired || settings.require_approval_for_all || post.aiGenerated && settings.require_approval_for_ai;
-  if (mustBeApproved && (!post.approvedBy || !post.approvedAt)) {
-    return {
-      ok: false,
-      reason: post.aiGenerated ? "Approval policy blocks publishing AI-generated content until an Admin approves it." : "Approval policy requires Admin approval before publishing or scheduling."
-    };
-  }
-  return { ok: true };
-}
-function resolvePostStatusAfterEdit(currentStatus, contentChanged) {
-  if (currentStatus === "published" || currentStatus === "publishing") {
-    return { status: currentStatus, clearApproval: false };
-  }
-  if (contentChanged && (currentStatus === "approved" || currentStatus === "scheduled")) {
-    return { status: "pending_approval", clearApproval: true };
-  }
-  return { status: currentStatus, clearApproval: false };
-}
-
-// server/newsplus.ts
 function getNewsPlusBaseUrl() {
   return getEffectiveNewsPlusBaseUrl();
 }
@@ -3629,6 +3627,12 @@ var linkedinAdapter = {
       mimeType: m.mimeType || "image/jpeg",
       altText: m.altText || input.title || "LinkedIn image attachment"
     }));
+    const articleImage = input.articleThumbnail ? [{
+      buffer: input.articleThumbnail.buffer,
+      mimeType: input.articleThumbnail.mimeType || "image/jpeg",
+      altText: input.articleTitle || input.title || "News+ article image"
+    }] : [];
+    const publishImages = images.length > 0 ? images : articleImage;
     if (requestedImages.length > 0 && images.length === 0 && videos.length === 0 && !input.articleUrl) {
       throw new PlatformApiError(
         "linkedin",
@@ -3685,8 +3689,8 @@ var linkedinAdapter = {
         accessToken: input.accessToken,
         personId: input.account.platformAccountId,
         commentary: input.formattedText,
-        images: images.length > 0 ? images : void 0,
-        article: images.length === 0 && input.articleUrl ? {
+        images: publishImages.length > 0 ? publishImages : void 0,
+        article: publishImages.length === 0 && input.articleUrl ? {
           source: input.articleUrl,
           title: input.articleTitle || input.title || "News+ Story",
           description: input.articleSummary || "",
@@ -4408,14 +4412,17 @@ import crypto5 from "node:crypto";
 var KIGALI_TIMEZONE = "Africa/Kigali";
 var DEFAULT_AUTO_SCHEDULE_TIMES = [
   "08:00",
-  "09:20",
-  "10:40",
+  "09:00",
+  "10:00",
+  "11:00",
   "12:00",
-  "13:20",
-  "14:40",
+  "13:00",
+  "14:00",
+  "15:00",
   "16:00",
-  "17:20",
-  "18:40",
+  "17:00",
+  "18:00",
+  "19:00",
   "20:00"
 ];
 var kigaliPartsFormatter = new Intl.DateTimeFormat("en-CA", {

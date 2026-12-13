@@ -885,149 +885,6 @@ function getPlatformSpec(platform) {
 
 // server/ai.ts
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-var GEMINI_MODEL_NAME = "gemini-4-hydrogen";
-function getAiClient(overrideApiKey) {
-  const apiKey = (overrideApiKey !== void 0 ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio."
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 15e3,
-      headers: {
-        "User-Agent": "aistudio-build"
-      }
-    }
-  });
-}
-function getPlatformPromptGuidelines(platform) {
-  switch (platform) {
-    case "linkedin":
-      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp hook, short paragraphs, 3\u20135 professional hashtags, include full canonical URL if provided.";
-    case "facebook":
-      return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20133 hashtags, include the article URL cleanly.";
-    case "instagram":
-      return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250\u2013900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6\u201310 relevant hashtags.';
-    case "youtube":
-      return "YouTube Video/Shorts: catchy factual Video Title (<= 90 chars), informative video description (300\u20131,200 chars) with key points, News+ URL reference, and 4\u20136 hashtags.";
-    case "tiktok":
-      return "TikTok Short Video/Photo Carousel: high-retention spoken/visual hook in first sentence, short punchy caption under 350 chars, 4\u20136 discovery hashtags, video title under 80 chars.";
-  }
-}
-async function generatePlatformDraftFromArticle(input) {
-  const ai = getAiClient();
-  const spec = getPlatformSpec(input.platform);
-  const prompt = [
-    `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
-    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
-    `Tone: ${input.tone || "editorial executive insight"}.`,
-    `Headline: ${input.title}`,
-    `Summary: ${input.summary || "No summary provided."}`,
-    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
-    `Canonical News+ Link: ${input.articleUrl}`,
-    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`
-  ].join("\n");
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction: "You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.",
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: {
-            type: Type.STRING,
-            description: "Short headline or video title suitable for this platform."
-          },
-          content: {
-            type: Type.STRING,
-            description: "Platform-formatted post body / caption."
-          },
-          hashtags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: "Relevant hashtags without spaces."
-          }
-        },
-        required: ["title", "content", "hashtags"]
-      }
-    }
-  });
-  const parsed = JSON.parse((response.text ?? "{}").trim());
-  if (!parsed.content) {
-    throw new Error(`Gemini returned an empty ${spec.label} draft.`);
-  }
-  return {
-    title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
-    content: parsed.content.trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : []
-  };
-}
-async function generateMultiPlatformArticleDrafts(input) {
-  const ai = getAiClient();
-  const uniquePlatforms = Array.from(new Set(input.platforms));
-  const platformRules = uniquePlatforms.map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`).join("\n");
-  const prompt = [
-    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(", ")}.`,
-    `Tone: ${input.tone || "editorial insight"}.`,
-    `Headline: ${input.title}`,
-    `Summary: ${input.summary || "No summary provided."}`,
-    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
-    `Canonical News+ Link: ${input.articleUrl}`,
-    `Per-Platform Formatting Rules:`,
-    platformRules
-  ].join("\n");
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction: "You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.",
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          drafts: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                platform: { type: Type.STRING },
-                title: { type: Type.STRING },
-                content: { type: Type.STRING },
-                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } }
-              },
-              required: ["platform", "title", "content", "hashtags"]
-            }
-          }
-        },
-        required: ["drafts"]
-      }
-    }
-  });
-  const parsed = JSON.parse((response.text ?? "{}").trim());
-  const out = {};
-  for (const item of parsed.drafts || []) {
-    const p = item.platform;
-    if (uniquePlatforms.includes(p) && item.content) {
-      const spec = getPlatformSpec(p);
-      out[p] = {
-        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
-        content: item.content.trim(),
-        hashtags: Array.isArray(item.hashtags) ? item.hashtags : []
-      };
-    }
-  }
-  for (const p of uniquePlatforms) {
-    if (!out[p]) {
-      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
-    }
-  }
-  return out;
-}
 
 // server/rules.ts
 function normalizeHashtag(raw) {
@@ -1271,6 +1128,151 @@ function validateApprovalForPublish(post, settings) {
     };
   }
   return { ok: true };
+}
+
+// server/ai.ts
+var GEMINI_MODEL_NAME = "gemini-4-hydrogen";
+function getAiClient(overrideApiKey) {
+  const apiKey = (overrideApiKey !== void 0 ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    throw new Error(
+      "GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio."
+    );
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      timeout: 15e3,
+      headers: {
+        "User-Agent": "aistudio-build"
+      }
+    }
+  });
+}
+function getPlatformPromptGuidelines(platform) {
+  switch (platform) {
+    case "linkedin":
+      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp factual hook, short readable paragraphs, and 4\u201310 highly relevant professional hashtags (never exceed 10; avoid generic or repetitive tags). Include the full canonical News+ URL if provided. Keep the headline compelling but accurate; do not use clickbait.";
+    case "facebook":
+      return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20133 hashtags, include the article URL cleanly.";
+    case "instagram":
+      return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250\u2013900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6\u201310 relevant hashtags.';
+    case "youtube":
+      return "YouTube Video/Shorts: catchy factual Video Title (<= 90 chars), informative video description (300\u20131,200 chars) with key points, News+ URL reference, and 4\u20136 hashtags.";
+    case "tiktok":
+      return "TikTok Short Video/Photo Carousel: high-retention spoken/visual hook in first sentence, short punchy caption under 350 chars, 4\u20136 discovery hashtags, video title under 80 chars.";
+  }
+}
+async function generatePlatformDraftFromArticle(input) {
+  const ai = getAiClient();
+  const spec = getPlatformSpec(input.platform);
+  const prompt = [
+    `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
+    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
+    `Tone: ${input.tone || "editorial executive insight"}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || "No summary provided."}`,
+    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`
+  ].join("\n");
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: "You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          title: {
+            type: Type.STRING,
+            description: "Short headline or video title suitable for this platform."
+          },
+          content: {
+            type: Type.STRING,
+            description: "Platform-formatted post body / caption."
+          },
+          hashtags: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: "Relevant hashtags without spaces."
+          }
+        },
+        required: ["title", "content", "hashtags"]
+      }
+    }
+  });
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  if (!parsed.content) {
+    throw new Error(`Gemini returned an empty ${spec.label} draft.`);
+  }
+  return {
+    title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
+    content: parsed.content.trim(),
+    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, spec.maxHashtags)
+  };
+}
+async function generateMultiPlatformArticleDrafts(input) {
+  const ai = getAiClient();
+  const uniquePlatforms = Array.from(new Set(input.platforms));
+  const platformRules = uniquePlatforms.map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`).join("\n");
+  const prompt = [
+    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(", ")}.`,
+    `Tone: ${input.tone || "editorial insight"}.`,
+    `Headline: ${input.title}`,
+    `Summary: ${input.summary || "No summary provided."}`,
+    `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    `Canonical News+ Link: ${input.articleUrl}`,
+    `Per-Platform Formatting Rules:`,
+    platformRules
+  ].join("\n");
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL_NAME,
+    contents: prompt,
+    config: {
+      systemInstruction: "You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.",
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          drafts: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                platform: { type: Type.STRING },
+                title: { type: Type.STRING },
+                content: { type: Type.STRING },
+                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } }
+              },
+              required: ["platform", "title", "content", "hashtags"]
+            }
+          }
+        },
+        required: ["drafts"]
+      }
+    }
+  });
+  const parsed = JSON.parse((response.text ?? "{}").trim());
+  const out = {};
+  for (const item of parsed.drafts || []) {
+    const p = item.platform;
+    if (uniquePlatforms.includes(p) && item.content) {
+      const spec = getPlatformSpec(p);
+      out[p] = {
+        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
+        content: item.content.trim(),
+        hashtags: normalizeHashtags(Array.isArray(item.hashtags) ? item.hashtags : []).slice(0, spec.maxHashtags)
+      };
+    }
+  }
+  for (const p of uniquePlatforms) {
+    if (!out[p]) {
+      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
+    }
+  }
+  return out;
 }
 
 // server/security.ts
@@ -2774,6 +2776,12 @@ var linkedinAdapter = {
       mimeType: m.mimeType || "image/jpeg",
       altText: m.altText || input.title || "LinkedIn image attachment"
     }));
+    const articleImage = input.articleThumbnail ? [{
+      buffer: input.articleThumbnail.buffer,
+      mimeType: input.articleThumbnail.mimeType || "image/jpeg",
+      altText: input.articleTitle || input.title || "News+ article image"
+    }] : [];
+    const publishImages = images.length > 0 ? images : articleImage;
     if (requestedImages.length > 0 && images.length === 0 && videos.length === 0 && !input.articleUrl) {
       throw new PlatformApiError(
         "linkedin",
@@ -2830,8 +2838,8 @@ var linkedinAdapter = {
         accessToken: input.accessToken,
         personId: input.account.platformAccountId,
         commentary: input.formattedText,
-        images: images.length > 0 ? images : void 0,
-        article: images.length === 0 && input.articleUrl ? {
+        images: publishImages.length > 0 ? publishImages : void 0,
+        article: publishImages.length === 0 && input.articleUrl ? {
           source: input.articleUrl,
           title: input.articleTitle || input.title || "News+ Story",
           description: input.articleSummary || "",
@@ -3547,14 +3555,17 @@ import crypto5 from "node:crypto";
 var KIGALI_TIMEZONE = "Africa/Kigali";
 var DEFAULT_AUTO_SCHEDULE_TIMES = [
   "08:00",
-  "09:20",
-  "10:40",
+  "09:00",
+  "10:00",
+  "11:00",
   "12:00",
-  "13:20",
-  "14:40",
+  "13:00",
+  "14:00",
+  "15:00",
   "16:00",
-  "17:20",
-  "18:40",
+  "17:00",
+  "18:00",
+  "19:00",
   "20:00"
 ];
 var kigaliPartsFormatter = new Intl.DateTimeFormat("en-CA", {
