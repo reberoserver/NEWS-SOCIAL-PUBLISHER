@@ -357,6 +357,7 @@ test('auto-scheduler plans 10 hourly Kigali daily slots, enforces media eligibil
       enabled: true,
       dailyTarget: 10,
       timezone: 'Africa/Kigali',
+      scheduleTimes: ['08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00'],
       approvalMode: 'approval_required',
       selectedAccountIds: [liAccId, igAccId, ytAccId],
     },
@@ -399,7 +400,8 @@ test('auto-scheduler plans 10 hourly Kigali daily slots, enforces media eligibil
 
   // Worker tick MUST NOT publish unapproved pending_approval posts even if scheduled_at is due
   const firstPostId = createdLiSlots[0].postId!;
-  await db.run(`UPDATE posts SET scheduled_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`, [
+  await db.run(`UPDATE posts SET scheduled_at = ? WHERE id = ?`, [
+    new Date(Date.now() - 5 * 60_000).toISOString(),
     firstPostId,
   ]);
   const blockedTick = await runWorkerTick();
@@ -700,11 +702,18 @@ test('concurrent token refresh mutex prevents double refresh on single-use rotat
     await runMigrations(freshDb);
     const fk = await freshDb.query('PRAGMA foreign_key_check;');
     assert.equal(fk.length, 0);
-    const cfg = await freshDb.get<{ approval_mode: string; daily_target: number }>(
-      `SELECT approval_mode, daily_target FROM auto_publish_config WHERE id = 'default'`,
+    const cfg = await freshDb.get<{
+      approval_mode: string;
+      daily_target: number;
+      publish_interval_minutes: number;
+      enabled: number | boolean;
+    }>(
+      `SELECT approval_mode, daily_target, publish_interval_minutes, enabled FROM auto_publish_config WHERE id = 'default'`,
     );
-    assert.equal(cfg?.approval_mode, 'approval_required');
-    assert.equal(Number(cfg?.daily_target), 13);
+    assert.equal(cfg?.approval_mode, 'automatic');
+    assert.equal(Number(cfg?.daily_target), 72);
+    assert.equal(Number(cfg?.publish_interval_minutes), 20);
+    assert.equal(Boolean(cfg?.enabled), false);
   } finally {
     await freshDb.close();
   }

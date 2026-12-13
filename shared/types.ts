@@ -240,6 +240,60 @@ export interface ArticleLinkedPostRef {
   platformUrl?: string;
 }
 
+export type EditorialCategory =
+  | 'sports'
+  | 'entertainment'
+  | 'politics'
+  | 'business_tech'
+  | 'other';
+
+export interface EditorialWeights {
+  sports: number;
+  entertainment: number;
+  politics: number;
+  business_tech: number;
+  other: number;
+}
+
+export interface ApprovedRssFeed {
+  id: string;
+  name: string;
+  url: string;
+  defaultCategory?: EditorialCategory;
+  defaultRegion?: string;
+  enabled: boolean;
+}
+
+export interface RwandaCoverageMetrics {
+  windowHours: number;
+  targetPercentage: number;
+  totalPublished: number;
+  rwandaPublished: number;
+  percentage: number;
+  shortfallCount: number;
+  onTarget: boolean;
+  plannedRwandaToday: number;
+  plannedTotalToday: number;
+}
+
+export interface EditorialCategoryMetric {
+  category: EditorialCategory;
+  label: string;
+  targetPercentage: number;
+  publishedCount: number;
+  actualPercentage: number;
+}
+
+export interface WorkerHealthSummary {
+  status: 'healthy' | 'paused' | 'disabled' | 'attention' | 'idle';
+  lastTickAt: string | null;
+  lastRunAt: string | null;
+  lastPublishedAt: string | null;
+  lastError: string;
+  activeLocks: number;
+  message: string;
+}
+
 export interface NewsArticleItem {
   id: string;
   externalId: string;
@@ -254,6 +308,9 @@ export interface NewsArticleItem {
   publishedAt: string | null;
   fetchedAt: string;
   status: 'new' | 'drafted' | 'ignored';
+  editorialCategory?: EditorialCategory;
+  isRwanda?: boolean;
+  rwandaConfidence?: number;
   linkedPostId: string | null;
   linkedPosts: ArticleLinkedPostRef[];
 }
@@ -291,6 +348,10 @@ export interface PostRecord {
   autoScheduleDate?: string;
   autoSlotTime?: string;
   isPaused?: boolean;
+  editorialCategory?: EditorialCategory;
+  isRwanda?: boolean;
+  approvalPolicy?: string;
+  approvalReason?: string;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -383,14 +444,24 @@ export interface AutoPublishConfig {
   enabled: boolean;
   paused: boolean;
   dailyTarget: number;
+  publishIntervalMinutes: number;
   timezone: string;
   scheduleTimes: string[];
   selectedAccountIds: string[];
   approvalMode: AutoApprovalMode;
   useAi: boolean;
   tone: 'editorial' | 'executive' | 'breaking' | 'analytical';
+  rwandaMinimumShare: number;
+  editorialWeights: EditorialWeights;
+  maxCatchupPerRun: number;
+  catchupMaxAgeMinutes: number;
+  duplicateCooldownHours: number;
+  approvedRssFeeds: ApprovedRssFeed[];
   lastPlannedDate: string;
   lastRunAt: string | null;
+  lastPublishedAt: string | null;
+  lastWorkerTickAt: string | null;
+  lastWorkerStatus: string;
   lastError: string;
   updatedBy: string;
   updatedAt: string;
@@ -414,6 +485,10 @@ export interface AutoPublishSlot {
   retryCount?: number;
   errorMessage?: string;
   platformUrl?: string;
+  editorialCategory?: EditorialCategory;
+  isRwanda?: boolean;
+  approvalPolicy?: string;
+  approvalReason?: string;
   reason: string;
   createdAt: string;
   updatedAt: string;
@@ -424,6 +499,8 @@ export interface AutoPublishStatusResponse {
   scheduleDate: string;
   nextPublicationAt: string | null;
   nextSlotTime: string | null;
+  lastSuccessfulPublicationAt: string | null;
+  articlesFetchedToday: number;
   summary: {
     dailyTarget: number;
     plannedArticlesToday: number;
@@ -435,7 +512,11 @@ export interface AutoPublishStatusResponse {
     failedToday: number;
     retryingToday: number;
     skippedToday: number;
+    remainingQueue: number;
   };
+  rwandaCoverage: RwandaCoverageMetrics;
+  topicDistribution: EditorialCategoryMetric[];
+  workerHealth: WorkerHealthSummary;
   participatingAccounts: SocialAccountSummary[];
   todaySlots: AutoPublishSlot[];
   recentHistory: PublishingHistoryItem[];

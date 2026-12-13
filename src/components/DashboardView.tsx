@@ -110,7 +110,11 @@ export function DashboardView({
         <div className="bg-[#111827] border border-white/10 rounded-xl p-5">
           <p className="text-xs font-medium text-slate-400">Scheduled Queue</p>
           <p className="mt-2 text-3xl font-semibold text-white tabular-nums">{counts.scheduled}</p>
-          <p className="mt-2 text-xs text-amber-400">Africa/Kigali background worker</p>
+          <p className="mt-2 text-xs text-amber-400 tabular-nums">
+            {autoPublish?.config?.enabled && !autoPublish?.config?.paused
+              ? `24/7 · Every ${autoPublish.config.publishIntervalMinutes} min (CAT)`
+              : 'Africa/Kigali background worker'}
+          </p>
         </div>
 
         <div className="bg-[#111827] border border-white/10 rounded-xl p-5">

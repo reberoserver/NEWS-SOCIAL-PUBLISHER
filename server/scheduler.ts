@@ -1,10 +1,13 @@
 import crypto from 'node:crypto';
 import type {
+  ApprovedRssFeed,
   AutoApprovalMode,
   AutoPublishConfig,
   AutoPublishSlot,
   AutoPublishStatusResponse,
   AutoSlotStatus,
+  EditorialCategory,
+  EditorialWeights,
   PlatformPostConfig,
   PostMediaItem,
   PostStatus,
@@ -12,26 +15,41 @@ import type {
   SocialAccountSummary,
   SocialAccountType,
   SocialPlatform,
+  WorkerHealthSummary,
 } from '../shared/types.ts';
-import { getPlatformSpec, isValidSocialPlatform } from '../shared/platforms.ts';
+import { isValidSocialPlatform } from '../shared/platforms.ts';
 import {
   DEFAULT_AUTO_SCHEDULE_TIMES,
   KIGALI_TIMEZONE,
   addDaysToDateStr,
+  generateIntervalScheduleTimes,
   getZonedDateAndTimeParts,
   isValidTimeZone,
   zonedLocalToUtcIso,
 } from '../src/utils/timezone.ts';
 import { generateMultiPlatformArticleDrafts } from './ai.ts';
 import { getDb, type DbClient } from './db.ts';
-import { syncNewsPlusArticles } from './newsplus.ts';
+import {
+  DEFAULT_EDITORIAL_WEIGHTS,
+  classifyEditorialCategory,
+  classifyRwandaRelevance,
+  computeEditorialCoverageMetrics,
+  evaluateEditorialFactuality,
+  isArticleDuplicateInCooldown,
+  normalizeEditorialWeights,
+  normalizeUrlForDedup,
+  scoreEditorialCandidate,
+  type EditorialCandidateArticle,
+  type RecentDedupPostRef,
+} from './editorial.ts';
+import { buildNewsroomFallbackCopy, syncNewsPlusArticles } from './newsplus.ts';
 import { normalizeHashtags, validatePostForPlatform } from './rules.ts';
 import {
   getEffectiveGeminiApiKey,
   isTikTokAppAudited,
   isYouTubeAppAudited,
 } from './runtimeConfig.ts';
-import { recordAuditLog } from './security.ts';
+import { recordAuditLog, validateExternalHttpUrl } from './security.ts';
 
 const VALID_TONES = new Set(['editorial', 'executive', 'breaking', 'analytical']);
 
@@ -56,14 +74,19 @@ export function normalizeScheduleTimes(rawTimes: unknown): string[] {
   if (cleaned.length === 0) {
     throw new Error('At least one schedule time slot (HH:MM) is required.');
   }
-  if (cleaned.length > 24) {
-    throw new Error('At most 24 schedule time slots per day are allowed.');
+  if (cleaned.length > 144) {
+    throw new Error('At most 144 schedule time slots per day are allowed.');
   }
   return cleaned.sort((a, b) => a.localeCompare(b));
 }
 
-export function resolveEffectiveSlotTimes(scheduleTimes: string[], dailyTarget: number): string[] {
-  const target = Math.min(Math.max(Math.floor(dailyTarget || 10), 1), 24);
+export function resolveEffectiveSlotTimes(
+  scheduleTimes: string[],
+  dailyTarget: number,
+  intervalMinutes = 20,
+): string[] {
+  const target = Math.min(Math.max(Math.floor(dailyTarget || 72), 1), 144);
+  const step = Math.min(Math.max(Math.floor(intervalMinutes || 20), 10), 1440);
   const base = scheduleTimes.length > 0 ? [...scheduleTimes] : [...DEFAULT_AUTO_SCHEDULE_TIMES];
   if (base.length >= target) {
     return base.slice(0, target);
@@ -71,8 +94,10 @@ export function resolveEffectiveSlotTimes(scheduleTimes: string[], dailyTarget: 
   const existing = new Set(base);
   const [lastH, lastM] = base[base.length - 1].split(':').map(Number);
   let totalMins = lastH * 60 + lastM;
-  while (base.length < target) {
-    totalMins = (totalMins + 30) % (24 * 60);
+  let guard = 0;
+  while (base.length < target && guard < 1500) {
+    guard += 1;
+    totalMins = (totalMins + (guard > 150 ? 10 : step)) % (24 * 60);
     const hh = String(Math.floor(totalMins / 60)).padStart(2, '0');
     const mm = String(totalMins % 60).padStart(2, '0');
     const cand = `${hh}:${mm}`;
@@ -82,6 +107,44 @@ export function resolveEffectiveSlotTimes(scheduleTimes: string[], dailyTarget: 
     }
   }
   return base.sort((a, b) => a.localeCompare(b));
+}
+
+function parseApprovedRssFeeds(raw: unknown): ApprovedRssFeed[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const out: ApprovedRssFeed[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const url = String(obj['url'] || '').trim();
+    const name = String(obj['name'] || '').trim() || 'RSS Source';
+    if (!url) continue;
+    try {
+      validateExternalHttpUrl(url);
+    } catch {
+      continue;
+    }
+    const id = String(obj['id'] || '').trim() || crypto.randomUUID();
+    const defaultCategory = String(obj['defaultCategory'] || '').trim() as EditorialCategory | '';
+    out.push({
+      id,
+      name,
+      url,
+      defaultCategory: defaultCategory || undefined,
+      defaultRegion: obj['defaultRegion'] ? String(obj['defaultRegion']).trim() : undefined,
+      enabled: obj['enabled'] !== false,
+    });
+  }
+  return out;
 }
 
 function mapAutoConfigRow(row: Record<string, unknown> | undefined): AutoPublishConfig {
@@ -108,24 +171,42 @@ function mapAutoConfigRow(row: Record<string, unknown> | undefined): AutoPublish
     selectedAccountIds = [];
   }
 
+  let editorialWeights: EditorialWeights = { ...DEFAULT_EDITORIAL_WEIGHTS };
+  try {
+    const parsedWeights = JSON.parse(String(row?.['editorial_weights_json'] || '{}')) as Partial<EditorialWeights>;
+    editorialWeights = normalizeEditorialWeights(parsedWeights);
+  } catch {
+    editorialWeights = { ...DEFAULT_EDITORIAL_WEIGHTS };
+  }
+
   const rawTone = String(row?.['tone'] || 'editorial');
   const tone = (VALID_TONES.has(rawTone) ? rawTone : 'editorial') as AutoPublishConfig['tone'];
-  const rawMode = String(row?.['approval_mode'] || 'approval_required');
-  const approvalMode: AutoApprovalMode = rawMode === 'automatic' ? 'automatic' : 'approval_required';
+  const rawMode = String(row?.['approval_mode'] || 'automatic');
+  const approvalMode: AutoApprovalMode = rawMode === 'approval_required' ? 'approval_required' : 'automatic';
   const tz = String(row?.['timezone'] || KIGALI_TIMEZONE);
 
   return {
     enabled: Boolean(row?.['enabled']),
     paused: Boolean(row?.['paused']),
-    dailyTarget: Math.min(Math.max(Number(row?.['daily_target'] ?? 10), 1), 24),
+    dailyTarget: Math.min(Math.max(Number(row?.['daily_target'] ?? 72), 1), 144),
+    publishIntervalMinutes: Math.min(Math.max(Number(row?.['publish_interval_minutes'] ?? 20), 1), 1440),
     timezone: isValidTimeZone(tz) ? tz : KIGALI_TIMEZONE,
     scheduleTimes,
     selectedAccountIds,
     approvalMode,
     useAi: Boolean(row?.['use_ai']),
     tone,
+    rwandaMinimumShare: Math.min(Math.max(Number(row?.['rwanda_minimum_share'] ?? 30), 0), 100),
+    editorialWeights,
+    maxCatchupPerRun: Math.min(Math.max(Number(row?.['max_catchup_per_run'] ?? 1), 1), 10),
+    catchupMaxAgeMinutes: Math.min(Math.max(Number(row?.['catchup_max_age_minutes'] ?? 120), 0), 1440),
+    duplicateCooldownHours: Math.min(Math.max(Number(row?.['duplicate_cooldown_hours'] ?? 72), 1), 720),
+    approvedRssFeeds: parseApprovedRssFeeds(row?.['approved_rss_feeds_json']),
     lastPlannedDate: String(row?.['last_planned_date'] || ''),
     lastRunAt: row?.['last_run_at'] ? String(row['last_run_at']) : null,
+    lastPublishedAt: row?.['last_published_at'] ? String(row['last_published_at']) : null,
+    lastWorkerTickAt: row?.['last_worker_tick_at'] ? String(row['last_worker_tick_at']) : null,
+    lastWorkerStatus: String(row?.['last_worker_status'] || 'idle'),
     lastError: String(row?.['last_error'] || ''),
     updatedBy: String(row?.['updated_by'] || 'system'),
     updatedAt: String(row?.['updated_at'] || ''),
@@ -137,11 +218,20 @@ export async function ensureDefaultAutoConfig(db: DbClient): Promise<void> {
   if (!existing) {
     await db.run(
       `INSERT INTO auto_publish_config (
-         id, enabled, paused, daily_target, timezone, schedule_times_json,
+         id, enabled, paused, daily_target, publish_interval_minutes, timezone, schedule_times_json,
          selected_account_ids_json, approval_mode, use_ai, tone,
+         rwanda_minimum_share, editorial_weights_json, max_catchup_per_run, catchup_max_age_minutes,
+         duplicate_cooldown_hours, approved_rss_feeds_json,
          last_planned_date, last_error, updated_by, updated_at
-       ) VALUES ('default', ?, ?, 10, 'Africa/Kigali', ?, '[]', 'approval_required', ?, 'editorial', '', '', 'system', ?)`,
-      [false, false, JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), false, new Date().toISOString()],
+       ) VALUES ('default', ?, ?, 72, 20, 'Africa/Kigali', ?, '[]', 'automatic', ?, 'editorial', 30, ?, 1, 120, 72, '[]', '', '', 'system', ?)`,
+      [
+        false,
+        false,
+        JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES),
+        false,
+        JSON.stringify(DEFAULT_EDITORIAL_WEIGHTS),
+        new Date().toISOString(),
+      ],
     );
   }
 }
@@ -186,45 +276,6 @@ export async function releaseWorkerLock(
   ]);
 }
 
-function buildFallbackSlotCopy(
-  article: {
-    title: string;
-    summary: string;
-    article_url: string;
-    category: string;
-    region: string;
-  },
-  platform: SocialPlatform,
-): { title: string; content: string; hashtags: string[] } {
-  const spec = getPlatformSpec(platform);
-  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, ' ').trim()}\n\n` : '';
-  const baseTags = normalizeHashtags([
-    'NewsPlus',
-    article.category || 'WorldNews',
-    article.region || 'Africa',
-  ]);
-
-  if (platform === 'instagram') {
-    return {
-      title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}\n\n${cleanSummary}Read the full report on News+ (newsplus.ink).`,
-      hashtags: normalizeHashtags([...baseTags, 'BreakingNews', 'Journalism']),
-    };
-  }
-  if (platform === 'tiktok') {
-    return {
-      title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}\n\n${cleanSummary}Follow for more updates from News+.`,
-      hashtags: normalizeHashtags([...baseTags, 'NewsTok', 'Update']),
-    };
-  }
-  return {
-    title: article.title.slice(0, spec.maxTitleLength),
-    content: `${article.title}\n\n${cleanSummary}Read the full report on News+: ${article.article_url}`,
-    hashtags: baseTags,
-  };
-}
-
 export function evaluateAutoPublishEligibility(
   article: {
     title: string;
@@ -233,6 +284,8 @@ export function evaluateAutoPublishEligibility(
     image_url: string;
     category?: string;
     region?: string;
+    publisher_name?: string;
+    published_at?: string | null;
   },
   platform: SocialPlatform,
   compliance?: { youtubeAppAudited?: boolean; tiktokAppAudited?: boolean },
@@ -246,13 +299,15 @@ export function evaluateAutoPublishEligibility(
     return { eligible: false, reason: 'Article is missing title or News+ canonical URL.' };
   }
 
-  const copy = buildFallbackSlotCopy(
+  const copy = buildNewsroomFallbackCopy(
     {
       title,
       summary: article.summary || '',
       article_url: articleUrl,
       category: article.category || 'News',
       region: article.region || 'Africa',
+      publisher_name: article.publisher_name || 'News+',
+      published_at: article.published_at ?? null,
     },
     platform,
   );
@@ -358,12 +413,20 @@ export async function updateAutoPublishConfig(
     enabled?: boolean;
     paused?: boolean;
     dailyTarget?: number;
+    publishIntervalMinutes?: number;
     timezone?: string;
     scheduleTimes?: string[];
+    regenerateScheduleTimes?: boolean;
     selectedAccountIds?: string[];
     approvalMode?: AutoApprovalMode;
     useAi?: boolean;
     tone?: AutoPublishConfig['tone'];
+    rwandaMinimumShare?: number;
+    editorialWeights?: Partial<EditorialWeights>;
+    maxCatchupPerRun?: number;
+    catchupMaxAgeMinutes?: number;
+    duplicateCooldownHours?: number;
+    approvedRssFeeds?: ApprovedRssFeed[];
   },
   actor: { id: string; email: string },
   ipAddress = '',
@@ -373,13 +436,23 @@ export async function updateAutoPublishConfig(
 
   const nextEnabled = typeof updates.enabled === 'boolean' ? updates.enabled : current.enabled;
   const nextPaused = typeof updates.paused === 'boolean' ? updates.paused : current.paused;
+  const nextInterval =
+    updates.publishIntervalMinutes !== undefined
+      ? Math.floor(Number(updates.publishIntervalMinutes))
+      : current.publishIntervalMinutes;
+  if (!Number.isFinite(nextInterval) || nextInterval < 1 || nextInterval > 1440) {
+    throw new Error('publishIntervalMinutes must be an integer between 1 and 1440.');
+  }
+
   const nextDailyTarget =
     updates.dailyTarget !== undefined
-      ? Math.min(Math.max(Math.floor(Number(updates.dailyTarget)), 1), 24)
-      : current.dailyTarget;
+      ? Math.floor(Number(updates.dailyTarget))
+      : updates.regenerateScheduleTimes
+        ? Math.min(144, Math.max(1, Math.floor(1440 / Math.max(nextInterval, 10))))
+        : current.dailyTarget;
 
-  if (!Number.isFinite(nextDailyTarget) || nextDailyTarget < 1 || nextDailyTarget > 24) {
-    throw new Error('dailyTarget must be an integer between 1 and 24.');
+  if (!Number.isFinite(nextDailyTarget) || nextDailyTarget < 1 || nextDailyTarget > 144) {
+    throw new Error('dailyTarget must be an integer between 1 and 144.');
   }
 
   const nextTimezone =
@@ -393,7 +466,9 @@ export async function updateAutoPublishConfig(
   const nextScheduleTimes =
     updates.scheduleTimes !== undefined
       ? normalizeScheduleTimes(updates.scheduleTimes)
-      : current.scheduleTimes;
+      : updates.regenerateScheduleTimes
+        ? generateIntervalScheduleTimes(Math.max(nextInterval, 10))
+        : current.scheduleTimes;
 
   let nextSelectedAccountIds = current.selectedAccountIds;
   if (updates.selectedAccountIds !== undefined) {
@@ -430,31 +505,73 @@ export async function updateAutoPublishConfig(
       ? updates.tone
       : current.tone;
 
+  const nextRwandaShare =
+    updates.rwandaMinimumShare !== undefined
+      ? Math.min(Math.max(Math.floor(Number(updates.rwandaMinimumShare)), 0), 100)
+      : current.rwandaMinimumShare;
+
+  const nextWeights =
+    updates.editorialWeights !== undefined
+      ? normalizeEditorialWeights(updates.editorialWeights)
+      : current.editorialWeights;
+
+  const nextMaxCatchup =
+    updates.maxCatchupPerRun !== undefined
+      ? Math.min(Math.max(Math.floor(Number(updates.maxCatchupPerRun)), 1), 10)
+      : current.maxCatchupPerRun;
+
+  const nextCatchupMaxAge =
+    updates.catchupMaxAgeMinutes !== undefined
+      ? Math.min(Math.max(Math.floor(Number(updates.catchupMaxAgeMinutes)), 0), 1440)
+      : current.catchupMaxAgeMinutes;
+
+  const nextCooldownHours =
+    updates.duplicateCooldownHours !== undefined
+      ? Math.min(Math.max(Math.floor(Number(updates.duplicateCooldownHours)), 1), 720)
+      : current.duplicateCooldownHours;
+
+  const nextRssFeeds =
+    updates.approvedRssFeeds !== undefined
+      ? parseApprovedRssFeeds(updates.approvedRssFeeds)
+      : current.approvedRssFeeds;
+
   const now = new Date().toISOString();
+  const autoApprovedIds: string[] = [];
 
   await db.transaction(async (tx) => {
     await tx.run(
       `UPDATE auto_publish_config
-       SET enabled = ?, paused = ?, daily_target = ?, timezone = ?, schedule_times_json = ?,
-           selected_account_ids_json = ?, approval_mode = ?, use_ai = ?, tone = ?,
+       SET enabled = ?, paused = ?, daily_target = ?, publish_interval_minutes = ?,
+           timezone = ?, schedule_times_json = ?, selected_account_ids_json = ?,
+           approval_mode = ?, use_ai = ?, tone = ?,
+           rwanda_minimum_share = ?, editorial_weights_json = ?,
+           max_catchup_per_run = ?, catchup_max_age_minutes = ?, duplicate_cooldown_hours = ?,
+           approved_rss_feeds_json = ?,
            last_error = '', updated_by = ?, updated_at = ?
        WHERE id = 'default'`,
       [
         nextEnabled,
         nextPaused,
         nextDailyTarget,
+        nextInterval,
         nextTimezone,
         JSON.stringify(nextScheduleTimes),
         JSON.stringify(nextSelectedAccountIds),
         nextApprovalMode,
         nextUseAi,
         nextTone,
+        nextRwandaShare,
+        JSON.stringify(nextWeights),
+        nextMaxCatchup,
+        nextCatchupMaxAge,
+        nextCooldownHours,
+        JSON.stringify(nextRssFeeds),
         actor.email,
         now,
       ],
     );
 
-    // If switching from 'automatic' back to 'approval_required', demote un-published auto-policy scheduled posts
+    // Switching from 'automatic' back to 'approval_required': demote un-published auto-policy scheduled posts
     if (current.approvalMode === 'automatic' && nextApprovalMode === 'approval_required') {
       await tx.run(
         `UPDATE posts
@@ -462,6 +579,8 @@ export async function updateAutoPublishConfig(
              approval_required = ?,
              approved_by = NULL,
              approved_at = NULL,
+             approval_policy = 'manual-approval-required',
+             approval_reason = 'Switched to manual approval fallback mode.',
              updated_at = ?
          WHERE auto_scheduled = ?
            AND status = 'scheduled'
@@ -476,6 +595,56 @@ export async function updateAutoPublishConfig(
          ) AND status = 'scheduled'`,
         [now, true],
       );
+    }
+
+    // Switching from 'approval_required' to 'automatic': promote queued auto-scheduled pending posts that pass factuality
+    if (current.approvalMode === 'approval_required' && nextApprovalMode === 'automatic') {
+      const pendingAutoPosts = await tx.query<{
+        id: string;
+        title: string;
+        article_title: string;
+        article_summary: string;
+        article_url: string;
+        editorial_category: string;
+      }>(
+        `SELECT id, title, article_title, article_summary, article_url, editorial_category
+         FROM posts
+         WHERE auto_scheduled = ? AND status = 'pending_approval'`,
+        [true],
+      );
+      for (const p of pendingAutoPosts) {
+        const cat = (p.editorial_category || 'other') as EditorialCategory;
+        const factuality = evaluateEditorialFactuality(
+          {
+            title: p.article_title || p.title,
+            summary: p.article_summary,
+            article_url: p.article_url,
+          },
+          cat,
+        );
+        if (factuality.requiresManualReview) continue;
+        const policy = 'auto-24x7-editorial';
+        const reason = 'Auto-approved upon enabling automatic approval policy.';
+        await tx.run(
+          `UPDATE posts
+           SET status = 'scheduled',
+               approval_required = ?,
+               approved_by = ?,
+               approved_at = ?,
+               approval_policy = ?,
+               approval_reason = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'pending_approval'`,
+          [false, `auto-policy:${actor.email}`, now, policy, reason, now, p.id],
+        );
+        await tx.run(
+          `UPDATE auto_publish_slots
+           SET status = 'scheduled', reason = ?, updated_at = ?
+           WHERE post_id = ? AND status = 'pending_approval'`,
+          [reason, now, p.id],
+        );
+        autoApprovedIds.push(p.id);
+      }
     }
 
     // Sync paused slot statuses if paused toggled directly via config update
@@ -502,13 +671,25 @@ export async function updateAutoPublishConfig(
     }
   });
 
+  for (const approvedPostId of autoApprovedIds) {
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: 'post.auto_approved',
+      resourceType: 'post',
+      resourceId: approvedPostId,
+      details: 'Policy=auto-24x7-editorial; Reason=Auto-approved upon enabling automatic approval policy.',
+      ipAddress,
+    });
+  }
+
   await recordAuditLog({
     actorId: actor.id,
     actorEmail: actor.email,
     action: 'auto_publish.config_updated',
     resourceType: 'auto_publish_config',
     resourceId: 'default',
-    details: `enabled=${nextEnabled}, paused=${nextPaused}, target=${nextDailyTarget}, tz=${nextTimezone}, mode=${nextApprovalMode}, accounts=${nextSelectedAccountIds.length}`,
+    details: `enabled=${nextEnabled}, paused=${nextPaused}, interval=${nextInterval}m, target=${nextDailyTarget}, rwandaMin=${nextRwandaShare}%, tz=${nextTimezone}, mode=${nextApprovalMode}, accounts=${nextSelectedAccountIds.length}`,
     ipAddress,
   });
 
@@ -603,11 +784,486 @@ export interface PlanDailyResult {
   reason?: string;
 }
 
+async function planForSingleDate(params: {
+  db: DbClient;
+  config: AutoPublishConfig;
+  targetDate: string;
+  slotTimes: string[];
+  accounts: Array<{ id: string; platform: string; display_name: string; status: string }>;
+  referenceDate: Date;
+  includePastSlots: boolean;
+  actorId: string;
+  actorEmail: string;
+  articles: EditorialCandidateArticle[];
+  recentCooldownPosts: RecentDedupPostRef[];
+  postedArticleAccounts: Set<string>;
+  usedNormalizedUrlsInRun: Set<string>;
+  usedTitlesInRun: string[];
+  baselineWindowTotal: number;
+  baselineWindowRwanda: number;
+  baselineCategoryCounts: Record<EditorialCategory, number>;
+}): Promise<PlanDailyResult> {
+  const {
+    db,
+    config,
+    targetDate,
+    slotTimes,
+    accounts,
+    referenceDate,
+    includePastSlots,
+    actorId,
+    actorEmail,
+    articles,
+    recentCooldownPosts,
+    postedArticleAccounts,
+    usedNormalizedUrlsInRun,
+    usedTitlesInRun,
+  } = params;
+
+  const existingSlots = await db.query<{
+    slot_index: number;
+    article_id: string | null;
+    status: string;
+  }>(
+    `SELECT slot_index, article_id, status
+     FROM auto_publish_slots
+     WHERE schedule_date = ?`,
+    [targetDate],
+  );
+
+  const occupiedSlotIndexes = new Set<number>(
+    existingSlots.filter((s) => s.status !== 'cancelled').map((s) => Number(s.slot_index)),
+  );
+  const usedArticlesForDate = new Set<string>(
+    existingSlots
+      .filter((s) => s.article_id && s.status !== 'cancelled')
+      .map((s) => String(s.article_id)),
+  );
+
+  const compliance = {
+    youtubeAppAudited: isYouTubeAppAudited(),
+    tiktokAppAudited: isTikTokAppAudited(),
+  };
+
+  const approvalByPolicy = `auto-policy:${config.updatedBy || actorEmail}`;
+  let windowTotal = params.baselineWindowTotal;
+  let windowRwanda = params.baselineWindowRwanda;
+  const categoryCounts = { ...params.baselineCategoryCounts };
+
+  let plannedSlots = 0;
+  let createdPosts = 0;
+  let skippedSlots = 0;
+  let skippedDestinations = 0;
+
+  for (let slotIndex = 0; slotIndex < slotTimes.length; slotIndex++) {
+    if (occupiedSlotIndexes.has(slotIndex)) {
+      continue;
+    }
+
+    const slotTime = slotTimes[slotIndex];
+    const scheduledAt = zonedLocalToUtcIso(targetDate, slotTime, config.timezone);
+    const nowIso = new Date().toISOString();
+
+    if (
+      !includePastSlots &&
+      new Date(scheduledAt).getTime() < referenceDate.getTime() - 5 * 60 * 1000
+    ) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : 'linkedin',
+          'Slot time already passed before daily queue planner executed.',
+          nowIso,
+          nowIso,
+        ],
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+
+    // Determine whether Rwanda quota boost is needed for this slot
+    const currentRwandaShare = windowTotal > 0 ? (windowRwanda / windowTotal) * 100 : 0;
+    const needsRwandaBoost =
+      config.rwandaMinimumShare > 0 && currentRwandaShare < config.rwandaMinimumShare;
+
+    const totalCats = Math.max(
+      1,
+      categoryCounts.sports +
+        categoryCounts.entertainment +
+        categoryCounts.politics +
+        categoryCounts.business_tech +
+        categoryCounts.other,
+    );
+    const categoryShares: Record<EditorialCategory, number> = {
+      sports: categoryCounts.sports / totalCats,
+      entertainment: categoryCounts.entertainment / totalCats,
+      politics: categoryCounts.politics / totalCats,
+      business_tech: categoryCounts.business_tech / totalCats,
+      other: categoryCounts.other / totalCats,
+    };
+
+    let chosenArticle: EditorialCandidateArticle | null = null;
+    let chosenCategory: EditorialCategory = 'other';
+    let chosenIsRwanda = false;
+    let chosenScore = -Infinity;
+    let eligibleTargets: Array<{
+      account: (typeof accounts)[number];
+      platform: SocialPlatform;
+      mediaItems: PostMediaItem[];
+      platformConfig: PlatformPostConfig;
+    }> = [];
+    let skippedTargets: Array<{
+      account: (typeof accounts)[number];
+      platform: SocialPlatform;
+      reason: string;
+    }> = [];
+
+    for (const candidate of articles) {
+      if (usedArticlesForDate.has(candidate.id)) continue;
+      if (
+        isArticleDuplicateInCooldown(
+          candidate,
+          recentCooldownPosts,
+          usedNormalizedUrlsInRun,
+          usedTitlesInRun,
+        )
+      ) {
+        continue;
+      }
+
+      const candEligible: typeof eligibleTargets = [];
+      const candSkipped: typeof skippedTargets = [];
+
+      for (const acc of accounts) {
+        const platform: SocialPlatform = isValidSocialPlatform(acc.platform)
+          ? acc.platform
+          : 'linkedin';
+        if (postedArticleAccounts.has(`${candidate.id}:${acc.id}`)) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: `Article already exists for ${acc.display_name} (${platform}).`,
+          });
+          continue;
+        }
+        const evalRes = evaluateAutoPublishEligibility(candidate, platform, compliance);
+        if (!evalRes.eligible) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: evalRes.reason,
+          });
+          continue;
+        }
+        candEligible.push({
+          account: acc,
+          platform,
+          mediaItems: evalRes.mediaItems,
+          platformConfig: evalRes.platformConfig,
+        });
+      }
+
+      if (candEligible.length === 0) continue;
+
+      const editorialCategory =
+        (candidate.editorial_category as EditorialCategory) || classifyEditorialCategory(candidate);
+      const rwandaRel =
+        candidate.is_rwanda !== undefined
+          ? {
+              isRwanda: Boolean(candidate.is_rwanda),
+              confidence: Number(candidate.rwanda_confidence ?? (candidate.is_rwanda ? 70 : 0)),
+            }
+          : classifyRwandaRelevance(candidate);
+
+      const score = scoreEditorialCandidate({
+        article: candidate,
+        editorialCategory,
+        isRwanda: rwandaRel.isRwanda,
+        rwandaConfidence: rwandaRel.confidence,
+        needsRwandaBoost,
+        categoryShares,
+        weights: config.editorialWeights,
+        referenceDate,
+      });
+
+      if (score > chosenScore) {
+        chosenScore = score;
+        chosenArticle = candidate;
+        chosenCategory = editorialCategory;
+        chosenIsRwanda = rwandaRel.isRwanda;
+        eligibleTargets = candEligible;
+        skippedTargets = candSkipped;
+      }
+    }
+
+    if (!chosenArticle) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : 'linkedin',
+          'No remaining eligible non-duplicate News+ articles available for this slot.',
+          nowIso,
+          nowIso,
+        ],
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+
+    usedArticlesForDate.add(chosenArticle.id);
+    const normUrl = normalizeUrlForDedup(chosenArticle.original_url || chosenArticle.article_url);
+    if (normUrl) usedNormalizedUrlsInRun.add(normUrl);
+    const normAltUrl = normalizeUrlForDedup(chosenArticle.article_url);
+    if (normAltUrl) usedNormalizedUrlsInRun.add(normAltUrl);
+    usedTitlesInRun.push(chosenArticle.title);
+
+    occupiedSlotIndexes.add(slotIndex);
+    plannedSlots += 1;
+    windowTotal += 1;
+    if (chosenIsRwanda) windowRwanda += 1;
+    categoryCounts[chosenCategory] += 1;
+
+    // Optional AI generation across eligible platforms for this slot (with deterministic newsroom fallback)
+    const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
+    let aiCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
+    if (config.useAi && getEffectiveGeminiApiKey()) {
+      try {
+        aiCopies = await generateMultiPlatformArticleDrafts({
+          platforms: distinctPlatforms,
+          title: chosenArticle.title,
+          summary: chosenArticle.summary,
+          articleUrl: chosenArticle.article_url,
+          category: chosenArticle.category,
+          region: chosenArticle.region,
+          publisherName: chosenArticle.publisher_name,
+          publishedAt: chosenArticle.published_at,
+          tone: config.tone,
+        });
+      } catch {
+        aiCopies = {};
+      }
+    }
+
+    const distributionGroupId = crypto.randomUUID();
+    const factuality = evaluateEditorialFactuality(chosenArticle, chosenCategory);
+    const isAutoApproved = config.approvalMode === 'automatic' && !factuality.requiresManualReview;
+    const postStatus: PostStatus = isAutoApproved ? 'scheduled' : 'pending_approval';
+    const slotStatus: AutoSlotStatus = isAutoApproved ? 'scheduled' : 'pending_approval';
+    const approvalPolicy =
+      config.approvalMode === 'automatic'
+        ? factuality.requiresManualReview
+          ? 'factuality-hold'
+          : 'auto-24x7-editorial'
+        : 'manual-approval-required';
+    const approvalReason =
+      config.approvalMode === 'automatic'
+        ? factuality.requiresManualReview
+          ? factuality.reason
+          : 'Auto-approved under active 24/7 newsroom publishing policy after attribution and factuality checks.'
+        : 'Manual approval fallback mode is active.';
+
+    for (const target of eligibleTargets) {
+      const copy =
+        aiCopies[target.platform] ??
+        buildNewsroomFallbackCopy(
+          {
+            ...chosenArticle,
+            editorial_category: chosenCategory,
+            is_rwanda: chosenIsRwanda,
+          },
+          target.platform,
+        );
+      const hashtags = normalizeHashtags(copy.hashtags);
+      let content = copy.content.trim();
+      if (
+        (target.platform === 'linkedin' || target.platform === 'facebook') &&
+        !content.includes(chosenArticle.article_url)
+      ) {
+        content = `${content}\n\nRead full coverage on News+: ${chosenArticle.article_url}`;
+      }
+
+      const postId = crypto.randomUUID();
+      const mediaUrls = target.mediaItems.map((m) => m.url);
+      const idempotencyKey = `auto-${targetDate}-${slotIndex}-${chosenArticle.external_id}-${target.account.id}-${crypto.randomBytes(4).toString('hex')}`;
+
+      const insertedPost = await db.transaction(async (tx) => {
+        const slotInsert = await tx.run(
+          `INSERT INTO auto_publish_slots (
+             id, schedule_date, slot_index, slot_time, scheduled_at,
+             article_id, article_title, post_id, account_id, platform,
+             status, reason, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            crypto.randomUUID(),
+            targetDate,
+            slotIndex,
+            slotTime,
+            scheduledAt,
+            chosenArticle!.id,
+            chosenArticle!.title,
+            target.account.id,
+            target.platform,
+            slotStatus,
+            approvalReason,
+            nowIso,
+            nowIso,
+          ],
+        );
+
+        if (slotInsert.changes === 0) {
+          return false;
+        }
+
+        await tx.run(
+          `INSERT INTO posts (
+             id, title, content, hashtags_json, media_urls_json, media_items_json,
+             platform_config_json, distribution_group_id, article_id,
+             article_url, article_title, article_summary, article_image_url,
+             account_id, platform, status, ai_generated, approval_required,
+             approved_by, approved_at, scheduled_at,
+             auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
+             editorial_category, is_rwanda, approval_policy, approval_reason,
+             idempotency_key, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            postId,
+            copy.title || chosenArticle!.title,
+            content,
+            JSON.stringify(hashtags),
+            JSON.stringify(mediaUrls),
+            JSON.stringify(target.mediaItems),
+            JSON.stringify(target.platformConfig),
+            distributionGroupId,
+            chosenArticle!.id,
+            chosenArticle!.article_url,
+            chosenArticle!.title,
+            chosenArticle!.summary,
+            chosenArticle!.image_url,
+            target.account.id,
+            target.platform,
+            postStatus,
+            Boolean(aiCopies[target.platform]),
+            !isAutoApproved,
+            isAutoApproved ? approvalByPolicy : null,
+            isAutoApproved ? nowIso : null,
+            scheduledAt,
+            true,
+            targetDate,
+            slotTime,
+            false,
+            chosenCategory,
+            chosenIsRwanda,
+            approvalPolicy,
+            approvalReason,
+            idempotencyKey,
+            actorEmail,
+            nowIso,
+            nowIso,
+          ],
+        );
+
+        await tx.run(
+          `UPDATE auto_publish_slots SET post_id = ?, updated_at = ?
+           WHERE schedule_date = ? AND slot_index = ? AND account_id = ? AND status <> 'cancelled'`,
+          [postId, nowIso, targetDate, slotIndex, target.account.id],
+        );
+
+        await tx.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ? AND status = 'new'`, [
+          chosenArticle!.id,
+        ]);
+
+        return true;
+      });
+
+      if (insertedPost) {
+        postedArticleAccounts.add(`${chosenArticle.id}:${target.account.id}`);
+        createdPosts += 1;
+
+        if (isAutoApproved) {
+          await recordAuditLog({
+            actorId,
+            actorEmail,
+            action: 'post.auto_approved',
+            resourceType: 'post',
+            resourceId: postId,
+            details: `Policy=${approvalPolicy}; Category=${chosenCategory}; Rwanda=${chosenIsRwanda}; Reason=${approvalReason}`,
+          });
+        } else if (config.approvalMode === 'automatic' && factuality.requiresManualReview) {
+          await recordAuditLog({
+            actorId,
+            actorEmail,
+            action: 'post.auto_approval_held',
+            resourceType: 'post',
+            resourceId: postId,
+            details: `Policy=${approvalPolicy}; Reason=${approvalReason}`,
+          });
+        }
+      }
+    }
+
+    for (const skipped of skippedTargets) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'skipped', ?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          chosenArticle.id,
+          chosenArticle.title,
+          skipped.account.id,
+          skipped.platform,
+          skipped.reason,
+          nowIso,
+          nowIso,
+        ],
+      );
+      skippedDestinations += 1;
+    }
+  }
+
+  return {
+    scheduleDate: targetDate,
+    plannedSlots,
+    createdPosts,
+    skippedSlots,
+    skippedDestinations,
+  };
+}
+
 export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Promise<PlanDailyResult> {
   const db = await getDb();
   const config = await getAutoPublishConfig();
   const referenceDate = options.referenceDate ?? new Date();
-  const todayInZone = getZonedDateAndTimeParts(referenceDate, config.timezone).date;
+  const zonedNow = getZonedDateAndTimeParts(referenceDate, config.timezone);
+  const todayInZone = zonedNow.date;
 
   if (!config.enabled && !options.allowWhenDisabled) {
     return {
@@ -630,16 +1286,29 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
     };
   }
 
-  const slotTimes = resolveEffectiveSlotTimes(config.scheduleTimes, config.dailyTarget);
+  const slotTimes = resolveEffectiveSlotTimes(
+    config.scheduleTimes,
+    config.dailyTarget,
+    config.publishIntervalMinutes,
+  );
 
-  // Determine target date: if caller didn't force a date and ALL slots for today are already >5min in the past,
-  // automatically plan for tomorrow in the configured timezone so nothing bursts stale posts.
+  // Determine target date(s): support 24/7 operation across midnight seamlessly
   let targetDate = options.scheduleDate || todayInZone;
+  let lookaheadTomorrowDate: string | null = null;
+
   if (!options.scheduleDate && !options.includePastSlots) {
     const lastTime = slotTimes[slotTimes.length - 1];
     const lastIso = zonedLocalToUtcIso(todayInZone, lastTime, config.timezone);
     if (new Date(lastIso).getTime() < referenceDate.getTime() - 5 * 60 * 1000) {
       targetDate = addDaysToDateStr(todayInZone, 1);
+    } else {
+      const remainingFutureSlots = slotTimes.filter((t) => {
+        const iso = zonedLocalToUtcIso(todayInZone, t, config.timezone);
+        return new Date(iso).getTime() >= referenceDate.getTime() - 5 * 60 * 1000;
+      });
+      if (remainingFutureSlots.length <= 4 || zonedNow.time >= '22:00') {
+        lookaheadTomorrowDate = addDaysToDateStr(todayInZone, 1);
+      }
     }
   }
 
@@ -693,347 +1362,127 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
   const countArticlesRow = await db.get<{ cnt: number }>(
     `SELECT COUNT(*) as cnt FROM news_articles WHERE status <> 'ignored'`,
   );
-  if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < slotTimes.length) {
+  if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < Math.min(30, slotTimes.length)) {
     try {
-      await syncNewsPlusArticles(30);
+      await syncNewsPlusArticles(50, config.approvedRssFeeds);
     } catch {
       // Non-fatal: continue with existing stored News+ articles if network sync fails
     }
   }
 
-  const existingSlots = await db.query<{
-    slot_index: number;
-    article_id: string | null;
-    status: string;
-  }>(
-    `SELECT slot_index, article_id, status
-     FROM auto_publish_slots
-     WHERE schedule_date = ?`,
-    [targetDate],
-  );
-
-  const occupiedSlotIndexes = new Set<number>(
-    existingSlots.filter((s) => s.status !== 'cancelled').map((s) => Number(s.slot_index)),
-  );
-  const usedArticlesForDate = new Set<string>(
-    existingSlots
-      .filter((s) => s.article_id && s.status !== 'cancelled')
-      .map((s) => String(s.article_id)),
-  );
-
-  const articles = await db.query<{
-    id: string;
-    external_id: string;
-    title: string;
-    article_url: string;
-    summary: string;
-    image_url: string;
-    category: string;
-    region: string;
-    publisher_name: string;
-  }>(
-    `SELECT id, external_id, title, article_url, summary, image_url, category, region, publisher_name
+  const articles = await db.query<EditorialCandidateArticle>(
+    `SELECT id, external_id, title, article_url, original_url, summary, image_url,
+            category, region, publisher_name, published_at, fetched_at,
+            editorial_category, is_rwanda, rwanda_confidence, normalized_url, normalized_title
      FROM news_articles
      WHERE status <> 'ignored'
      ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
-     LIMIT 150`,
+     LIMIT 300`,
   );
 
+  const cooldownCutoffIso = new Date(
+    referenceDate.getTime() - config.duplicateCooldownHours * 3_600_000,
+  ).toISOString();
+
   const existingPostsRows = await db.query<{
-    article_id: string;
+    article_id: string | null;
     account_id: string | null;
     platform: string;
+    article_url: string;
+    article_title: string;
+    title: string;
+    editorial_category: string | null;
+    is_rwanda: number | boolean | null;
+    created_at: string;
+    published_at: string | null;
   }>(
-    `SELECT article_id, account_id, platform
+    `SELECT article_id, account_id, platform, article_url, article_title, title,
+            editorial_category, is_rwanda, created_at, published_at
      FROM posts
-     WHERE article_id IS NOT NULL AND status <> 'cancelled'`,
+     WHERE status <> 'cancelled'`,
   );
+
   const postedArticleAccounts = new Set<string>();
+  const recentCooldownPosts: RecentDedupPostRef[] = [];
+
   for (const r of existingPostsRows) {
     if (r.article_id && r.account_id) {
       postedArticleAccounts.add(`${r.article_id}:${r.account_id}`);
     }
+    const activityTs = r.published_at || r.created_at;
+    if (!activityTs || activityTs >= cooldownCutoffIso) {
+      recentCooldownPosts.push({
+        article_id: r.article_id,
+        account_id: r.account_id,
+        article_url: r.article_url || '',
+        article_title: r.article_title || '',
+        title: r.title || '',
+        editorial_category: r.editorial_category,
+        is_rwanda: r.is_rwanda,
+      });
+    }
   }
 
-  const compliance = {
-    youtubeAppAudited: isYouTubeAppAudited(),
-    tiktokAppAudited: isTikTokAppAudited(),
+  const coverage = await computeEditorialCoverageMetrics(db, referenceDate, config);
+  const categoryCounts: Record<EditorialCategory, number> = {
+    sports: 0,
+    entertainment: 0,
+    politics: 0,
+    business_tech: 0,
+    other: 0,
   };
+  for (const item of coverage.topicDistribution) {
+    categoryCounts[item.category] = item.publishedCount;
+  }
 
   const actorId = options.actor?.id || 'system-worker';
   const actorEmail = options.actor?.email || 'scheduler@newsplus.ink';
-  const approvalByPolicy = `auto-policy:${config.updatedBy || actorEmail}`;
+  const usedNormalizedUrlsInRun = new Set<string>();
+  const usedTitlesInRun: string[] = [];
 
-  let plannedSlots = 0;
-  let createdPosts = 0;
-  let skippedSlots = 0;
-  let skippedDestinations = 0;
+  const primaryResult = await planForSingleDate({
+    db,
+    config,
+    targetDate,
+    slotTimes,
+    accounts,
+    referenceDate,
+    includePastSlots: Boolean(options.includePastSlots),
+    actorId,
+    actorEmail,
+    articles,
+    recentCooldownPosts,
+    postedArticleAccounts,
+    usedNormalizedUrlsInRun,
+    usedTitlesInRun,
+    baselineWindowTotal: coverage.rwandaCoverage.totalPublished + coverage.rwandaCoverage.plannedTotalToday,
+    baselineWindowRwanda: coverage.rwandaCoverage.rwandaPublished + coverage.rwandaCoverage.plannedRwandaToday,
+    baselineCategoryCounts: categoryCounts,
+  });
 
-  for (let slotIndex = 0; slotIndex < slotTimes.length; slotIndex++) {
-    if (occupiedSlotIndexes.has(slotIndex)) {
-      continue;
-    }
-
-    const slotTime = slotTimes[slotIndex];
-    const scheduledAt = zonedLocalToUtcIso(targetDate, slotTime, config.timezone);
-    const nowIso = new Date().toISOString();
-
-    if (
-      !options.includePastSlots &&
-      new Date(scheduledAt).getTime() < referenceDate.getTime() - 5 * 60 * 1000
-    ) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : 'linkedin',
-          'Slot time already passed before daily queue planner executed.',
-          nowIso,
-          nowIso,
-        ],
-      );
-      skippedSlots += 1;
-      occupiedSlotIndexes.add(slotIndex);
-      continue;
-    }
-
-    // Find the first unused News+ article that has at least 1 eligible, non-duplicate destination
-    let chosenArticle: (typeof articles)[number] | null = null;
-    let eligibleTargets: Array<{
-      account: (typeof accounts)[number];
-      platform: SocialPlatform;
-      mediaItems: PostMediaItem[];
-      platformConfig: PlatformPostConfig;
-    }> = [];
-    let skippedTargets: Array<{
-      account: (typeof accounts)[number];
-      platform: SocialPlatform;
-      reason: string;
-    }> = [];
-
-    for (const candidate of articles) {
-      if (usedArticlesForDate.has(candidate.id)) continue;
-
-      const candEligible: typeof eligibleTargets = [];
-      const candSkipped: typeof skippedTargets = [];
-
-      for (const acc of accounts) {
-        const platform: SocialPlatform = isValidSocialPlatform(acc.platform)
-          ? acc.platform
-          : 'linkedin';
-        if (postedArticleAccounts.has(`${candidate.id}:${acc.id}`)) {
-          candSkipped.push({
-            account: acc,
-            platform,
-            reason: `Article already exists for ${acc.display_name} (${platform}).`,
-          });
-          continue;
-        }
-        const evalRes = evaluateAutoPublishEligibility(candidate, platform, compliance);
-        if (!evalRes.eligible) {
-          candSkipped.push({
-            account: acc,
-            platform,
-            reason: evalRes.reason,
-          });
-          continue;
-        }
-        candEligible.push({
-          account: acc,
-          platform,
-          mediaItems: evalRes.mediaItems,
-          platformConfig: evalRes.platformConfig,
-        });
-      }
-
-      if (candEligible.length > 0) {
-        chosenArticle = candidate;
-        eligibleTargets = candEligible;
-        skippedTargets = candSkipped;
-        break;
-      }
-    }
-
-    if (!chosenArticle) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : 'linkedin',
-          'No remaining eligible un-published News+ articles available for this slot.',
-          nowIso,
-          nowIso,
-        ],
-      );
-      skippedSlots += 1;
-      occupiedSlotIndexes.add(slotIndex);
-      continue;
-    }
-
-    usedArticlesForDate.add(chosenArticle.id);
-    occupiedSlotIndexes.add(slotIndex);
-    plannedSlots += 1;
-
-    // Optional AI generation across eligible platforms for this slot
-    const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
-    let aiCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
-    if (config.useAi && getEffectiveGeminiApiKey()) {
-      try {
-        aiCopies = await generateMultiPlatformArticleDrafts({
-          platforms: distinctPlatforms,
-          title: chosenArticle.title,
-          summary: chosenArticle.summary,
-          articleUrl: chosenArticle.article_url,
-          category: chosenArticle.category,
-          region: chosenArticle.region,
-          publisherName: chosenArticle.publisher_name,
-          tone: config.tone,
-        });
-      } catch {
-        aiCopies = {};
-      }
-    }
-
-    const distributionGroupId = crypto.randomUUID();
-    const isAutoApproved = config.approvalMode === 'automatic';
-    const postStatus: PostStatus = isAutoApproved ? 'scheduled' : 'pending_approval';
-    const slotStatus: AutoSlotStatus = isAutoApproved ? 'scheduled' : 'pending_approval';
-
-    for (const target of eligibleTargets) {
-      const copy =
-        aiCopies[target.platform] ?? buildFallbackSlotCopy(chosenArticle, target.platform);
-      const hashtags = normalizeHashtags(copy.hashtags);
-      let content = copy.content.trim();
-      if (
-        (target.platform === 'linkedin' || target.platform === 'facebook') &&
-        !content.includes(chosenArticle.article_url)
-      ) {
-        content = `${content}\n\nRead full coverage on News+: ${chosenArticle.article_url}`;
-      }
-
-      const postId = crypto.randomUUID();
-      const mediaUrls = target.mediaItems.map((m) => m.url);
-      const idempotencyKey = `auto-${targetDate}-${slotIndex}-${chosenArticle.external_id}-${target.account.id}-${crypto.randomBytes(4).toString('hex')}`;
-
-      await db.transaction(async (tx) => {
-        await tx.run(
-          `INSERT INTO posts (
-             id, title, content, hashtags_json, media_urls_json, media_items_json,
-             platform_config_json, distribution_group_id, article_id,
-             article_url, article_title, article_summary, article_image_url,
-             account_id, platform, status, ai_generated, approval_required,
-             approved_by, approved_at, scheduled_at,
-             auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
-             idempotency_key, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            postId,
-            copy.title || chosenArticle!.title,
-            content,
-            JSON.stringify(hashtags),
-            JSON.stringify(mediaUrls),
-            JSON.stringify(target.mediaItems),
-            JSON.stringify(target.platformConfig),
-            distributionGroupId,
-            chosenArticle!.id,
-            chosenArticle!.article_url,
-            chosenArticle!.title,
-            chosenArticle!.summary,
-            chosenArticle!.image_url,
-            target.account.id,
-            target.platform,
-            postStatus,
-            Boolean(aiCopies[target.platform]),
-            !isAutoApproved,
-            isAutoApproved ? approvalByPolicy : null,
-            isAutoApproved ? nowIso : null,
-            scheduledAt,
-            true,
-            targetDate,
-            slotTime,
-            false,
-            idempotencyKey,
-            actorEmail,
-            nowIso,
-            nowIso,
-          ],
-        );
-
-        await tx.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ? AND status = 'new'`, [
-          chosenArticle!.id,
-        ]);
-
-        await tx.run(
-          `INSERT INTO auto_publish_slots (
-             id, schedule_date, slot_index, slot_time, scheduled_at,
-             article_id, article_title, post_id, account_id, platform,
-             status, reason, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            crypto.randomUUID(),
-            targetDate,
-            slotIndex,
-            slotTime,
-            scheduledAt,
-            chosenArticle!.id,
-            chosenArticle!.title,
-            postId,
-            target.account.id,
-            target.platform,
-            slotStatus,
-            isAutoApproved
-              ? 'Queued for automatic scheduled publishing.'
-              : 'Prepared by auto-scheduler; awaiting Admin approval.',
-            nowIso,
-            nowIso,
-          ],
-        );
-      });
-
-      postedArticleAccounts.add(`${chosenArticle.id}:${target.account.id}`);
-      createdPosts += 1;
-    }
-
-    for (const skipped of skippedTargets) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          chosenArticle.id,
-          chosenArticle.title,
-          skipped.account.id,
-          skipped.platform,
-          skipped.reason,
-          nowIso,
-          nowIso,
-        ],
-      );
-      skippedDestinations += 1;
-    }
+  if (lookaheadTomorrowDate) {
+    await planForSingleDate({
+      db,
+      config,
+      targetDate: lookaheadTomorrowDate,
+      slotTimes,
+      accounts,
+      referenceDate,
+      includePastSlots: false,
+      actorId,
+      actorEmail,
+      articles,
+      recentCooldownPosts,
+      postedArticleAccounts,
+      usedNormalizedUrlsInRun,
+      usedTitlesInRun,
+      baselineWindowTotal:
+        coverage.rwandaCoverage.totalPublished +
+        coverage.rwandaCoverage.plannedTotalToday +
+        primaryResult.plannedSlots,
+      baselineWindowRwanda: coverage.rwandaCoverage.rwandaPublished + coverage.rwandaCoverage.plannedRwandaToday,
+      baselineCategoryCounts: categoryCounts,
+    });
   }
 
   const doneNow = new Date().toISOString();
@@ -1044,32 +1493,29 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
     [targetDate, doneNow, doneNow],
   );
 
-  if (plannedSlots > 0 || createdPosts > 0) {
+  if (primaryResult.plannedSlots > 0 || primaryResult.createdPosts > 0) {
     await recordAuditLog({
       actorId,
       actorEmail,
       action: 'auto_publish.daily_planned',
       resourceType: 'auto_publish_config',
       resourceId: targetDate,
-      details: `Planned ${plannedSlots} slots (${createdPosts} posts, ${skippedSlots} skipped slots, ${skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`,
+      details: `Planned ${primaryResult.plannedSlots} slots (${primaryResult.createdPosts} posts, ${primaryResult.skippedSlots} skipped slots, ${primaryResult.skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`,
     });
   }
 
-  return {
-    scheduleDate: targetDate,
-    plannedSlots,
-    createdPosts,
-    skippedSlots,
-    skippedDestinations,
-  };
+  return primaryResult;
 }
 
-export async function getAutoPublishDashboardStatus(scheduleDateOverride?: string): Promise<AutoPublishStatusResponse> {
+export async function getAutoPublishDashboardStatus(
+  scheduleDateOverride?: string,
+  referenceDate?: Date,
+): Promise<AutoPublishStatusResponse> {
   const db = await getDb();
   const config = await getAutoPublishConfig();
-  const todayInZone = getZonedDateAndTimeParts(new Date(), config.timezone).date;
+  const now = referenceDate ?? new Date();
+  const todayInZone = getZonedDateAndTimeParts(now, config.timezone).date;
 
-  // Show today's date, or if today has no slots and tomorrow was planned, still query today by default (or override)
   const scheduleDate = scheduleDateOverride || todayInZone;
 
   let participatingAccounts: SocialAccountSummary[] = [];
@@ -1122,7 +1568,11 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
             p.is_paused as post_is_paused,
             p.retry_count as post_retry_count,
             p.error_message as post_error_message,
-            p.platform_url as post_platform_url
+            p.platform_url as post_platform_url,
+            p.editorial_category as post_editorial_category,
+            p.is_rwanda as post_is_rwanda,
+            p.approval_policy as post_approval_policy,
+            p.approval_reason as post_approval_reason
      FROM auto_publish_slots s
      LEFT JOIN social_accounts sa ON sa.id = s.account_id
      LEFT JOIN posts p ON p.id = s.post_id
@@ -1165,6 +1615,14 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
       retryCount: Number(r['post_retry_count'] ?? 0),
       errorMessage: String(r['post_error_message'] || r['reason'] || ''),
       platformUrl: String(r['post_platform_url'] || ''),
+      editorialCategory: (r['post_editorial_category']
+        ? String(r['post_editorial_category'])
+        : undefined) as EditorialCategory | undefined,
+      isRwanda: r['post_is_rwanda'] !== null && r['post_is_rwanda'] !== undefined
+        ? Boolean(r['post_is_rwanda'])
+        : undefined,
+      approvalPolicy: r['post_approval_policy'] ? String(r['post_approval_policy']) : undefined,
+      approvalReason: r['post_approval_reason'] ? String(r['post_approval_reason']) : undefined,
       reason: String(r['reason'] || ''),
       createdAt: String(r['created_at'] || ''),
       updatedAt: String(r['updated_at'] || ''),
@@ -1176,9 +1634,53 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
     todaySlots.filter((s) => s.articleId && s.status !== 'skipped' && s.status !== 'cancelled').map((s) => s.articleId!),
   );
 
+  // Next scheduled slot across today (or tomorrow if near midnight)
+  const upcomingRow = await db.get<{ scheduled_at: string; auto_slot_time: string }>(
+    `SELECT scheduled_at, auto_slot_time
+     FROM posts
+     WHERE auto_scheduled = ?
+       AND status IN ('scheduled', 'pending_approval')
+       AND is_paused = ?
+       AND scheduled_at IS NOT NULL
+     ORDER BY scheduled_at ASC
+     LIMIT 1`,
+    [true, false],
+  );
+
   const nextScheduledSlot = todaySlots
     .filter((s) => (s.status === 'scheduled' || s.status === 'pending_approval') && s.scheduledAt)
     .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))[0];
+
+  const remainingQueueRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt
+     FROM posts
+     WHERE auto_scheduled = ?
+       AND status IN ('scheduled', 'pending_approval')`,
+    [true],
+  );
+
+  const lastPublishedRow = await db.get<{ published_at: string }>(
+    `SELECT published_at
+     FROM publishing_history
+     WHERE status = 'published'
+     ORDER BY published_at DESC
+     LIMIT 1`,
+  );
+
+  const todayStartIso = zonedLocalToUtcIso(todayInZone, '00:00', config.timezone);
+  const fetchedTodayRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt
+     FROM news_articles
+     WHERE fetched_at >= ?`,
+    [todayStartIso],
+  );
+
+  const activeLocksRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt FROM worker_locks WHERE expires_at > ?`,
+    [now.toISOString()],
+  );
+
+  const coverage = await computeEditorialCoverageMetrics(db, now, config);
 
   const historyRows = await db.query<Record<string, unknown>>(
     `SELECT ph.*
@@ -1208,11 +1710,38 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
     createdAt: String(r['created_at'] || ''),
   }));
 
+  let workerHealthStatus: WorkerHealthSummary['status'] = 'idle';
+  let workerHealthMsg = 'Worker ready.';
+  if (!config.enabled) {
+    workerHealthStatus = 'disabled';
+    workerHealthMsg = 'Automatic publishing is turned off.';
+  } else if (config.paused) {
+    workerHealthStatus = 'paused';
+    workerHealthMsg = 'Automatic publishing is paused globally; queued posts are preserved.';
+  } else if (config.lastError) {
+    workerHealthStatus = 'attention';
+    workerHealthMsg = config.lastError;
+  } else if (config.lastWorkerTickAt) {
+    const tickAgeMin = (now.getTime() - new Date(config.lastWorkerTickAt).getTime()) / 60_000;
+    if (tickAgeMin <= 10) {
+      workerHealthStatus = 'healthy';
+      workerHealthMsg = `Healthy · ${config.publishIntervalMinutes}-min schedule active`;
+    } else {
+      workerHealthStatus = 'attention';
+      workerHealthMsg = `Last worker heartbeat was ${Math.round(tickAgeMin)} min ago.`;
+    }
+  } else {
+    workerHealthStatus = 'healthy';
+    workerHealthMsg = 'Configured for 24/7 autonomous execution.';
+  }
+
   return {
     config,
     scheduleDate,
-    nextPublicationAt: nextScheduledSlot?.scheduledAt ?? null,
-    nextSlotTime: nextScheduledSlot?.slotTime ?? null,
+    nextPublicationAt: upcomingRow?.scheduled_at ?? nextScheduledSlot?.scheduledAt ?? null,
+    nextSlotTime: upcomingRow?.auto_slot_time || nextScheduledSlot?.slotTime || null,
+    lastSuccessfulPublicationAt: lastPublishedRow?.published_at ?? config.lastPublishedAt ?? null,
+    articlesFetchedToday: Number(fetchedTodayRow?.cnt ?? 0),
     summary: {
       dailyTarget: config.dailyTarget,
       plannedArticlesToday: plannedArticleSet.size,
@@ -1224,6 +1753,18 @@ export async function getAutoPublishDashboardStatus(scheduleDateOverride?: strin
       failedToday: activeJobs.filter((s) => s.status === 'failed').length,
       retryingToday: activeJobs.filter((s) => s.status === 'scheduled' && (s.retryCount ?? 0) > 0).length,
       skippedToday: todaySlots.filter((s) => s.status === 'skipped').length,
+      remainingQueue: Number(remainingQueueRow?.cnt ?? 0),
+    },
+    rwandaCoverage: coverage.rwandaCoverage,
+    topicDistribution: coverage.topicDistribution,
+    workerHealth: {
+      status: workerHealthStatus,
+      lastTickAt: config.lastWorkerTickAt,
+      lastRunAt: config.lastRunAt,
+      lastPublishedAt: lastPublishedRow?.published_at ?? config.lastPublishedAt ?? null,
+      lastError: config.lastError,
+      activeLocks: Number(activeLocksRow?.cnt ?? 0),
+      message: workerHealthMsg,
     },
     participatingAccounts,
     todaySlots,

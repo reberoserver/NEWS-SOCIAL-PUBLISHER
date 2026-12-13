@@ -131,6 +131,7 @@ test('migrations 001, 002 & 003 apply idempotently with expected tables and inde
       '006_multi_account_uniqueness.sql',
       '007_auto_scheduler.sql',
       '008_hourly_default_schedule.sql',
+      '009_autonomous_20min_newsroom.sql',
     ],
   );
 
@@ -2430,7 +2431,8 @@ test('migrations 005 & 006 upgrade pre-005 production-like DB and post-005 DB wh
         '005_multi_platform.sql',
         '006_multi_account_uniqueness.sql',
         '007_auto_scheduler.sql',
-      '008_hourly_default_schedule.sql',
+        '008_hourly_default_schedule.sql',
+        '009_autonomous_20min_newsroom.sql',
       ],
     );
 

@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_AUTO_SCHEDULE_TIMES,
+  DEFAULT_HOURLY_SCHEDULE_TIMES,
   addDaysToDateStr,
   formatKigaliDateTime,
+  generateIntervalScheduleTimes,
   getKigaliDateAndTimeParts,
   getMonthGridDays,
   getWeekDaysFromDate,
@@ -28,7 +30,11 @@ test('kigaliLocalToUtcIso handles midnight rollover cleanly', () => {
 });
 
 test('zonedLocalToUtcIso handles DST transitions accurately for America/New_York and Europe/London', () => {
-  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES.length, 13);
+  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES.length, 72);
+  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES[0], '00:00');
+  assert.equal(DEFAULT_AUTO_SCHEDULE_TIMES[71], '23:40');
+  assert.equal(DEFAULT_HOURLY_SCHEDULE_TIMES.length, 13);
+  assert.equal(generateIntervalScheduleTimes(20).length, 72);
   assert.equal(isValidTimeZone('Africa/Kigali'), true);
   assert.equal(isValidTimeZone('America/New_York'), true);
   assert.equal(isValidTimeZone('Invalid/Zone_XYZ'), false);

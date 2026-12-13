@@ -8,6 +8,7 @@ import type {
   AppSettingsMap,
   ArticleLinkedPostRef,
   DashboardSummary,
+  NewsArticleItem,
   PlatformBreakdownItem,
   PlatformPostConfig,
   PostMediaItem,
@@ -281,6 +282,15 @@ function mapPostRow(row: Record<string, unknown>): PostRecord {
     autoScheduleDate: String(row['auto_schedule_date'] || ''),
     autoSlotTime: String(row['auto_slot_time'] || ''),
     isPaused: Boolean(row['is_paused']),
+    editorialCategory: row['editorial_category']
+      ? (String(row['editorial_category']) as PostRecord['editorialCategory'])
+      : undefined,
+    isRwanda:
+      row['is_rwanda'] !== null && row['is_rwanda'] !== undefined
+        ? Boolean(row['is_rwanda'])
+        : undefined,
+    approvalPolicy: row['approval_policy'] ? String(row['approval_policy']) : undefined,
+    approvalReason: row['approval_reason'] ? String(row['approval_reason']) : undefined,
     createdBy: String(row['created_by'] || ''),
     createdAt: String(row['created_at'] || ''),
     updatedAt: String(row['updated_at'] || ''),
@@ -1135,8 +1145,16 @@ export async function createApp(): Promise<express.Express> {
           enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
           paused: typeof body.paused === 'boolean' ? body.paused : undefined,
           dailyTarget: body.dailyTarget !== undefined ? Number(body.dailyTarget) : undefined,
+          publishIntervalMinutes:
+            body.publishIntervalMinutes !== undefined
+              ? Number(body.publishIntervalMinutes)
+              : undefined,
           timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
           scheduleTimes: Array.isArray(body.scheduleTimes) ? (body.scheduleTimes as string[]) : undefined,
+          regenerateScheduleTimes:
+            typeof body.regenerateScheduleTimes === 'boolean'
+              ? body.regenerateScheduleTimes
+              : undefined,
           selectedAccountIds: Array.isArray(body.selectedAccountIds)
             ? (body.selectedAccountIds as string[])
             : undefined,
@@ -1149,6 +1167,25 @@ export async function createApp(): Promise<express.Express> {
             typeof body.tone === 'string'
               ? (body.tone as 'editorial' | 'executive' | 'breaking' | 'analytical')
               : undefined,
+          rwandaMinimumShare:
+            body.rwandaMinimumShare !== undefined ? Number(body.rwandaMinimumShare) : undefined,
+          editorialWeights:
+            body.editorialWeights && typeof body.editorialWeights === 'object'
+              ? body.editorialWeights
+              : undefined,
+          maxCatchupPerRun:
+            body.maxCatchupPerRun !== undefined ? Number(body.maxCatchupPerRun) : undefined,
+          catchupMaxAgeMinutes:
+            body.catchupMaxAgeMinutes !== undefined
+              ? Number(body.catchupMaxAgeMinutes)
+              : undefined,
+          duplicateCooldownHours:
+            body.duplicateCooldownHours !== undefined
+              ? Number(body.duplicateCooldownHours)
+              : undefined,
+          approvedRssFeeds: Array.isArray(body.approvedRssFeeds)
+            ? body.approvedRssFeeds
+            : undefined,
         },
         { id: req.authUser!.id, email: req.authUser!.email },
         getClientIp(req),
@@ -1160,6 +1197,26 @@ export async function createApp(): Promise<express.Express> {
         error: err instanceof Error ? err.message : 'Failed to update auto-publish configuration.',
       });
     }
+  });
+
+  app.post('/api/auto-publish/enable', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    const config = await updateAutoPublishConfig(
+      { enabled: true },
+      { id: req.authUser!.id, email: req.authUser!.email },
+      getClientIp(req),
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
+  });
+
+  app.post('/api/auto-publish/disable', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
+    const config = await updateAutoPublishConfig(
+      { enabled: false },
+      { id: req.authUser!.id, email: req.authUser!.email },
+      getClientIp(req),
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
   });
 
   app.post('/api/auto-publish/run-now', requireAuth('manage_settings'), async (req: AuthenticatedRequest, res) => {
@@ -1262,6 +1319,17 @@ export async function createApp(): Promise<express.Express> {
           category: String(r['category'] || ''),
           region: String(r['region'] || ''),
           publisherName: String(r['publisher_name'] || 'News+'),
+          editorialCategory: r['editorial_category']
+            ? (String(r['editorial_category']) as NewsArticleItem['editorialCategory'])
+            : undefined,
+          isRwanda:
+            r['is_rwanda'] !== null && r['is_rwanda'] !== undefined
+              ? Boolean(r['is_rwanda'])
+              : undefined,
+          rwandaConfidence:
+            r['rwanda_confidence'] !== null && r['rwanda_confidence'] !== undefined
+              ? Number(r['rwanda_confidence'])
+              : undefined,
           publishedAt: r['published_at'] ? String(r['published_at']) : null,
           fetchedAt: String(r['fetched_at'] || ''),
           status: String(r['status'] || 'new') as 'new' | 'drafted' | 'ignored',

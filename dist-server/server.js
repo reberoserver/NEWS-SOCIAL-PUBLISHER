@@ -858,9 +858,9 @@ function getAiClient(overrideApiKey) {
 function getPlatformPromptGuidelines(platform) {
   switch (platform) {
     case "linkedin":
-      return "LinkedIn: executive analytical commentary (600\u20131,400 chars), crisp factual hook, short readable paragraphs, and 4\u201310 highly relevant professional hashtags (never exceed 10; avoid generic or repetitive tags). Include the full canonical News+ URL if provided. Keep the headline compelling but accurate; do not use clickbait.";
+      return 'LinkedIn: structured newsroom post (550\u20131,350 chars) containing: (1) an engaging, factual headline; (2) a concise fact-based summary with clear source attribution; (3) important background context; (4) a brief "Why it matters" takeaway; (5) 3\u20136 relevant hashtags (never more than 6); and (6) the canonical News+ URL. Distinguish allegations or opinions from verified facts, never fabricate quotes or claims, and never label older stories as Breaking News.';
     case "facebook":
-      return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20133 hashtags, include the article URL cleanly.";
+      return "Facebook Page: conversational newsroom summary (200\u2013650 chars) inviting thoughtful discussion, 2\u20134 hashtags, include the article URL cleanly.";
     case "instagram":
       return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250\u2013900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6\u201310 relevant hashtags.';
     case "youtube":
@@ -905,21 +905,23 @@ async function pingGeminiConnection(overrideApiKey) {
 async function generatePlatformDraftFromArticle(input) {
   const ai = getAiClient();
   const spec = getPlatformSpec(input.platform);
+  const maxTags = input.platform === "linkedin" ? Math.min(spec.maxHashtags, 6) : spec.maxHashtags;
   const prompt = [
     `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
     `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
-    `Tone: ${input.tone || "editorial executive insight"}.`,
+    `Tone: ${input.tone || "editorial newsroom insight"}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || "No summary provided."}`,
     `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    input.publishedAt ? `Published At: ${input.publishedAt}` : "",
     `Canonical News+ Link: ${input.articleUrl}`,
-    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`
-  ].join("\n");
+    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars. Max hashtags: ${maxTags}.`
+  ].filter(Boolean).join("\n");
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
-      systemInstruction: "You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.",
+      systemInstruction: "You are a senior multi-platform newsroom editor for News+ (Rebero Incorporated Tech Ltd). Write factual, well-attributed social copy with context and clear why-it-matters insight. Never invent quotes, fabricate claims, exaggerate unverified allegations as proven facts, or present older stories as breaking news.",
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -935,7 +937,7 @@ async function generatePlatformDraftFromArticle(input) {
           hashtags: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: "Relevant hashtags without spaces."
+            description: "3 to 6 relevant hashtags without spaces."
           }
         },
         required: ["title", "content", "hashtags"]
@@ -949,7 +951,7 @@ async function generatePlatformDraftFromArticle(input) {
   return {
     title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
     content: parsed.content.trim(),
-    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, spec.maxHashtags)
+    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, maxTags)
   };
 }
 async function generateMultiPlatformArticleDrafts(input) {
@@ -958,19 +960,20 @@ async function generateMultiPlatformArticleDrafts(input) {
   const platformRules = uniquePlatforms.map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`).join("\n");
   const prompt = [
     `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(", ")}.`,
-    `Tone: ${input.tone || "editorial insight"}.`,
+    `Tone: ${input.tone || "editorial newsroom insight"}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || "No summary provided."}`,
     `Category: ${input.category || "News"} | Region: ${input.region || "Global"} | Source: ${input.publisherName || "News+"}`,
+    input.publishedAt ? `Published At: ${input.publishedAt}` : "",
     `Canonical News+ Link: ${input.articleUrl}`,
     `Per-Platform Formatting Rules:`,
     platformRules
-  ].join("\n");
+  ].filter(Boolean).join("\n");
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
-      systemInstruction: "You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.",
+      systemInstruction: "You are an editorial newsroom distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, attribution, context, why-it-matters takeaway, length, and link placement specifically for each social platform. Never invent facts or quotes.",
       responseMimeType: "application/json",
       responseSchema: {
         type: Type.OBJECT,
@@ -2429,13 +2432,749 @@ function logStartupConfigWarnings() {
 
 // server/newsplus.ts
 import crypto4 from "node:crypto";
+
+// src/utils/timezone.ts
+var KIGALI_TIMEZONE = "Africa/Kigali";
+function generateIntervalScheduleTimes(intervalMinutes = 20) {
+  const safeInterval = Math.min(Math.max(Math.floor(intervalMinutes || 20), 10), 1440);
+  const times = [];
+  for (let mins = 0; mins < 24 * 60; mins += safeInterval) {
+    const hh = String(Math.floor(mins / 60)).padStart(2, "0");
+    const mm = String(mins % 60).padStart(2, "0");
+    times.push(`${hh}:${mm}`);
+  }
+  return times;
+}
+var DEFAULT_AUTO_SCHEDULE_TIMES = generateIntervalScheduleTimes(20);
+var kigaliPartsFormatter = new Intl.DateTimeFormat("en-CA", {
+  timeZone: KIGALI_TIMEZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+var kigaliDisplayFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: KIGALI_TIMEZONE,
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+function isValidTimeZone(timeZone) {
+  if (!timeZone || typeof timeZone !== "string") return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timeZone.trim() }).format(/* @__PURE__ */ new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+function getZonedFormatter(timeZone) {
+  if (timeZone === KIGALI_TIMEZONE) return kigaliPartsFormatter;
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  });
+}
+function getZonedDateAndTimeParts(iso, timeZone = KIGALI_TIMEZONE) {
+  const dateObj = typeof iso === "string" ? new Date(iso) : iso;
+  if (Number.isNaN(dateObj.getTime())) {
+    return { date: "", time: "" };
+  }
+  const tz = isValidTimeZone(timeZone) ? timeZone : KIGALI_TIMEZONE;
+  const parts = getZonedFormatter(tz).formatToParts(dateObj);
+  const map = {};
+  for (const part of parts) {
+    if (part.type !== "literal") map[part.type] = part.value;
+  }
+  const hour = map["hour"] === "24" ? "00" : map["hour"] || "00";
+  return {
+    date: `${map["year"]}-${map["month"]}-${map["day"]}`,
+    time: `${hour}:${map["minute"]}`
+  };
+}
+function zonedLocalToUtcIso(dateStr, timeStr, timeZone = KIGALI_TIMEZONE) {
+  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  const timeMatch = /^(\d{2}):(\d{2})$/.exec(timeStr.trim());
+  if (!dateMatch || !timeMatch) {
+    throw new Error("Invalid date (YYYY-MM-DD) or time (HH:MM) format");
+  }
+  const year = Number(dateMatch[1]);
+  const month = Number(dateMatch[2]);
+  const day = Number(dateMatch[3]);
+  const hour = Number(timeMatch[1]);
+  const minute = Number(timeMatch[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
+    throw new Error("Date or time values out of range");
+  }
+  const checkCal = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  if (checkCal.getUTCFullYear() !== year || checkCal.getUTCMonth() !== month - 1 || checkCal.getUTCDate() !== day) {
+    throw new Error("Calendar date does not exist");
+  }
+  const tz = timeZone.trim();
+  if (!isValidTimeZone(tz)) {
+    throw new Error(`Invalid IANA timezone: ${timeZone}`);
+  }
+  if (tz === KIGALI_TIMEZONE) {
+    const utcMs = Date.UTC(year, month - 1, day, hour - 2, minute, 0, 0);
+    return new Date(utcMs).toISOString();
+  }
+  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const formatter = getZonedFormatter(tz);
+  let guessMs = targetWallMs;
+  for (let i = 0; i < 4; i++) {
+    const parts = formatter.formatToParts(new Date(guessMs));
+    const map = {};
+    for (const part of parts) {
+      if (part.type !== "literal") map[part.type] = part.value;
+    }
+    const rHour = map["hour"] === "24" ? 0 : Number(map["hour"]);
+    const renderedMs = Date.UTC(
+      Number(map["year"]),
+      Number(map["month"]) - 1,
+      Number(map["day"]),
+      rHour,
+      Number(map["minute"]),
+      0,
+      0
+    );
+    const diff = targetWallMs - renderedMs;
+    if (diff === 0) break;
+    guessMs += diff;
+  }
+  return new Date(guessMs).toISOString();
+}
+function addDaysToDateStr(dateStr, deltaDays) {
+  const base = /* @__PURE__ */ new Date(`${dateStr}T12:00:00Z`);
+  if (Number.isNaN(base.getTime())) {
+    throw new Error("Invalid date string");
+  }
+  const shifted = new Date(base.getTime() + deltaDays * 864e5);
+  return shifted.toISOString().slice(0, 10);
+}
+
+// server/editorial.ts
+var DEFAULT_EDITORIAL_WEIGHTS = {
+  sports: 30,
+  entertainment: 25,
+  politics: 20,
+  business_tech: 15,
+  other: 10
+};
+var EDITORIAL_CATEGORY_ORDER = [
+  "sports",
+  "entertainment",
+  "politics",
+  "business_tech",
+  "other"
+];
+var EDITORIAL_CATEGORY_LABELS = {
+  sports: "Sports",
+  entertainment: "Entertainment",
+  politics: "Politics & Governance",
+  business_tech: "Business & Tech",
+  other: "Other News"
+};
+var TRACKING_QUERY_PARAMS = /* @__PURE__ */ new Set([
+  "fbclid",
+  "gclid",
+  "dclid",
+  "msclkid",
+  "mc_cid",
+  "mc_eid",
+  "ref",
+  "ref_src",
+  "source",
+  "si",
+  "igshid",
+  "ocid",
+  "cmpid"
+]);
+var STOPWORDS = /* @__PURE__ */ new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "into",
+  "over",
+  "after",
+  "amid",
+  "says",
+  "said",
+  "will",
+  "have",
+  "has",
+  "been",
+  "were",
+  "are",
+  "was",
+  "new",
+  "news",
+  "more",
+  "than",
+  "about",
+  "against",
+  "between",
+  "under",
+  "how",
+  "why",
+  "what",
+  "when",
+  "where",
+  "who"
+]);
+var CREDIBLE_RWANDA_DOMAINS = [
+  "newtimes.co.rw",
+  "ktpress.rw",
+  "igihe.com",
+  "igihe.rw",
+  "rba.co.rw",
+  "taarifa.rw",
+  "kigalitoday.com",
+  "rwandaeye.com",
+  "gov.rw",
+  "rdb.rw",
+  "rwandair.com",
+  "ferwafa.rw",
+  "ferwaba.rw",
+  "bnr.rw",
+  "rra.gov.rw",
+  "irembo.gov.rw",
+  "kigali.gov.rw"
+];
+var RWANDA_PRIMARY_TERMS = /\b(rwanda|rwandan|rwandans|kigali)\b/i;
+var RWANDA_ENTITY_TERMS = /\b(amavubi|apr fc|rayon sports|kiyovu sports|mukura victory|police fc|ferwafa|ferwaba|tour du rwanda|bk arena|visit rwanda|rwandair|irembo|kwita izina|umuganda|paul kagame|kagame|rpf-inkotanyi|nyungwe|volcanoes national park|lake kivu|rubavu|musanze|huye|bugesera|rwamagana|nyamagabe|muhanga|nyanza|karongi|rusizi|gicumbi|kayonza|bank of kigali|mtn rwanda|airtel rwanda|patriots bbc|reg bbc|kigali peace marathon)\b/i;
+var SPORTS_TERMS = /\b(football|soccer|premier league|champions league|europa league|la liga|serie a|bundesliga|ligue 1|uefa|fifa|caf|afcon|african cup|basketball|nba|basketball africa league|bal|athletics|marathon|track and field|cycling|tour du rwanda|tour de france|rugby|tennis|wimbledon|us open|french open|australian open|olympics|olympic|paralympic|world cup|amavubi|apr fc|rayon sports|ferwafa|ferwaba|coach|manager|striker|midfielder|goalkeeper|playoff|playoffs|tournament|championship|grand prix|formula 1|f1|medal|stadium|athlete|matchday|transfer|referee|bk arena)\b/i;
+var ENTERTAINMENT_TERMS = /\b(music|album|single|concert|festival|grammy|grammys|bet awards|afrobeats|amapiano|film|movie|cinema|box office|netflix|hollywood|nollywood|tv show|television|series|celebrity|actor|actress|singer|rapper|musician|artist|comedian|comedy|fashion|red carpet|culture|cultural|art exhibition|soundtrack|entertainment|kigali jazz|trace awards|broadway)\b/i;
+var POLITICS_TERMS = /\b(politics|political|government|parliament|senate|cabinet|minister|ministry|president|presidential|prime minister|election|elections|ballot|vote|voting|diplomacy|diplomat|ambassador|treaty|united nations|un security council|african union|east african community|eac|summit|geopolitics|geopolitical|sanctions|foreign policy|legislation|bill passed|constitutional|governance|bilateral|ceasefire|state department|white house|kremlin|european union)\b/i;
+var BUSINESS_TECH_TERMS = /\b(business|economy|economic|gdp|inflation|central bank|bnr|fintech|startup|startups|artificial intelligence|software|technology|tech|telecom|investment|investor|investors|trade|export|import|market|stock|stocks|bank|banking|energy|solar|infrastructure|aviation|rwandair|tourism|rdb|finance|financial|venture capital|cryptocurrency|semiconductor|cloud computing|cybersecurity)\b/i;
+var RUMOR_OR_CLICKBAIT_TERMS = /\b(unconfirmed|rumor|rumours|rumors|you won't believe|shocking secret|viral claim|unverified claim|gossip says|anonymous tip)\b/i;
+var SENSITIVE_ALLEGATION_TERMS = /\b(alleged|allegedly|accused|scandal|corruption|bribery|coup|fraud|indicted|arrested|sanctioned|impeachment|embezzlement|whistleblower)\b/i;
+function normalizeEditorialWeights(raw) {
+  const input = raw ?? {};
+  const values = {
+    sports: Math.max(0, Number(input.sports ?? DEFAULT_EDITORIAL_WEIGHTS.sports)),
+    entertainment: Math.max(0, Number(input.entertainment ?? DEFAULT_EDITORIAL_WEIGHTS.entertainment)),
+    politics: Math.max(0, Number(input.politics ?? DEFAULT_EDITORIAL_WEIGHTS.politics)),
+    business_tech: Math.max(0, Number(input.business_tech ?? DEFAULT_EDITORIAL_WEIGHTS.business_tech)),
+    other: Math.max(0, Number(input.other ?? DEFAULT_EDITORIAL_WEIGHTS.other))
+  };
+  for (const key of EDITORIAL_CATEGORY_ORDER) {
+    if (!Number.isFinite(values[key])) {
+      values[key] = DEFAULT_EDITORIAL_WEIGHTS[key];
+    }
+  }
+  const sum = values.sports + values.entertainment + values.politics + values.business_tech + values.other;
+  if (sum <= 0) {
+    return { ...DEFAULT_EDITORIAL_WEIGHTS };
+  }
+  if (Math.abs(sum - 100) < 1e-3) {
+    return {
+      sports: Math.round(values.sports),
+      entertainment: Math.round(values.entertainment),
+      politics: Math.round(values.politics),
+      business_tech: Math.round(values.business_tech),
+      other: Math.round(values.other)
+    };
+  }
+  const scaled = EDITORIAL_CATEGORY_ORDER.map((k) => ({
+    key: k,
+    exact: values[k] / sum * 100,
+    floor: Math.floor(values[k] / sum * 100)
+  }));
+  let remainder = 100 - scaled.reduce((acc, item) => acc + item.floor, 0);
+  const byFraction = [...scaled].sort((a, b) => b.exact - b.floor - (a.exact - a.floor));
+  const out = { ...DEFAULT_EDITORIAL_WEIGHTS };
+  for (const item of scaled) {
+    out[item.key] = item.floor;
+  }
+  for (const item of byFraction) {
+    if (remainder <= 0) break;
+    out[item.key] += 1;
+    remainder -= 1;
+  }
+  return out;
+}
+function normalizeUrlForDedup(rawUrl) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const keepParams = new URLSearchParams();
+    for (const [key, value] of parsed.searchParams.entries()) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lower)) {
+        continue;
+      }
+      keepParams.append(key, value);
+    }
+    keepParams.sort();
+    const qs = keepParams.toString();
+    const cleanPath = parsed.pathname.replace(/\/+$/, "") || "/";
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    return `${parsed.protocol.toLowerCase()}//${host}${cleanPath}${qs ? `?${qs}` : ""}`;
+  } catch {
+    return trimmed.toLowerCase().replace(/\/+$/, "");
+  }
+}
+function normalizeHeadlineForDedup(title) {
+  const withoutSuffix = (title || "").replace(/\s+[|\-–—]\s+[^|\-–—]{2,40}$/, "").toLowerCase();
+  return withoutSuffix.replace(/['’"`]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+function extractHeadlineTokens(title) {
+  const norm = normalizeHeadlineForDedup(title);
+  const tokens = norm.split(" ").map((t) => t.trim()).filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+  return new Set(tokens);
+}
+function areHeadlinesSubstantiallyIdentical(titleA, titleB) {
+  const normA = normalizeHeadlineForDedup(titleA);
+  const normB = normalizeHeadlineForDedup(titleB);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const tokensA = extractHeadlineTokens(titleA);
+  const tokensB = extractHeadlineTokens(titleB);
+  if (tokensA.size < 3 || tokensB.size < 3) {
+    return false;
+  }
+  let intersection = 0;
+  for (const tok of tokensA) {
+    if (tokensB.has(tok)) intersection += 1;
+  }
+  const union = tokensA.size + tokensB.size - intersection;
+  const jaccard = union > 0 ? intersection / union : 0;
+  const minSize = Math.min(tokensA.size, tokensB.size);
+  const containment = minSize > 0 ? intersection / minSize : 0;
+  return jaccard >= 0.72 || minSize >= 4 && containment >= 0.85;
+}
+function extractDomainHost(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+function classifyRwandaRelevance(article) {
+  const title = (article.title || "").trim();
+  const summary = (article.summary || "").trim();
+  const region = (article.region || "").trim().toLowerCase();
+  const category = (article.category || "").trim().toLowerCase();
+  const publisher = (article.publisherName || article.publisher_name || "").trim().toLowerCase();
+  const originalHost = extractDomainHost(article.originalUrl || article.original_url || "");
+  const articleHost = extractDomainHost(article.articleUrl || article.article_url || "");
+  let score = 0;
+  const reasons = [];
+  if (region === "rwanda" || region.includes("rwanda")) {
+    score += 45;
+    reasons.push("region=Rwanda");
+  }
+  if (category.includes("rwanda")) {
+    score += 35;
+    reasons.push("category=Rwanda");
+  }
+  const matchesCredibleDomain = CREDIBLE_RWANDA_DOMAINS.some(
+    (dom) => originalHost === dom || originalHost.endsWith(`.${dom}`) || articleHost === dom || articleHost.endsWith(`.${dom}`)
+  );
+  if (matchesCredibleDomain) {
+    score += 50;
+    reasons.push(`domain=${originalHost || articleHost}`);
+  }
+  if (publisher.includes("new times") || publisher.includes("kt press") || publisher.includes("igihe") || publisher.includes("rba") || publisher.includes("taarifa") || publisher.includes("kigali today")) {
+    score += 45;
+    reasons.push("credible-rwanda-publisher");
+  }
+  if (RWANDA_PRIMARY_TERMS.test(title)) {
+    score += 50;
+    reasons.push("title-mentions-rwanda-or-kigali");
+  } else if (RWANDA_PRIMARY_TERMS.test(summary)) {
+    score += 35;
+    reasons.push("summary-mentions-rwanda-or-kigali");
+  }
+  if (RWANDA_ENTITY_TERMS.test(title)) {
+    score += 45;
+    reasons.push("title-mentions-rwanda-entity");
+  } else if (RWANDA_ENTITY_TERMS.test(summary)) {
+    score += 30;
+    reasons.push("summary-mentions-rwanda-entity");
+  }
+  const confidence = Math.min(100, score);
+  return {
+    isRwanda: confidence >= 45,
+    confidence,
+    reason: reasons.length > 0 ? reasons.join(", ") : "international-or-non-rwanda"
+  };
+}
+function classifyEditorialCategory(article) {
+  const rawCategory = (article.category || "").trim().toLowerCase();
+  const title = (article.title || "").trim();
+  const summary = (article.summary || "").trim();
+  const combined = `${title} ${summary}`;
+  if (/\b(sport|sports|football|soccer|basketball|athletics|cycling|rugby|tennis)\b/.test(rawCategory)) {
+    return "sports";
+  }
+  if (/\b(entertainment|music|film|movies|celebrity|arts|culture|fashion|showbiz)\b/.test(rawCategory)) {
+    return "entertainment";
+  }
+  if (/\b(politic|politics|governance|diplomacy|government|policy|world politics|elections)\b/.test(rawCategory)) {
+    return "politics";
+  }
+  if (/\b(business|economy|finance|tech|technology|fintech|markets|trade|innovation|infrastructure)\b/.test(rawCategory)) {
+    return "business_tech";
+  }
+  const countMatches = (re, text) => {
+    const globalRe = new RegExp(re.source, "gi");
+    return text.match(globalRe)?.length ?? 0;
+  };
+  const scores = {
+    sports: countMatches(SPORTS_TERMS, title) * 2 + countMatches(SPORTS_TERMS, summary),
+    entertainment: countMatches(ENTERTAINMENT_TERMS, title) * 2 + countMatches(ENTERTAINMENT_TERMS, summary),
+    politics: countMatches(POLITICS_TERMS, title) * 2 + countMatches(POLITICS_TERMS, summary),
+    business_tech: countMatches(BUSINESS_TECH_TERMS, title) * 2 + countMatches(BUSINESS_TECH_TERMS, summary),
+    other: 0
+  };
+  let bestCategory = "other";
+  let bestScore = 0;
+  for (const cat of ["sports", "entertainment", "politics", "business_tech"]) {
+    if (scores[cat] > bestScore) {
+      bestScore = scores[cat];
+      bestCategory = cat;
+    }
+  }
+  if (bestCategory === "other" && combined.trim()) {
+    if (SPORTS_TERMS.test(combined)) return "sports";
+    if (ENTERTAINMENT_TERMS.test(combined)) return "entertainment";
+    if (POLITICS_TERMS.test(combined)) return "politics";
+    if (BUSINESS_TECH_TERMS.test(combined)) return "business_tech";
+  }
+  return bestCategory;
+}
+function evaluateEditorialFactuality(article, editorialCategory) {
+  const title = (article.title || "").trim();
+  const summary = (article.summary || "").trim();
+  const articleUrl = (article.articleUrl || article.article_url || "").trim();
+  const originalUrl = (article.originalUrl || article.original_url || "").trim();
+  const publisher = (article.publisherName || article.publisher_name || "").trim();
+  if (title.length < 10) {
+    return { passed: false, requiresManualReview: true, reason: "Headline too short for newsroom quality." };
+  }
+  if (!/^https?:\/\//i.test(articleUrl) && !/^https?:\/\//i.test(originalUrl)) {
+    return { passed: false, requiresManualReview: true, reason: "Missing valid canonical source URL." };
+  }
+  const combined = `${title} ${summary}`;
+  const hasRumorMarker = RUMOR_OR_CLICKBAIT_TERMS.test(combined);
+  const hasSensitiveAllegation = SENSITIVE_ALLEGATION_TERMS.test(combined);
+  const hasAttribution = Boolean(publisher) || Boolean(originalUrl) || /\b(according to|said|announced|confirmed|reported|statement)\b/i.test(summary);
+  const letters = title.replace(/[^a-zA-Z]/g, "");
+  const upperLetters = letters.replace(/[^A-Z]/g, "");
+  const excessiveAllCaps = letters.length >= 12 && upperLetters.length / letters.length > 0.65;
+  if (hasRumorMarker || excessiveAllCaps) {
+    return {
+      passed: false,
+      requiresManualReview: true,
+      reason: "Held for manual editorial verification: headline/summary contains unverified or sensationalist phrasing."
+    };
+  }
+  if (editorialCategory === "politics" || hasSensitiveAllegation) {
+    if (!hasAttribution || summary.length < 25) {
+      return {
+        passed: false,
+        requiresManualReview: true,
+        reason: "Sensitive/political story lacks clear source attribution or corroborating summary; requires manual editorial review."
+      };
+    }
+  }
+  return {
+    passed: true,
+    requiresManualReview: false,
+    reason: "Verified publisher attribution, canonical URL, and editorial factuality check passed."
+  };
+}
+async function computeEditorialCoverageMetrics(db, referenceNow, config) {
+  const cutoff24hIso = new Date(referenceNow.getTime() - 24 * 60 * 60 * 1e3).toISOString();
+  const referenceIso = referenceNow.toISOString();
+  const todayInZone = getZonedDateAndTimeParts(referenceNow, config.timezone).date;
+  const publishedRows = await db.query(
+    `SELECT editorial_category, is_rwanda
+     FROM posts
+     WHERE status = 'published'
+       AND published_at IS NOT NULL
+       AND published_at >= ?
+       AND published_at <= ?`,
+    [cutoff24hIso, referenceIso]
+  );
+  const totalPublished = publishedRows.length;
+  let rwandaPublished = 0;
+  const categoryCounts = {
+    sports: 0,
+    entertainment: 0,
+    politics: 0,
+    business_tech: 0,
+    other: 0
+  };
+  for (const row of publishedRows) {
+    if (Boolean(row.is_rwanda)) {
+      rwandaPublished += 1;
+    }
+    const rawCat = String(row.editorial_category || "other");
+    if (rawCat in categoryCounts) {
+      categoryCounts[rawCat] += 1;
+    } else {
+      categoryCounts.other += 1;
+    }
+  }
+  const plannedRows = await db.query(
+    `SELECT p.is_rwanda, s.status
+     FROM auto_publish_slots s
+     JOIN posts p ON p.id = s.post_id
+     WHERE s.schedule_date = ?
+       AND s.status IN ('scheduled', 'pending_approval', 'published')`,
+    [todayInZone]
+  );
+  const plannedTotalToday = plannedRows.length;
+  const plannedRwandaToday = plannedRows.filter((r) => Boolean(r.is_rwanda)).length;
+  const targetPercentage = Math.min(Math.max(config.rwandaMinimumShare ?? 30, 0), 100);
+  const percentage = totalPublished > 0 ? Math.round(rwandaPublished / totalPublished * 1e3) / 10 : 0;
+  const requiredCount = totalPublished > 0 ? Math.ceil(totalPublished * targetPercentage / 100) : 0;
+  const shortfallCount = Math.max(0, requiredCount - rwandaPublished);
+  const onTarget = totalPublished > 0 ? percentage >= targetPercentage : true;
+  const weights = normalizeEditorialWeights(config.editorialWeights);
+  const topicDistribution = EDITORIAL_CATEGORY_ORDER.map((cat) => {
+    const cnt = categoryCounts[cat];
+    return {
+      category: cat,
+      label: EDITORIAL_CATEGORY_LABELS[cat],
+      targetPercentage: weights[cat],
+      publishedCount: cnt,
+      actualPercentage: totalPublished > 0 ? Math.round(cnt / totalPublished * 1e3) / 10 : 0
+    };
+  });
+  return {
+    rwandaCoverage: {
+      windowHours: 24,
+      targetPercentage,
+      totalPublished,
+      rwandaPublished,
+      percentage,
+      shortfallCount,
+      onTarget,
+      plannedRwandaToday,
+      plannedTotalToday
+    },
+    topicDistribution
+  };
+}
+function isArticleDuplicateInCooldown(candidate, recentPosts, usedNormalizedUrlsInRun, usedTitlesInRun) {
+  const candArticleUrl = normalizeUrlForDedup(candidate.article_url);
+  const candOrigUrl = normalizeUrlForDedup(candidate.original_url || "");
+  if (candArticleUrl && usedNormalizedUrlsInRun.has(candArticleUrl)) return true;
+  if (candOrigUrl && usedNormalizedUrlsInRun.has(candOrigUrl)) return true;
+  for (const usedTitle of usedTitlesInRun) {
+    if (areHeadlinesSubstantiallyIdentical(candidate.title, usedTitle)) {
+      return true;
+    }
+  }
+  for (const post of recentPosts) {
+    const postUrl = normalizeUrlForDedup(post.article_url);
+    if (postUrl && (postUrl === candArticleUrl || candOrigUrl && postUrl === candOrigUrl)) {
+      return true;
+    }
+    if (post.article_title && areHeadlinesSubstantiallyIdentical(candidate.title, post.article_title)) {
+      return true;
+    }
+    if (post.title && areHeadlinesSubstantiallyIdentical(candidate.title, post.title)) {
+      return true;
+    }
+  }
+  return false;
+}
+function scoreEditorialCandidate(params) {
+  let score = 0;
+  if (params.isRwanda) {
+    score += params.needsRwandaBoost ? 1e3 : 80;
+    score += Math.min(40, Math.round(params.rwandaConfidence * 0.4));
+  }
+  const targetShare = params.weights[params.editorialCategory] / 100;
+  const currentShare = params.categoryShares[params.editorialCategory] ?? 0;
+  const deficit = Math.max(-0.5, targetShare - currentShare);
+  score += deficit * 300;
+  const basePriority = {
+    sports: 90,
+    entertainment: 70,
+    politics: 50,
+    business_tech: 35,
+    other: 15
+  };
+  score += basePriority[params.editorialCategory] + params.weights[params.editorialCategory];
+  const publishedMs = params.article.published_at ? new Date(params.article.published_at).getTime() : params.article.fetched_at ? new Date(params.article.fetched_at).getTime() : params.referenceDate.getTime();
+  if (Number.isFinite(publishedMs)) {
+    const ageHours = Math.max(0, (params.referenceDate.getTime() - publishedMs) / 36e5);
+    score += Math.max(-60, 48 - ageHours * 1.5);
+  }
+  if ((params.article.summary || "").trim().length >= 30) score += 12;
+  if ((params.article.image_url || "").trim().startsWith("https://")) score += 10;
+  return score;
+}
+
+// server/newsplus.ts
 function getNewsPlusBaseUrl() {
   return getEffectiveNewsPlusBaseUrl();
 }
 function decodeHtmlEntities(input) {
   return input.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10))).replace(/\s+/g, " ").trim();
 }
-async function syncNewsPlusArticles(limit = 25) {
+function stripXmlHtml(raw) {
+  const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1");
+  const withoutTags = withoutCdata.replace(/<[^>]+>/g, " ");
+  return decodeHtmlEntities(withoutTags);
+}
+function extractXmlTag(block, tagName) {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, "i");
+  const match = re.exec(block);
+  return match ? stripXmlHtml(match[1]) : "";
+}
+function extractRssImage(block) {
+  const mediaMatch = /<(?:media:content|media:thumbnail|enclosure)\b[^>]*url=["'](https?:\/\/[^"']+)["']/i.exec(block);
+  if (mediaMatch?.[1]) return mediaMatch[1].trim();
+  const imgMatch = /<img[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(block);
+  return imgMatch?.[1] ? imgMatch[1].trim() : "";
+}
+function parseRssOrAtomFeed(xml, feed) {
+  const items = [];
+  const rssMatches = Array.from(xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi));
+  const atomMatches = rssMatches.length === 0 ? Array.from(xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) : [];
+  for (const m of rssMatches.slice(0, 20)) {
+    const block = m[1];
+    const title = extractXmlTag(block, "title");
+    const link = extractXmlTag(block, "link") || extractXmlTag(block, "guid");
+    if (!title || !/^https?:\/\//i.test(link)) continue;
+    const guid = extractXmlTag(block, "guid") || link;
+    const desc = extractXmlTag(block, "description") || extractXmlTag(block, "content:encoded") || "";
+    const pubDateRaw = extractXmlTag(block, "pubDate") || extractXmlTag(block, "dc:date");
+    const parsedPub = pubDateRaw ? new Date(pubDateRaw) : /* @__PURE__ */ new Date();
+    const publishedAt = Number.isNaN(parsedPub.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : parsedPub.toISOString();
+    const category = extractXmlTag(block, "category") || feed.defaultCategory || "News";
+    const hash = crypto4.createHash("sha1").update(`${feed.id}:${guid}`).digest("hex").slice(0, 16);
+    items.push({
+      externalId: `rss-${hash}`,
+      title,
+      articleUrl: link,
+      originalUrl: link,
+      summary: desc.slice(0, 420),
+      imageUrl: extractRssImage(block),
+      category,
+      region: feed.defaultRegion || "Global",
+      publisherName: feed.name || "RSS Feed",
+      publishedAt
+    });
+  }
+  for (const m of atomMatches.slice(0, 20)) {
+    const block = m[1];
+    const title = extractXmlTag(block, "title");
+    const linkAttr = /<link\b[^>]*href=["'](https?:\/\/[^"']+)["']/i.exec(block)?.[1] || "";
+    const link = linkAttr || extractXmlTag(block, "id");
+    if (!title || !/^https?:\/\//i.test(link)) continue;
+    const entryId = extractXmlTag(block, "id") || link;
+    const summary = extractXmlTag(block, "summary") || extractXmlTag(block, "content") || "";
+    const updatedRaw = extractXmlTag(block, "published") || extractXmlTag(block, "updated");
+    const parsedPub = updatedRaw ? new Date(updatedRaw) : /* @__PURE__ */ new Date();
+    const publishedAt = Number.isNaN(parsedPub.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : parsedPub.toISOString();
+    const hash = crypto4.createHash("sha1").update(`${feed.id}:${entryId}`).digest("hex").slice(0, 16);
+    items.push({
+      externalId: `atom-${hash}`,
+      title,
+      articleUrl: link,
+      originalUrl: link,
+      summary: summary.slice(0, 420),
+      imageUrl: extractRssImage(block),
+      category: feed.defaultCategory || "News",
+      region: feed.defaultRegion || "Global",
+      publisherName: feed.name || "RSS Feed",
+      publishedAt
+    });
+  }
+  return items;
+}
+async function upsertClassifiedArticle(db, item) {
+  const editorialCategory = classifyEditorialCategory(item);
+  const rwandaMatch = classifyRwandaRelevance(item);
+  const normalizedUrl = normalizeUrlForDedup(item.originalUrl || item.articleUrl);
+  const normalizedTitle = normalizeHeadlineForDedup(item.title);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = await db.get(
+    "SELECT id FROM news_articles WHERE external_id = ?",
+    [item.externalId]
+  );
+  if (existing) {
+    await db.run(
+      `UPDATE news_articles
+       SET title = ?, article_url = ?, original_url = ?, summary = ?, image_url = ?,
+           category = ?, region = ?, publisher_name = ?, published_at = ?, fetched_at = ?,
+           editorial_category = ?, is_rwanda = ?, rwanda_confidence = ?,
+           normalized_url = ?, normalized_title = ?
+       WHERE id = ?`,
+      [
+        item.title,
+        item.articleUrl,
+        item.originalUrl,
+        item.summary,
+        item.imageUrl,
+        item.category,
+        item.region,
+        item.publisherName,
+        item.publishedAt,
+        nowIso,
+        editorialCategory,
+        rwandaMatch.isRwanda,
+        rwandaMatch.confidence,
+        normalizedUrl,
+        normalizedTitle,
+        existing.id
+      ]
+    );
+    return "updated";
+  }
+  await db.run(
+    `INSERT INTO news_articles (
+       id, external_id, title, article_url, original_url, summary, image_url,
+       category, region, publisher_name, published_at, fetched_at, status,
+       editorial_category, is_rwanda, rwanda_confidence, normalized_url, normalized_title
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)`,
+    [
+      crypto4.randomUUID(),
+      item.externalId,
+      item.title,
+      item.articleUrl,
+      item.originalUrl,
+      item.summary,
+      item.imageUrl,
+      item.category,
+      item.region,
+      item.publisherName,
+      item.publishedAt,
+      nowIso,
+      editorialCategory,
+      rwandaMatch.isRwanda,
+      rwandaMatch.confidence,
+      normalizedUrl,
+      normalizedTitle
+    ]
+  );
+  return "inserted";
+}
+async function syncNewsPlusArticles(limit = 25, overrideFeeds) {
   const baseUrl = getNewsPlusBaseUrl();
   const endpoint = `${baseUrl}/api/articles?limit=${Math.min(Math.max(limit, 1), 50)}`;
   const resp = await fetch(endpoint, {
@@ -2448,86 +3187,120 @@ async function syncNewsPlusArticles(limit = 25) {
   const payload = await resp.json();
   const rawArticles = Array.isArray(payload.articles) ? payload.articles : [];
   const db = await getDb();
+  let fetched = rawArticles.length;
   let inserted = 0;
   let updated = 0;
   for (const raw of rawArticles) {
     if (!raw.id || !raw.title) continue;
     const articleUrl = `${baseUrl}/article/${encodeURIComponent(raw.id)}`;
     const cleanTitle = decodeHtmlEntities(raw.title);
-    const summary = decodeHtmlEntities(raw.summaryMedium || raw.summaryShort || raw.summaryDetailed || "");
+    const summary = decodeHtmlEntities(raw.summaryMedium || raw.summaryShort || raw.summaryDetailed || "").slice(0, 600);
     const imageUrl = (raw.featuredImage || "").trim();
     const category = (raw.category || "News").trim();
     const region = (raw.region || "Global").trim();
     const publisherName = (raw.mainPublisher?.name || "News+").trim();
     const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
-    const existing = await db.get(
-      "SELECT id FROM news_articles WHERE external_id = ?",
-      [raw.id]
-    );
-    if (existing) {
-      await db.run(
-        `UPDATE news_articles
-         SET title = ?, article_url = ?, original_url = ?, summary = ?, image_url = ?,
-             category = ?, region = ?, publisher_name = ?, published_at = ?, fetched_at = ?
-         WHERE id = ?`,
-        [
-          cleanTitle,
-          articleUrl,
-          raw.originalUrl || "",
-          summary,
-          imageUrl,
-          category,
-          region,
-          publisherName,
-          publishedAt,
-          (/* @__PURE__ */ new Date()).toISOString(),
-          existing.id
-        ]
+    const outcome = await upsertClassifiedArticle(db, {
+      externalId: raw.id,
+      title: cleanTitle,
+      articleUrl,
+      originalUrl: raw.originalUrl || "",
+      summary,
+      imageUrl,
+      category,
+      region,
+      publisherName,
+      publishedAt
+    });
+    if (outcome === "inserted") inserted += 1;
+    else updated += 1;
+  }
+  let feeds = overrideFeeds ?? [];
+  if (!overrideFeeds) {
+    try {
+      const cfgRow = await db.get(
+        `SELECT approved_rss_feeds_json FROM auto_publish_config WHERE id = 'default'`
       );
-      updated += 1;
-    } else {
-      await db.run(
-        `INSERT INTO news_articles (
-           id, external_id, title, article_url, original_url, summary, image_url,
-           category, region, publisher_name, published_at, fetched_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
-        [
-          crypto4.randomUUID(),
-          raw.id,
-          cleanTitle,
-          articleUrl,
-          raw.originalUrl || "",
-          summary,
-          imageUrl,
-          category,
-          region,
-          publisherName,
-          publishedAt,
-          (/* @__PURE__ */ new Date()).toISOString()
-        ]
-      );
-      inserted += 1;
+      const parsed = JSON.parse(String(cfgRow?.approved_rss_feeds_json || "[]"));
+      if (Array.isArray(parsed)) feeds = parsed;
+    } catch {
+      feeds = [];
     }
   }
-  return { fetched: rawArticles.length, inserted, updated };
+  for (const feed of feeds) {
+    if (!feed?.enabled || !feed.url) continue;
+    try {
+      validateExternalHttpUrl(feed.url);
+      const rssResp = await fetch(feed.url, {
+        headers: { Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml" },
+        signal: AbortSignal.timeout(1e4)
+      });
+      if (!rssResp.ok) continue;
+      const xml = await rssResp.text();
+      const parsedItems = parseRssOrAtomFeed(xml, feed);
+      fetched += parsedItems.length;
+      for (const rssItem of parsedItems) {
+        const outcome = await upsertClassifiedArticle(db, rssItem);
+        if (outcome === "inserted") inserted += 1;
+        else updated += 1;
+      }
+    } catch {
+    }
+  }
+  return { fetched, inserted, updated };
 }
-function buildFallbackPlatformCopy(article, platform) {
+function buildWhyItMattersLine(editorialCategory, isRwanda) {
+  if (isRwanda) {
+    switch (editorialCategory) {
+      case "sports":
+        return "Why it matters: Highlights Rwanda\u2019s growing momentum across competitive sports, athlete development, and international fixtures.";
+      case "entertainment":
+        return "Why it matters: Reflects the expanding reach of Rwanda\u2019s creative industry and regional cultural exchange.";
+      case "politics":
+        return "Why it matters: Signals key policy and diplomatic developments shaping governance and regional cooperation in Rwanda.";
+      case "business_tech":
+        return "Why it matters: Tracks investment, digital innovation, and economic activity influencing Rwanda\u2019s growth trajectory.";
+      default:
+        return "Why it matters: Provides timely national context for readers following developments across Rwanda.";
+    }
+  }
+  switch (editorialCategory) {
+    case "sports":
+      return "Why it matters: Key developments for fans and stakeholders tracking major regional and global sporting competitions.";
+    case "entertainment":
+      return "Why it matters: Captures major shifts across music, cinema, and cultural moments shaping audiences worldwide.";
+    case "politics":
+      return "Why it matters: Offers important context on policy decisions and international affairs with broader regional impact.";
+    case "business_tech":
+      return "Why it matters: Points to market, technology, and industry trends influencing global and African economies.";
+    default:
+      return "Why it matters: Keeps readers informed on consequential developments with verified reporting.";
+  }
+}
+function buildNewsroomFallbackCopy(article, platform) {
   const spec = getPlatformSpec(platform);
-  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
-
-` : "";
+  const cleanSummary = article.summary ? article.summary.replace(/\s+/g, " ").trim() : "";
+  const editorialCat = article.editorial_category || classifyEditorialCategory(article);
+  const isRwanda = article.is_rwanda !== void 0 ? Boolean(article.is_rwanda) : classifyRwandaRelevance(article).isRwanda;
+  const publisher = (article.publisher_name || "News+").trim();
+  const dateLabel = article.published_at && !Number.isNaN(new Date(article.published_at).getTime()) ? new Date(article.published_at).toISOString().slice(0, 10) : "";
+  const categoryTag = editorialCat === "sports" ? "Sports" : editorialCat === "entertainment" ? "Entertainment" : editorialCat === "politics" ? "Politics" : editorialCat === "business_tech" ? "BusinessTech" : article.category || "WorldNews";
   const baseTags = normalizeHashtags([
     "NewsPlus",
-    article.category || "WorldNews",
-    article.region || "Africa"
-  ]);
+    isRwanda ? "Rwanda" : "",
+    categoryTag,
+    isRwanda ? "Kigali" : article.region || "Africa",
+    "Journalism"
+  ]).slice(0, platform === "linkedin" ? 6 : spec.maxHashtags);
   if (platform === "instagram") {
     return {
       title: article.title.slice(0, spec.maxTitleLength),
       content: `${article.title}
 
-${cleanSummary}Read the full report on News+ (newsplus.ink).`,
-      hashtags: normalizeHashtags([...baseTags, "BreakingNews", "Journalism"])
+${cleanSummary ? `${cleanSummary}
+
+` : ""}Reported via ${publisher}. Read the full report on News+ (newsplus.ink).`,
+      hashtags: normalizeHashtags([...baseTags, "NewsUpdate"])
     };
   }
   if (platform === "tiktok") {
@@ -2535,8 +3308,10 @@ ${cleanSummary}Read the full report on News+ (newsplus.ink).`,
       title: article.title.slice(0, spec.maxTitleLength),
       content: `${article.title}
 
-${cleanSummary}Follow for more updates from News+.`,
-      hashtags: normalizeHashtags([...baseTags, "NewsTok", "Update"])
+${cleanSummary ? `${cleanSummary}
+
+` : ""}Follow for verified updates from News+.`,
+      hashtags: normalizeHashtags([...baseTags, "NewsTok"])
     };
   }
   if (platform === "youtube") {
@@ -2544,15 +3319,35 @@ ${cleanSummary}Follow for more updates from News+.`,
       title: article.title.slice(0, spec.maxTitleLength),
       content: `${article.title}
 
-${cleanSummary}Full story on News+: ${article.article_url}`,
-      hashtags: normalizeHashtags([...baseTags, "NewsPlus", "VideoReport"])
+${cleanSummary ? `${cleanSummary}
+
+` : ""}Full story on News+: ${article.article_url}`,
+      hashtags: normalizeHashtags([...baseTags, "VideoReport"])
+    };
+  }
+  if (platform === "linkedin") {
+    const attributionLine = `Source context: Reported by ${publisher}${dateLabel ? ` (${dateLabel})` : ""} \xB7 ${categoryTag}${isRwanda ? " \xB7 Rwanda" : article.region ? ` \xB7 ${article.region}` : ""}.`;
+    const whyLine = buildWhyItMattersLine(editorialCat, isRwanda);
+    const parts = [
+      article.title,
+      cleanSummary || `Verified coverage from ${publisher} now available on News+.`,
+      attributionLine,
+      whyLine,
+      `Read the full report on News+: ${article.article_url}`
+    ];
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: parts.join("\n\n"),
+      hashtags: baseTags
     };
   }
   return {
     title: article.title.slice(0, spec.maxTitleLength),
     content: `${article.title}
 
-${cleanSummary}Read the full report on News+: ${article.article_url}`,
+${cleanSummary ? `${cleanSummary}
+
+` : ""}Read the full report on News+: ${article.article_url}`,
     hashtags: baseTags
   };
 }
@@ -2581,6 +3376,8 @@ async function createDraftFromNewsArticle(params) {
   if (existingPost) {
     return { postId: existingPost.id, accountId: targetAccountId, duplicate: true };
   }
+  const editorialCategory = article.editorial_category || classifyEditorialCategory(article);
+  const isRwanda = article.is_rwanda !== void 0 ? Boolean(article.is_rwanda) : classifyRwandaRelevance(article).isRwanda;
   let title = article.title;
   let content = "";
   let hashtags = [];
@@ -2597,13 +3394,14 @@ async function createDraftFromNewsArticle(params) {
       category: article.category,
       region: article.region,
       publisherName: article.publisher_name,
+      publishedAt: article.published_at,
       tone: params.tone || "editorial"
     });
     title = aiDraft.title || article.title;
     content = aiDraft.content;
     hashtags = normalizeHashtags(aiDraft.hashtags);
   } else {
-    const fallback = buildFallbackPlatformCopy(article, platform);
+    const fallback = buildNewsroomFallbackCopy(article, platform);
     title = fallback.title;
     content = fallback.content;
     hashtags = fallback.hashtags;
@@ -2629,8 +3427,9 @@ Read full coverage on News+: ${article.article_url}`;
        platform_config_json, distribution_group_id, article_id,
        article_url, article_title, article_summary, article_image_url,
        account_id, platform, status, ai_generated, approval_required,
+       editorial_category, is_rwanda,
        idempotency_key, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       postId,
       title,
@@ -2649,6 +3448,8 @@ Read full coverage on News+: ${article.article_url}`;
       platform,
       Boolean(params.useAi),
       true,
+      editorialCategory,
+      isRwanda,
       idempotencyKey,
       params.actorEmail,
       now,
@@ -3685,18 +4486,37 @@ var linkedinAdapter = {
         const postId = resp.headers.get("x-restli-id") || resp.headers.get("x-linkedin-id") || `published-${Date.now()}`;
         return { platformPostId: postId };
       }
-      const result = await publishToLinkedInPostsApi({
-        accessToken: input.accessToken,
-        personId: input.account.platformAccountId,
-        commentary: input.formattedText,
-        images: publishImages.length > 0 ? publishImages : void 0,
-        article: publishImages.length === 0 && input.articleUrl ? {
-          source: input.articleUrl,
-          title: input.articleTitle || input.title || "News+ Story",
-          description: input.articleSummary || "",
-          thumbnailImage: input.articleThumbnail
-        } : void 0
-      });
+      let result;
+      try {
+        result = await publishToLinkedInPostsApi({
+          accessToken: input.accessToken,
+          personId: input.account.platformAccountId,
+          commentary: input.formattedText,
+          images: publishImages.length > 0 ? publishImages : void 0,
+          article: publishImages.length === 0 && input.articleUrl ? {
+            source: input.articleUrl,
+            title: input.articleTitle || input.title || "News+ Story",
+            description: input.articleSummary || "",
+            thumbnailImage: input.articleThumbnail
+          } : void 0
+        });
+      } catch (publishErr) {
+        const usingAutoArticleImage = images.length === 0 && requestedImages.length === 0 && articleImage.length > 0;
+        const isAuthErr = publishErr instanceof LinkedInApiError && (publishErr.isTokenExpired || publishErr.statusCode === 401 || publishErr.statusCode === 403);
+        if (!usingAutoArticleImage || isAuthErr) {
+          throw publishErr;
+        }
+        result = await publishToLinkedInPostsApi({
+          accessToken: input.accessToken,
+          personId: input.account.platformAccountId,
+          commentary: input.formattedText,
+          article: input.articleUrl ? {
+            source: input.articleUrl,
+            title: input.articleTitle || input.title || "News+ Story",
+            description: input.articleSummary || ""
+          } : void 0
+        });
+      }
       return {
         platformPostId: result.platformPostId
       };
@@ -4407,142 +5227,6 @@ import path4 from "node:path";
 
 // server/scheduler.ts
 import crypto5 from "node:crypto";
-
-// src/utils/timezone.ts
-var KIGALI_TIMEZONE = "Africa/Kigali";
-var DEFAULT_AUTO_SCHEDULE_TIMES = [
-  "08:00",
-  "09:00",
-  "10:00",
-  "11:00",
-  "12:00",
-  "13:00",
-  "14:00",
-  "15:00",
-  "16:00",
-  "17:00",
-  "18:00",
-  "19:00",
-  "20:00"
-];
-var kigaliPartsFormatter = new Intl.DateTimeFormat("en-CA", {
-  timeZone: KIGALI_TIMEZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false
-});
-var kigaliDisplayFormatter = new Intl.DateTimeFormat("en-GB", {
-  timeZone: KIGALI_TIMEZONE,
-  year: "numeric",
-  month: "short",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false
-});
-function isValidTimeZone(timeZone) {
-  if (!timeZone || typeof timeZone !== "string") return false;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timeZone.trim() }).format(/* @__PURE__ */ new Date());
-    return true;
-  } catch {
-    return false;
-  }
-}
-function getZonedFormatter(timeZone) {
-  if (timeZone === KIGALI_TIMEZONE) return kigaliPartsFormatter;
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  });
-}
-function getZonedDateAndTimeParts(iso, timeZone = KIGALI_TIMEZONE) {
-  const dateObj = typeof iso === "string" ? new Date(iso) : iso;
-  if (Number.isNaN(dateObj.getTime())) {
-    return { date: "", time: "" };
-  }
-  const tz = isValidTimeZone(timeZone) ? timeZone : KIGALI_TIMEZONE;
-  const parts = getZonedFormatter(tz).formatToParts(dateObj);
-  const map = {};
-  for (const part of parts) {
-    if (part.type !== "literal") map[part.type] = part.value;
-  }
-  const hour = map["hour"] === "24" ? "00" : map["hour"] || "00";
-  return {
-    date: `${map["year"]}-${map["month"]}-${map["day"]}`,
-    time: `${hour}:${map["minute"]}`
-  };
-}
-function zonedLocalToUtcIso(dateStr, timeStr, timeZone = KIGALI_TIMEZONE) {
-  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
-  const timeMatch = /^(\d{2}):(\d{2})$/.exec(timeStr.trim());
-  if (!dateMatch || !timeMatch) {
-    throw new Error("Invalid date (YYYY-MM-DD) or time (HH:MM) format");
-  }
-  const year = Number(dateMatch[1]);
-  const month = Number(dateMatch[2]);
-  const day = Number(dateMatch[3]);
-  const hour = Number(timeMatch[1]);
-  const minute = Number(timeMatch[2]);
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
-    throw new Error("Date or time values out of range");
-  }
-  const checkCal = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
-  if (checkCal.getUTCFullYear() !== year || checkCal.getUTCMonth() !== month - 1 || checkCal.getUTCDate() !== day) {
-    throw new Error("Calendar date does not exist");
-  }
-  const tz = timeZone.trim();
-  if (!isValidTimeZone(tz)) {
-    throw new Error(`Invalid IANA timezone: ${timeZone}`);
-  }
-  if (tz === KIGALI_TIMEZONE) {
-    const utcMs = Date.UTC(year, month - 1, day, hour - 2, minute, 0, 0);
-    return new Date(utcMs).toISOString();
-  }
-  const targetWallMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  const formatter = getZonedFormatter(tz);
-  let guessMs = targetWallMs;
-  for (let i = 0; i < 4; i++) {
-    const parts = formatter.formatToParts(new Date(guessMs));
-    const map = {};
-    for (const part of parts) {
-      if (part.type !== "literal") map[part.type] = part.value;
-    }
-    const rHour = map["hour"] === "24" ? 0 : Number(map["hour"]);
-    const renderedMs = Date.UTC(
-      Number(map["year"]),
-      Number(map["month"]) - 1,
-      Number(map["day"]),
-      rHour,
-      Number(map["minute"]),
-      0,
-      0
-    );
-    const diff = targetWallMs - renderedMs;
-    if (diff === 0) break;
-    guessMs += diff;
-  }
-  return new Date(guessMs).toISOString();
-}
-function addDaysToDateStr(dateStr, deltaDays) {
-  const base = /* @__PURE__ */ new Date(`${dateStr}T12:00:00Z`);
-  if (Number.isNaN(base.getTime())) {
-    throw new Error("Invalid date string");
-  }
-  const shifted = new Date(base.getTime() + deltaDays * 864e5);
-  return shifted.toISOString().slice(0, 10);
-}
-
-// server/scheduler.ts
 var VALID_TONES = /* @__PURE__ */ new Set(["editorial", "executive", "breaking", "analytical"]);
 function normalizeScheduleTimes(rawTimes) {
   if (!Array.isArray(rawTimes)) {
@@ -4565,13 +5249,14 @@ function normalizeScheduleTimes(rawTimes) {
   if (cleaned.length === 0) {
     throw new Error("At least one schedule time slot (HH:MM) is required.");
   }
-  if (cleaned.length > 24) {
-    throw new Error("At most 24 schedule time slots per day are allowed.");
+  if (cleaned.length > 144) {
+    throw new Error("At most 144 schedule time slots per day are allowed.");
   }
   return cleaned.sort((a, b) => a.localeCompare(b));
 }
-function resolveEffectiveSlotTimes(scheduleTimes, dailyTarget) {
-  const target = Math.min(Math.max(Math.floor(dailyTarget || 10), 1), 24);
+function resolveEffectiveSlotTimes(scheduleTimes, dailyTarget, intervalMinutes = 20) {
+  const target = Math.min(Math.max(Math.floor(dailyTarget || 72), 1), 144);
+  const step = Math.min(Math.max(Math.floor(intervalMinutes || 20), 10), 1440);
   const base = scheduleTimes.length > 0 ? [...scheduleTimes] : [...DEFAULT_AUTO_SCHEDULE_TIMES];
   if (base.length >= target) {
     return base.slice(0, target);
@@ -4579,8 +5264,10 @@ function resolveEffectiveSlotTimes(scheduleTimes, dailyTarget) {
   const existing = new Set(base);
   const [lastH, lastM] = base[base.length - 1].split(":").map(Number);
   let totalMins = lastH * 60 + lastM;
-  while (base.length < target) {
-    totalMins = (totalMins + 30) % (24 * 60);
+  let guard = 0;
+  while (base.length < target && guard < 1500) {
+    guard += 1;
+    totalMins = (totalMins + (guard > 150 ? 10 : step)) % (24 * 60);
     const hh = String(Math.floor(totalMins / 60)).padStart(2, "0");
     const mm = String(totalMins % 60).padStart(2, "0");
     const cand = `${hh}:${mm}`;
@@ -4590,6 +5277,43 @@ function resolveEffectiveSlotTimes(scheduleTimes, dailyTarget) {
     }
   }
   return base.sort((a, b) => a.localeCompare(b));
+}
+function parseApprovedRssFeeds(raw) {
+  let list = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item;
+    const url = String(obj["url"] || "").trim();
+    const name = String(obj["name"] || "").trim() || "RSS Source";
+    if (!url) continue;
+    try {
+      validateExternalHttpUrl(url);
+    } catch {
+      continue;
+    }
+    const id = String(obj["id"] || "").trim() || crypto5.randomUUID();
+    const defaultCategory = String(obj["defaultCategory"] || "").trim();
+    out.push({
+      id,
+      name,
+      url,
+      defaultCategory: defaultCategory || void 0,
+      defaultRegion: obj["defaultRegion"] ? String(obj["defaultRegion"]).trim() : void 0,
+      enabled: obj["enabled"] !== false
+    });
+  }
+  return out;
 }
 function mapAutoConfigRow(row) {
   let scheduleTimes = [...DEFAULT_AUTO_SCHEDULE_TIMES];
@@ -4613,23 +5337,40 @@ function mapAutoConfigRow(row) {
   } catch {
     selectedAccountIds = [];
   }
+  let editorialWeights = { ...DEFAULT_EDITORIAL_WEIGHTS };
+  try {
+    const parsedWeights = JSON.parse(String(row?.["editorial_weights_json"] || "{}"));
+    editorialWeights = normalizeEditorialWeights(parsedWeights);
+  } catch {
+    editorialWeights = { ...DEFAULT_EDITORIAL_WEIGHTS };
+  }
   const rawTone = String(row?.["tone"] || "editorial");
   const tone = VALID_TONES.has(rawTone) ? rawTone : "editorial";
-  const rawMode = String(row?.["approval_mode"] || "approval_required");
-  const approvalMode = rawMode === "automatic" ? "automatic" : "approval_required";
+  const rawMode = String(row?.["approval_mode"] || "automatic");
+  const approvalMode = rawMode === "approval_required" ? "approval_required" : "automatic";
   const tz = String(row?.["timezone"] || KIGALI_TIMEZONE);
   return {
     enabled: Boolean(row?.["enabled"]),
     paused: Boolean(row?.["paused"]),
-    dailyTarget: Math.min(Math.max(Number(row?.["daily_target"] ?? 10), 1), 24),
+    dailyTarget: Math.min(Math.max(Number(row?.["daily_target"] ?? 72), 1), 144),
+    publishIntervalMinutes: Math.min(Math.max(Number(row?.["publish_interval_minutes"] ?? 20), 1), 1440),
     timezone: isValidTimeZone(tz) ? tz : KIGALI_TIMEZONE,
     scheduleTimes,
     selectedAccountIds,
     approvalMode,
     useAi: Boolean(row?.["use_ai"]),
     tone,
+    rwandaMinimumShare: Math.min(Math.max(Number(row?.["rwanda_minimum_share"] ?? 30), 0), 100),
+    editorialWeights,
+    maxCatchupPerRun: Math.min(Math.max(Number(row?.["max_catchup_per_run"] ?? 1), 1), 10),
+    catchupMaxAgeMinutes: Math.min(Math.max(Number(row?.["catchup_max_age_minutes"] ?? 120), 0), 1440),
+    duplicateCooldownHours: Math.min(Math.max(Number(row?.["duplicate_cooldown_hours"] ?? 72), 1), 720),
+    approvedRssFeeds: parseApprovedRssFeeds(row?.["approved_rss_feeds_json"]),
     lastPlannedDate: String(row?.["last_planned_date"] || ""),
     lastRunAt: row?.["last_run_at"] ? String(row["last_run_at"]) : null,
+    lastPublishedAt: row?.["last_published_at"] ? String(row["last_published_at"]) : null,
+    lastWorkerTickAt: row?.["last_worker_tick_at"] ? String(row["last_worker_tick_at"]) : null,
+    lastWorkerStatus: String(row?.["last_worker_status"] || "idle"),
     lastError: String(row?.["last_error"] || ""),
     updatedBy: String(row?.["updated_by"] || "system"),
     updatedAt: String(row?.["updated_at"] || "")
@@ -4640,11 +5381,20 @@ async function ensureDefaultAutoConfig(db) {
   if (!existing) {
     await db.run(
       `INSERT INTO auto_publish_config (
-         id, enabled, paused, daily_target, timezone, schedule_times_json,
+         id, enabled, paused, daily_target, publish_interval_minutes, timezone, schedule_times_json,
          selected_account_ids_json, approval_mode, use_ai, tone,
+         rwanda_minimum_share, editorial_weights_json, max_catchup_per_run, catchup_max_age_minutes,
+         duplicate_cooldown_hours, approved_rss_feeds_json,
          last_planned_date, last_error, updated_by, updated_at
-       ) VALUES ('default', ?, ?, 10, 'Africa/Kigali', ?, '[]', 'approval_required', ?, 'editorial', '', '', 'system', ?)`,
-      [false, false, JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES), false, (/* @__PURE__ */ new Date()).toISOString()]
+       ) VALUES ('default', ?, ?, 72, 20, 'Africa/Kigali', ?, '[]', 'automatic', ?, 'editorial', 30, ?, 1, 120, 72, '[]', '', '', 'system', ?)`,
+      [
+        false,
+        false,
+        JSON.stringify(DEFAULT_AUTO_SCHEDULE_TIMES),
+        false,
+        JSON.stringify(DEFAULT_EDITORIAL_WEIGHTS),
+        (/* @__PURE__ */ new Date()).toISOString()
+      ]
     );
   }
 }
@@ -4675,42 +5425,6 @@ async function releaseWorkerLock(db, lockName, ownerToken) {
     ownerToken
   ]);
 }
-function buildFallbackSlotCopy(article, platform) {
-  const spec = getPlatformSpec(platform);
-  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, " ").trim()}
-
-` : "";
-  const baseTags = normalizeHashtags([
-    "NewsPlus",
-    article.category || "WorldNews",
-    article.region || "Africa"
-  ]);
-  if (platform === "instagram") {
-    return {
-      title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}
-
-${cleanSummary}Read the full report on News+ (newsplus.ink).`,
-      hashtags: normalizeHashtags([...baseTags, "BreakingNews", "Journalism"])
-    };
-  }
-  if (platform === "tiktok") {
-    return {
-      title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}
-
-${cleanSummary}Follow for more updates from News+.`,
-      hashtags: normalizeHashtags([...baseTags, "NewsTok", "Update"])
-    };
-  }
-  return {
-    title: article.title.slice(0, spec.maxTitleLength),
-    content: `${article.title}
-
-${cleanSummary}Read the full report on News+: ${article.article_url}`,
-    hashtags: baseTags
-  };
-}
 function evaluateAutoPublishEligibility(article, platform, compliance) {
   const title = (article.title || "").trim();
   const articleUrl = (article.article_url || "").trim();
@@ -4718,13 +5432,15 @@ function evaluateAutoPublishEligibility(article, platform, compliance) {
   if (!title || !articleUrl) {
     return { eligible: false, reason: "Article is missing title or News+ canonical URL." };
   }
-  const copy = buildFallbackSlotCopy(
+  const copy = buildNewsroomFallbackCopy(
     {
       title,
       summary: article.summary || "",
       article_url: articleUrl,
       category: article.category || "News",
-      region: article.region || "Africa"
+      region: article.region || "Africa",
+      publisher_name: article.publisher_name || "News+",
+      published_at: article.published_at ?? null
     },
     platform
   );
@@ -4823,15 +5539,19 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
   const current = await getAutoPublishConfig();
   const nextEnabled = typeof updates.enabled === "boolean" ? updates.enabled : current.enabled;
   const nextPaused = typeof updates.paused === "boolean" ? updates.paused : current.paused;
-  const nextDailyTarget = updates.dailyTarget !== void 0 ? Math.min(Math.max(Math.floor(Number(updates.dailyTarget)), 1), 24) : current.dailyTarget;
-  if (!Number.isFinite(nextDailyTarget) || nextDailyTarget < 1 || nextDailyTarget > 24) {
-    throw new Error("dailyTarget must be an integer between 1 and 24.");
+  const nextInterval = updates.publishIntervalMinutes !== void 0 ? Math.floor(Number(updates.publishIntervalMinutes)) : current.publishIntervalMinutes;
+  if (!Number.isFinite(nextInterval) || nextInterval < 1 || nextInterval > 1440) {
+    throw new Error("publishIntervalMinutes must be an integer between 1 and 1440.");
+  }
+  const nextDailyTarget = updates.dailyTarget !== void 0 ? Math.floor(Number(updates.dailyTarget)) : updates.regenerateScheduleTimes ? Math.min(144, Math.max(1, Math.floor(1440 / Math.max(nextInterval, 10)))) : current.dailyTarget;
+  if (!Number.isFinite(nextDailyTarget) || nextDailyTarget < 1 || nextDailyTarget > 144) {
+    throw new Error("dailyTarget must be an integer between 1 and 144.");
   }
   const nextTimezone = typeof updates.timezone === "string" && updates.timezone.trim() ? updates.timezone.trim() : current.timezone;
   if (!isValidTimeZone(nextTimezone)) {
     throw new Error(`Invalid IANA timezone: ${nextTimezone}`);
   }
-  const nextScheduleTimes = updates.scheduleTimes !== void 0 ? normalizeScheduleTimes(updates.scheduleTimes) : current.scheduleTimes;
+  const nextScheduleTimes = updates.scheduleTimes !== void 0 ? normalizeScheduleTimes(updates.scheduleTimes) : updates.regenerateScheduleTimes ? generateIntervalScheduleTimes(Math.max(nextInterval, 10)) : current.scheduleTimes;
   let nextSelectedAccountIds = current.selectedAccountIds;
   if (updates.selectedAccountIds !== void 0) {
     if (!Array.isArray(updates.selectedAccountIds)) {
@@ -4861,24 +5581,42 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
   }
   const nextUseAi = typeof updates.useAi === "boolean" ? updates.useAi : current.useAi;
   const nextTone = typeof updates.tone === "string" && VALID_TONES.has(updates.tone) ? updates.tone : current.tone;
+  const nextRwandaShare = updates.rwandaMinimumShare !== void 0 ? Math.min(Math.max(Math.floor(Number(updates.rwandaMinimumShare)), 0), 100) : current.rwandaMinimumShare;
+  const nextWeights = updates.editorialWeights !== void 0 ? normalizeEditorialWeights(updates.editorialWeights) : current.editorialWeights;
+  const nextMaxCatchup = updates.maxCatchupPerRun !== void 0 ? Math.min(Math.max(Math.floor(Number(updates.maxCatchupPerRun)), 1), 10) : current.maxCatchupPerRun;
+  const nextCatchupMaxAge = updates.catchupMaxAgeMinutes !== void 0 ? Math.min(Math.max(Math.floor(Number(updates.catchupMaxAgeMinutes)), 0), 1440) : current.catchupMaxAgeMinutes;
+  const nextCooldownHours = updates.duplicateCooldownHours !== void 0 ? Math.min(Math.max(Math.floor(Number(updates.duplicateCooldownHours)), 1), 720) : current.duplicateCooldownHours;
+  const nextRssFeeds = updates.approvedRssFeeds !== void 0 ? parseApprovedRssFeeds(updates.approvedRssFeeds) : current.approvedRssFeeds;
   const now = (/* @__PURE__ */ new Date()).toISOString();
+  const autoApprovedIds = [];
   await db.transaction(async (tx) => {
     await tx.run(
       `UPDATE auto_publish_config
-       SET enabled = ?, paused = ?, daily_target = ?, timezone = ?, schedule_times_json = ?,
-           selected_account_ids_json = ?, approval_mode = ?, use_ai = ?, tone = ?,
+       SET enabled = ?, paused = ?, daily_target = ?, publish_interval_minutes = ?,
+           timezone = ?, schedule_times_json = ?, selected_account_ids_json = ?,
+           approval_mode = ?, use_ai = ?, tone = ?,
+           rwanda_minimum_share = ?, editorial_weights_json = ?,
+           max_catchup_per_run = ?, catchup_max_age_minutes = ?, duplicate_cooldown_hours = ?,
+           approved_rss_feeds_json = ?,
            last_error = '', updated_by = ?, updated_at = ?
        WHERE id = 'default'`,
       [
         nextEnabled,
         nextPaused,
         nextDailyTarget,
+        nextInterval,
         nextTimezone,
         JSON.stringify(nextScheduleTimes),
         JSON.stringify(nextSelectedAccountIds),
         nextApprovalMode,
         nextUseAi,
         nextTone,
+        nextRwandaShare,
+        JSON.stringify(nextWeights),
+        nextMaxCatchup,
+        nextCatchupMaxAge,
+        nextCooldownHours,
+        JSON.stringify(nextRssFeeds),
         actor.email,
         now
       ]
@@ -4890,6 +5628,8 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
              approval_required = ?,
              approved_by = NULL,
              approved_at = NULL,
+             approval_policy = 'manual-approval-required',
+             approval_reason = 'Switched to manual approval fallback mode.',
              updated_at = ?
          WHERE auto_scheduled = ?
            AND status = 'scheduled'
@@ -4904,6 +5644,47 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
          ) AND status = 'scheduled'`,
         [now, true]
       );
+    }
+    if (current.approvalMode === "approval_required" && nextApprovalMode === "automatic") {
+      const pendingAutoPosts = await tx.query(
+        `SELECT id, title, article_title, article_summary, article_url, editorial_category
+         FROM posts
+         WHERE auto_scheduled = ? AND status = 'pending_approval'`,
+        [true]
+      );
+      for (const p of pendingAutoPosts) {
+        const cat = p.editorial_category || "other";
+        const factuality = evaluateEditorialFactuality(
+          {
+            title: p.article_title || p.title,
+            summary: p.article_summary,
+            article_url: p.article_url
+          },
+          cat
+        );
+        if (factuality.requiresManualReview) continue;
+        const policy = "auto-24x7-editorial";
+        const reason = "Auto-approved upon enabling automatic approval policy.";
+        await tx.run(
+          `UPDATE posts
+           SET status = 'scheduled',
+               approval_required = ?,
+               approved_by = ?,
+               approved_at = ?,
+               approval_policy = ?,
+               approval_reason = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'pending_approval'`,
+          [false, `auto-policy:${actor.email}`, now, policy, reason, now, p.id]
+        );
+        await tx.run(
+          `UPDATE auto_publish_slots
+           SET status = 'scheduled', reason = ?, updated_at = ?
+           WHERE post_id = ? AND status = 'pending_approval'`,
+          [reason, now, p.id]
+        );
+        autoApprovedIds.push(p.id);
+      }
     }
     if (current.paused !== nextPaused) {
       if (nextPaused) {
@@ -4927,13 +5708,24 @@ async function updateAutoPublishConfig(updates, actor, ipAddress = "") {
       }
     }
   });
+  for (const approvedPostId of autoApprovedIds) {
+    await recordAuditLog({
+      actorId: actor.id,
+      actorEmail: actor.email,
+      action: "post.auto_approved",
+      resourceType: "post",
+      resourceId: approvedPostId,
+      details: "Policy=auto-24x7-editorial; Reason=Auto-approved upon enabling automatic approval policy.",
+      ipAddress
+    });
+  }
   await recordAuditLog({
     actorId: actor.id,
     actorEmail: actor.email,
     action: "auto_publish.config_updated",
     resourceType: "auto_publish_config",
     resourceId: "default",
-    details: `enabled=${nextEnabled}, paused=${nextPaused}, target=${nextDailyTarget}, tz=${nextTimezone}, mode=${nextApprovalMode}, accounts=${nextSelectedAccountIds.length}`,
+    details: `enabled=${nextEnabled}, paused=${nextPaused}, interval=${nextInterval}m, target=${nextDailyTarget}, rwandaMin=${nextRwandaShare}%, tz=${nextTimezone}, mode=${nextApprovalMode}, accounts=${nextSelectedAccountIds.length}`,
     ipAddress
   });
   return getAutoPublishConfig();
@@ -4988,11 +5780,386 @@ async function syncAutoPublishSlotForPost(postId) {
     ]
   );
 }
+async function planForSingleDate(params) {
+  const {
+    db,
+    config,
+    targetDate,
+    slotTimes,
+    accounts,
+    referenceDate,
+    includePastSlots,
+    actorId,
+    actorEmail,
+    articles,
+    recentCooldownPosts,
+    postedArticleAccounts,
+    usedNormalizedUrlsInRun,
+    usedTitlesInRun
+  } = params;
+  const existingSlots = await db.query(
+    `SELECT slot_index, article_id, status
+     FROM auto_publish_slots
+     WHERE schedule_date = ?`,
+    [targetDate]
+  );
+  const occupiedSlotIndexes = new Set(
+    existingSlots.filter((s) => s.status !== "cancelled").map((s) => Number(s.slot_index))
+  );
+  const usedArticlesForDate = new Set(
+    existingSlots.filter((s) => s.article_id && s.status !== "cancelled").map((s) => String(s.article_id))
+  );
+  const compliance = {
+    youtubeAppAudited: isYouTubeAppAudited(),
+    tiktokAppAudited: isTikTokAppAudited()
+  };
+  const approvalByPolicy = `auto-policy:${config.updatedBy || actorEmail}`;
+  let windowTotal = params.baselineWindowTotal;
+  let windowRwanda = params.baselineWindowRwanda;
+  const categoryCounts = { ...params.baselineCategoryCounts };
+  let plannedSlots = 0;
+  let createdPosts = 0;
+  let skippedSlots = 0;
+  let skippedDestinations = 0;
+  for (let slotIndex = 0; slotIndex < slotTimes.length; slotIndex++) {
+    if (occupiedSlotIndexes.has(slotIndex)) {
+      continue;
+    }
+    const slotTime = slotTimes[slotIndex];
+    const scheduledAt = zonedLocalToUtcIso(targetDate, slotTime, config.timezone);
+    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    if (!includePastSlots && new Date(scheduledAt).getTime() < referenceDate.getTime() - 5 * 60 * 1e3) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
+          "Slot time already passed before daily queue planner executed.",
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+    const currentRwandaShare = windowTotal > 0 ? windowRwanda / windowTotal * 100 : 0;
+    const needsRwandaBoost = config.rwandaMinimumShare > 0 && currentRwandaShare < config.rwandaMinimumShare;
+    const totalCats = Math.max(
+      1,
+      categoryCounts.sports + categoryCounts.entertainment + categoryCounts.politics + categoryCounts.business_tech + categoryCounts.other
+    );
+    const categoryShares = {
+      sports: categoryCounts.sports / totalCats,
+      entertainment: categoryCounts.entertainment / totalCats,
+      politics: categoryCounts.politics / totalCats,
+      business_tech: categoryCounts.business_tech / totalCats,
+      other: categoryCounts.other / totalCats
+    };
+    let chosenArticle = null;
+    let chosenCategory = "other";
+    let chosenIsRwanda = false;
+    let chosenScore = -Infinity;
+    let eligibleTargets = [];
+    let skippedTargets = [];
+    for (const candidate of articles) {
+      if (usedArticlesForDate.has(candidate.id)) continue;
+      if (isArticleDuplicateInCooldown(
+        candidate,
+        recentCooldownPosts,
+        usedNormalizedUrlsInRun,
+        usedTitlesInRun
+      )) {
+        continue;
+      }
+      const candEligible = [];
+      const candSkipped = [];
+      for (const acc of accounts) {
+        const platform = isValidSocialPlatform(acc.platform) ? acc.platform : "linkedin";
+        if (postedArticleAccounts.has(`${candidate.id}:${acc.id}`)) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: `Article already exists for ${acc.display_name} (${platform}).`
+          });
+          continue;
+        }
+        const evalRes = evaluateAutoPublishEligibility(candidate, platform, compliance);
+        if (!evalRes.eligible) {
+          candSkipped.push({
+            account: acc,
+            platform,
+            reason: evalRes.reason
+          });
+          continue;
+        }
+        candEligible.push({
+          account: acc,
+          platform,
+          mediaItems: evalRes.mediaItems,
+          platformConfig: evalRes.platformConfig
+        });
+      }
+      if (candEligible.length === 0) continue;
+      const editorialCategory = candidate.editorial_category || classifyEditorialCategory(candidate);
+      const rwandaRel = candidate.is_rwanda !== void 0 ? {
+        isRwanda: Boolean(candidate.is_rwanda),
+        confidence: Number(candidate.rwanda_confidence ?? (candidate.is_rwanda ? 70 : 0))
+      } : classifyRwandaRelevance(candidate);
+      const score = scoreEditorialCandidate({
+        article: candidate,
+        editorialCategory,
+        isRwanda: rwandaRel.isRwanda,
+        rwandaConfidence: rwandaRel.confidence,
+        needsRwandaBoost,
+        categoryShares,
+        weights: config.editorialWeights,
+        referenceDate
+      });
+      if (score > chosenScore) {
+        chosenScore = score;
+        chosenArticle = candidate;
+        chosenCategory = editorialCategory;
+        chosenIsRwanda = rwandaRel.isRwanda;
+        eligibleTargets = candEligible;
+        skippedTargets = candSkipped;
+      }
+    }
+    if (!chosenArticle) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
+          "No remaining eligible non-duplicate News+ articles available for this slot.",
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedSlots += 1;
+      occupiedSlotIndexes.add(slotIndex);
+      continue;
+    }
+    usedArticlesForDate.add(chosenArticle.id);
+    const normUrl = normalizeUrlForDedup(chosenArticle.original_url || chosenArticle.article_url);
+    if (normUrl) usedNormalizedUrlsInRun.add(normUrl);
+    const normAltUrl = normalizeUrlForDedup(chosenArticle.article_url);
+    if (normAltUrl) usedNormalizedUrlsInRun.add(normAltUrl);
+    usedTitlesInRun.push(chosenArticle.title);
+    occupiedSlotIndexes.add(slotIndex);
+    plannedSlots += 1;
+    windowTotal += 1;
+    if (chosenIsRwanda) windowRwanda += 1;
+    categoryCounts[chosenCategory] += 1;
+    const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
+    let aiCopies = {};
+    if (config.useAi && getEffectiveGeminiApiKey()) {
+      try {
+        aiCopies = await generateMultiPlatformArticleDrafts({
+          platforms: distinctPlatforms,
+          title: chosenArticle.title,
+          summary: chosenArticle.summary,
+          articleUrl: chosenArticle.article_url,
+          category: chosenArticle.category,
+          region: chosenArticle.region,
+          publisherName: chosenArticle.publisher_name,
+          publishedAt: chosenArticle.published_at,
+          tone: config.tone
+        });
+      } catch {
+        aiCopies = {};
+      }
+    }
+    const distributionGroupId = crypto5.randomUUID();
+    const factuality = evaluateEditorialFactuality(chosenArticle, chosenCategory);
+    const isAutoApproved = config.approvalMode === "automatic" && !factuality.requiresManualReview;
+    const postStatus = isAutoApproved ? "scheduled" : "pending_approval";
+    const slotStatus = isAutoApproved ? "scheduled" : "pending_approval";
+    const approvalPolicy = config.approvalMode === "automatic" ? factuality.requiresManualReview ? "factuality-hold" : "auto-24x7-editorial" : "manual-approval-required";
+    const approvalReason = config.approvalMode === "automatic" ? factuality.requiresManualReview ? factuality.reason : "Auto-approved under active 24/7 newsroom publishing policy after attribution and factuality checks." : "Manual approval fallback mode is active.";
+    for (const target of eligibleTargets) {
+      const copy = aiCopies[target.platform] ?? buildNewsroomFallbackCopy(
+        {
+          ...chosenArticle,
+          editorial_category: chosenCategory,
+          is_rwanda: chosenIsRwanda
+        },
+        target.platform
+      );
+      const hashtags = normalizeHashtags(copy.hashtags);
+      let content = copy.content.trim();
+      if ((target.platform === "linkedin" || target.platform === "facebook") && !content.includes(chosenArticle.article_url)) {
+        content = `${content}
+
+Read full coverage on News+: ${chosenArticle.article_url}`;
+      }
+      const postId = crypto5.randomUUID();
+      const mediaUrls = target.mediaItems.map((m) => m.url);
+      const idempotencyKey = `auto-${targetDate}-${slotIndex}-${chosenArticle.external_id}-${target.account.id}-${crypto5.randomBytes(4).toString("hex")}`;
+      const insertedPost = await db.transaction(async (tx) => {
+        const slotInsert = await tx.run(
+          `INSERT INTO auto_publish_slots (
+             id, schedule_date, slot_index, slot_time, scheduled_at,
+             article_id, article_title, post_id, account_id, platform,
+             status, reason, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT DO NOTHING`,
+          [
+            crypto5.randomUUID(),
+            targetDate,
+            slotIndex,
+            slotTime,
+            scheduledAt,
+            chosenArticle.id,
+            chosenArticle.title,
+            target.account.id,
+            target.platform,
+            slotStatus,
+            approvalReason,
+            nowIso,
+            nowIso
+          ]
+        );
+        if (slotInsert.changes === 0) {
+          return false;
+        }
+        await tx.run(
+          `INSERT INTO posts (
+             id, title, content, hashtags_json, media_urls_json, media_items_json,
+             platform_config_json, distribution_group_id, article_id,
+             article_url, article_title, article_summary, article_image_url,
+             account_id, platform, status, ai_generated, approval_required,
+             approved_by, approved_at, scheduled_at,
+             auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
+             editorial_category, is_rwanda, approval_policy, approval_reason,
+             idempotency_key, created_by, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            postId,
+            copy.title || chosenArticle.title,
+            content,
+            JSON.stringify(hashtags),
+            JSON.stringify(mediaUrls),
+            JSON.stringify(target.mediaItems),
+            JSON.stringify(target.platformConfig),
+            distributionGroupId,
+            chosenArticle.id,
+            chosenArticle.article_url,
+            chosenArticle.title,
+            chosenArticle.summary,
+            chosenArticle.image_url,
+            target.account.id,
+            target.platform,
+            postStatus,
+            Boolean(aiCopies[target.platform]),
+            !isAutoApproved,
+            isAutoApproved ? approvalByPolicy : null,
+            isAutoApproved ? nowIso : null,
+            scheduledAt,
+            true,
+            targetDate,
+            slotTime,
+            false,
+            chosenCategory,
+            chosenIsRwanda,
+            approvalPolicy,
+            approvalReason,
+            idempotencyKey,
+            actorEmail,
+            nowIso,
+            nowIso
+          ]
+        );
+        await tx.run(
+          `UPDATE auto_publish_slots SET post_id = ?, updated_at = ?
+           WHERE schedule_date = ? AND slot_index = ? AND account_id = ? AND status <> 'cancelled'`,
+          [postId, nowIso, targetDate, slotIndex, target.account.id]
+        );
+        await tx.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ? AND status = 'new'`, [
+          chosenArticle.id
+        ]);
+        return true;
+      });
+      if (insertedPost) {
+        postedArticleAccounts.add(`${chosenArticle.id}:${target.account.id}`);
+        createdPosts += 1;
+        if (isAutoApproved) {
+          await recordAuditLog({
+            actorId,
+            actorEmail,
+            action: "post.auto_approved",
+            resourceType: "post",
+            resourceId: postId,
+            details: `Policy=${approvalPolicy}; Category=${chosenCategory}; Rwanda=${chosenIsRwanda}; Reason=${approvalReason}`
+          });
+        } else if (config.approvalMode === "automatic" && factuality.requiresManualReview) {
+          await recordAuditLog({
+            actorId,
+            actorEmail,
+            action: "post.auto_approval_held",
+            resourceType: "post",
+            resourceId: postId,
+            details: `Policy=${approvalPolicy}; Reason=${approvalReason}`
+          });
+        }
+      }
+    }
+    for (const skipped of skippedTargets) {
+      await db.run(
+        `INSERT INTO auto_publish_slots (
+           id, schedule_date, slot_index, slot_time, scheduled_at,
+           article_id, article_title, post_id, account_id, platform,
+           status, reason, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'skipped', ?, ?, ?)
+         ON CONFLICT DO NOTHING`,
+        [
+          crypto5.randomUUID(),
+          targetDate,
+          slotIndex,
+          slotTime,
+          scheduledAt,
+          chosenArticle.id,
+          chosenArticle.title,
+          skipped.account.id,
+          skipped.platform,
+          skipped.reason,
+          nowIso,
+          nowIso
+        ]
+      );
+      skippedDestinations += 1;
+    }
+  }
+  return {
+    scheduleDate: targetDate,
+    plannedSlots,
+    createdPosts,
+    skippedSlots,
+    skippedDestinations
+  };
+}
 async function planDailyAutoPublish(options = {}) {
   const db = await getDb();
   const config = await getAutoPublishConfig();
   const referenceDate = options.referenceDate ?? /* @__PURE__ */ new Date();
-  const todayInZone = getZonedDateAndTimeParts(referenceDate, config.timezone).date;
+  const zonedNow = getZonedDateAndTimeParts(referenceDate, config.timezone);
+  const todayInZone = zonedNow.date;
   if (!config.enabled && !options.allowWhenDisabled) {
     return {
       scheduleDate: options.scheduleDate || todayInZone,
@@ -5013,13 +6180,26 @@ async function planDailyAutoPublish(options = {}) {
       reason: "Auto-publishing is currently paused."
     };
   }
-  const slotTimes = resolveEffectiveSlotTimes(config.scheduleTimes, config.dailyTarget);
+  const slotTimes = resolveEffectiveSlotTimes(
+    config.scheduleTimes,
+    config.dailyTarget,
+    config.publishIntervalMinutes
+  );
   let targetDate = options.scheduleDate || todayInZone;
+  let lookaheadTomorrowDate = null;
   if (!options.scheduleDate && !options.includePastSlots) {
     const lastTime = slotTimes[slotTimes.length - 1];
     const lastIso = zonedLocalToUtcIso(todayInZone, lastTime, config.timezone);
     if (new Date(lastIso).getTime() < referenceDate.getTime() - 5 * 60 * 1e3) {
       targetDate = addDaysToDateStr(todayInZone, 1);
+    } else {
+      const remainingFutureSlots = slotTimes.filter((t) => {
+        const iso = zonedLocalToUtcIso(todayInZone, t, config.timezone);
+        return new Date(iso).getTime() >= referenceDate.getTime() - 5 * 60 * 1e3;
+      });
+      if (remainingFutureSlots.length <= 4 || zonedNow.time >= "22:00") {
+        lookaheadTomorrowDate = addDaysToDateStr(todayInZone, 1);
+      }
     }
   }
   if (config.selectedAccountIds.length === 0) {
@@ -5062,280 +6242,103 @@ async function planDailyAutoPublish(options = {}) {
   const countArticlesRow = await db.get(
     `SELECT COUNT(*) as cnt FROM news_articles WHERE status <> 'ignored'`
   );
-  if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < slotTimes.length) {
+  if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < Math.min(30, slotTimes.length)) {
     try {
-      await syncNewsPlusArticles(30);
+      await syncNewsPlusArticles(50, config.approvedRssFeeds);
     } catch {
     }
   }
-  const existingSlots = await db.query(
-    `SELECT slot_index, article_id, status
-     FROM auto_publish_slots
-     WHERE schedule_date = ?`,
-    [targetDate]
-  );
-  const occupiedSlotIndexes = new Set(
-    existingSlots.filter((s) => s.status !== "cancelled").map((s) => Number(s.slot_index))
-  );
-  const usedArticlesForDate = new Set(
-    existingSlots.filter((s) => s.article_id && s.status !== "cancelled").map((s) => String(s.article_id))
-  );
   const articles = await db.query(
-    `SELECT id, external_id, title, article_url, summary, image_url, category, region, publisher_name
+    `SELECT id, external_id, title, article_url, original_url, summary, image_url,
+            category, region, publisher_name, published_at, fetched_at,
+            editorial_category, is_rwanda, rwanda_confidence, normalized_url, normalized_title
      FROM news_articles
      WHERE status <> 'ignored'
      ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
-     LIMIT 150`
+     LIMIT 300`
   );
+  const cooldownCutoffIso = new Date(
+    referenceDate.getTime() - config.duplicateCooldownHours * 36e5
+  ).toISOString();
   const existingPostsRows = await db.query(
-    `SELECT article_id, account_id, platform
+    `SELECT article_id, account_id, platform, article_url, article_title, title,
+            editorial_category, is_rwanda, created_at, published_at
      FROM posts
-     WHERE article_id IS NOT NULL AND status <> 'cancelled'`
+     WHERE status <> 'cancelled'`
   );
   const postedArticleAccounts = /* @__PURE__ */ new Set();
+  const recentCooldownPosts = [];
   for (const r of existingPostsRows) {
     if (r.article_id && r.account_id) {
       postedArticleAccounts.add(`${r.article_id}:${r.account_id}`);
     }
+    const activityTs = r.published_at || r.created_at;
+    if (!activityTs || activityTs >= cooldownCutoffIso) {
+      recentCooldownPosts.push({
+        article_id: r.article_id,
+        account_id: r.account_id,
+        article_url: r.article_url || "",
+        article_title: r.article_title || "",
+        title: r.title || "",
+        editorial_category: r.editorial_category,
+        is_rwanda: r.is_rwanda
+      });
+    }
   }
-  const compliance = {
-    youtubeAppAudited: isYouTubeAppAudited(),
-    tiktokAppAudited: isTikTokAppAudited()
+  const coverage = await computeEditorialCoverageMetrics(db, referenceDate, config);
+  const categoryCounts = {
+    sports: 0,
+    entertainment: 0,
+    politics: 0,
+    business_tech: 0,
+    other: 0
   };
+  for (const item of coverage.topicDistribution) {
+    categoryCounts[item.category] = item.publishedCount;
+  }
   const actorId = options.actor?.id || "system-worker";
   const actorEmail = options.actor?.email || "scheduler@newsplus.ink";
-  const approvalByPolicy = `auto-policy:${config.updatedBy || actorEmail}`;
-  let plannedSlots = 0;
-  let createdPosts = 0;
-  let skippedSlots = 0;
-  let skippedDestinations = 0;
-  for (let slotIndex = 0; slotIndex < slotTimes.length; slotIndex++) {
-    if (occupiedSlotIndexes.has(slotIndex)) {
-      continue;
-    }
-    const slotTime = slotTimes[slotIndex];
-    const scheduledAt = zonedLocalToUtcIso(targetDate, slotTime, config.timezone);
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
-    if (!options.includePastSlots && new Date(scheduledAt).getTime() < referenceDate.getTime() - 5 * 60 * 1e3) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto5.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
-          "Slot time already passed before daily queue planner executed.",
-          nowIso,
-          nowIso
-        ]
-      );
-      skippedSlots += 1;
-      occupiedSlotIndexes.add(slotIndex);
-      continue;
-    }
-    let chosenArticle = null;
-    let eligibleTargets = [];
-    let skippedTargets = [];
-    for (const candidate of articles) {
-      if (usedArticlesForDate.has(candidate.id)) continue;
-      const candEligible = [];
-      const candSkipped = [];
-      for (const acc of accounts) {
-        const platform = isValidSocialPlatform(acc.platform) ? acc.platform : "linkedin";
-        if (postedArticleAccounts.has(`${candidate.id}:${acc.id}`)) {
-          candSkipped.push({
-            account: acc,
-            platform,
-            reason: `Article already exists for ${acc.display_name} (${platform}).`
-          });
-          continue;
-        }
-        const evalRes = evaluateAutoPublishEligibility(candidate, platform, compliance);
-        if (!evalRes.eligible) {
-          candSkipped.push({
-            account: acc,
-            platform,
-            reason: evalRes.reason
-          });
-          continue;
-        }
-        candEligible.push({
-          account: acc,
-          platform,
-          mediaItems: evalRes.mediaItems,
-          platformConfig: evalRes.platformConfig
-        });
-      }
-      if (candEligible.length > 0) {
-        chosenArticle = candidate;
-        eligibleTargets = candEligible;
-        skippedTargets = candSkipped;
-        break;
-      }
-    }
-    if (!chosenArticle) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, '', NULL, NULL, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto5.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          isValidSocialPlatform(accounts[0].platform) ? accounts[0].platform : "linkedin",
-          "No remaining eligible un-published News+ articles available for this slot.",
-          nowIso,
-          nowIso
-        ]
-      );
-      skippedSlots += 1;
-      occupiedSlotIndexes.add(slotIndex);
-      continue;
-    }
-    usedArticlesForDate.add(chosenArticle.id);
-    occupiedSlotIndexes.add(slotIndex);
-    plannedSlots += 1;
-    const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
-    let aiCopies = {};
-    if (config.useAi && getEffectiveGeminiApiKey()) {
-      try {
-        aiCopies = await generateMultiPlatformArticleDrafts({
-          platforms: distinctPlatforms,
-          title: chosenArticle.title,
-          summary: chosenArticle.summary,
-          articleUrl: chosenArticle.article_url,
-          category: chosenArticle.category,
-          region: chosenArticle.region,
-          publisherName: chosenArticle.publisher_name,
-          tone: config.tone
-        });
-      } catch {
-        aiCopies = {};
-      }
-    }
-    const distributionGroupId = crypto5.randomUUID();
-    const isAutoApproved = config.approvalMode === "automatic";
-    const postStatus = isAutoApproved ? "scheduled" : "pending_approval";
-    const slotStatus = isAutoApproved ? "scheduled" : "pending_approval";
-    for (const target of eligibleTargets) {
-      const copy = aiCopies[target.platform] ?? buildFallbackSlotCopy(chosenArticle, target.platform);
-      const hashtags = normalizeHashtags(copy.hashtags);
-      let content = copy.content.trim();
-      if ((target.platform === "linkedin" || target.platform === "facebook") && !content.includes(chosenArticle.article_url)) {
-        content = `${content}
-
-Read full coverage on News+: ${chosenArticle.article_url}`;
-      }
-      const postId = crypto5.randomUUID();
-      const mediaUrls = target.mediaItems.map((m) => m.url);
-      const idempotencyKey = `auto-${targetDate}-${slotIndex}-${chosenArticle.external_id}-${target.account.id}-${crypto5.randomBytes(4).toString("hex")}`;
-      await db.transaction(async (tx) => {
-        await tx.run(
-          `INSERT INTO posts (
-             id, title, content, hashtags_json, media_urls_json, media_items_json,
-             platform_config_json, distribution_group_id, article_id,
-             article_url, article_title, article_summary, article_image_url,
-             account_id, platform, status, ai_generated, approval_required,
-             approved_by, approved_at, scheduled_at,
-             auto_scheduled, auto_schedule_date, auto_slot_time, is_paused,
-             idempotency_key, created_by, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            postId,
-            copy.title || chosenArticle.title,
-            content,
-            JSON.stringify(hashtags),
-            JSON.stringify(mediaUrls),
-            JSON.stringify(target.mediaItems),
-            JSON.stringify(target.platformConfig),
-            distributionGroupId,
-            chosenArticle.id,
-            chosenArticle.article_url,
-            chosenArticle.title,
-            chosenArticle.summary,
-            chosenArticle.image_url,
-            target.account.id,
-            target.platform,
-            postStatus,
-            Boolean(aiCopies[target.platform]),
-            !isAutoApproved,
-            isAutoApproved ? approvalByPolicy : null,
-            isAutoApproved ? nowIso : null,
-            scheduledAt,
-            true,
-            targetDate,
-            slotTime,
-            false,
-            idempotencyKey,
-            actorEmail,
-            nowIso,
-            nowIso
-          ]
-        );
-        await tx.run(`UPDATE news_articles SET status = 'drafted' WHERE id = ? AND status = 'new'`, [
-          chosenArticle.id
-        ]);
-        await tx.run(
-          `INSERT INTO auto_publish_slots (
-             id, schedule_date, slot_index, slot_time, scheduled_at,
-             article_id, article_title, post_id, account_id, platform,
-             status, reason, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            crypto5.randomUUID(),
-            targetDate,
-            slotIndex,
-            slotTime,
-            scheduledAt,
-            chosenArticle.id,
-            chosenArticle.title,
-            postId,
-            target.account.id,
-            target.platform,
-            slotStatus,
-            isAutoApproved ? "Queued for automatic scheduled publishing." : "Prepared by auto-scheduler; awaiting Admin approval.",
-            nowIso,
-            nowIso
-          ]
-        );
-      });
-      postedArticleAccounts.add(`${chosenArticle.id}:${target.account.id}`);
-      createdPosts += 1;
-    }
-    for (const skipped of skippedTargets) {
-      await db.run(
-        `INSERT INTO auto_publish_slots (
-           id, schedule_date, slot_index, slot_time, scheduled_at,
-           article_id, article_title, post_id, account_id, platform,
-           status, reason, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'skipped', ?, ?, ?)`,
-        [
-          crypto5.randomUUID(),
-          targetDate,
-          slotIndex,
-          slotTime,
-          scheduledAt,
-          chosenArticle.id,
-          chosenArticle.title,
-          skipped.account.id,
-          skipped.platform,
-          skipped.reason,
-          nowIso,
-          nowIso
-        ]
-      );
-      skippedDestinations += 1;
-    }
+  const usedNormalizedUrlsInRun = /* @__PURE__ */ new Set();
+  const usedTitlesInRun = [];
+  const primaryResult = await planForSingleDate({
+    db,
+    config,
+    targetDate,
+    slotTimes,
+    accounts,
+    referenceDate,
+    includePastSlots: Boolean(options.includePastSlots),
+    actorId,
+    actorEmail,
+    articles,
+    recentCooldownPosts,
+    postedArticleAccounts,
+    usedNormalizedUrlsInRun,
+    usedTitlesInRun,
+    baselineWindowTotal: coverage.rwandaCoverage.totalPublished + coverage.rwandaCoverage.plannedTotalToday,
+    baselineWindowRwanda: coverage.rwandaCoverage.rwandaPublished + coverage.rwandaCoverage.plannedRwandaToday,
+    baselineCategoryCounts: categoryCounts
+  });
+  if (lookaheadTomorrowDate) {
+    await planForSingleDate({
+      db,
+      config,
+      targetDate: lookaheadTomorrowDate,
+      slotTimes,
+      accounts,
+      referenceDate,
+      includePastSlots: false,
+      actorId,
+      actorEmail,
+      articles,
+      recentCooldownPosts,
+      postedArticleAccounts,
+      usedNormalizedUrlsInRun,
+      usedTitlesInRun,
+      baselineWindowTotal: coverage.rwandaCoverage.totalPublished + coverage.rwandaCoverage.plannedTotalToday + primaryResult.plannedSlots,
+      baselineWindowRwanda: coverage.rwandaCoverage.rwandaPublished + coverage.rwandaCoverage.plannedRwandaToday,
+      baselineCategoryCounts: categoryCounts
+    });
   }
   const doneNow = (/* @__PURE__ */ new Date()).toISOString();
   await db.run(
@@ -5344,28 +6347,23 @@ Read full coverage on News+: ${chosenArticle.article_url}`;
      WHERE id = 'default'`,
     [targetDate, doneNow, doneNow]
   );
-  if (plannedSlots > 0 || createdPosts > 0) {
+  if (primaryResult.plannedSlots > 0 || primaryResult.createdPosts > 0) {
     await recordAuditLog({
       actorId,
       actorEmail,
       action: "auto_publish.daily_planned",
       resourceType: "auto_publish_config",
       resourceId: targetDate,
-      details: `Planned ${plannedSlots} slots (${createdPosts} posts, ${skippedSlots} skipped slots, ${skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`
+      details: `Planned ${primaryResult.plannedSlots} slots (${primaryResult.createdPosts} posts, ${primaryResult.skippedSlots} skipped slots, ${primaryResult.skippedDestinations} skipped destinations) for ${targetDate} (${config.timezone})`
     });
   }
-  return {
-    scheduleDate: targetDate,
-    plannedSlots,
-    createdPosts,
-    skippedSlots,
-    skippedDestinations
-  };
+  return primaryResult;
 }
-async function getAutoPublishDashboardStatus(scheduleDateOverride) {
+async function getAutoPublishDashboardStatus(scheduleDateOverride, referenceDate) {
   const db = await getDb();
   const config = await getAutoPublishConfig();
-  const todayInZone = getZonedDateAndTimeParts(/* @__PURE__ */ new Date(), config.timezone).date;
+  const now = referenceDate ?? /* @__PURE__ */ new Date();
+  const todayInZone = getZonedDateAndTimeParts(now, config.timezone).date;
   const scheduleDate = scheduleDateOverride || todayInZone;
   let participatingAccounts = [];
   if (config.selectedAccountIds.length > 0) {
@@ -5414,7 +6412,11 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride) {
             p.is_paused as post_is_paused,
             p.retry_count as post_retry_count,
             p.error_message as post_error_message,
-            p.platform_url as post_platform_url
+            p.platform_url as post_platform_url,
+            p.editorial_category as post_editorial_category,
+            p.is_rwanda as post_is_rwanda,
+            p.approval_policy as post_approval_policy,
+            p.approval_reason as post_approval_reason
      FROM auto_publish_slots s
      LEFT JOIN social_accounts sa ON sa.id = s.account_id
      LEFT JOIN posts p ON p.id = s.post_id
@@ -5454,6 +6456,10 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride) {
       retryCount: Number(r["post_retry_count"] ?? 0),
       errorMessage: String(r["post_error_message"] || r["reason"] || ""),
       platformUrl: String(r["post_platform_url"] || ""),
+      editorialCategory: r["post_editorial_category"] ? String(r["post_editorial_category"]) : void 0,
+      isRwanda: r["post_is_rwanda"] !== null && r["post_is_rwanda"] !== void 0 ? Boolean(r["post_is_rwanda"]) : void 0,
+      approvalPolicy: r["post_approval_policy"] ? String(r["post_approval_policy"]) : void 0,
+      approvalReason: r["post_approval_reason"] ? String(r["post_approval_reason"]) : void 0,
       reason: String(r["reason"] || ""),
       createdAt: String(r["created_at"] || ""),
       updatedAt: String(r["updated_at"] || "")
@@ -5463,7 +6469,44 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride) {
   const plannedArticleSet = new Set(
     todaySlots.filter((s) => s.articleId && s.status !== "skipped" && s.status !== "cancelled").map((s) => s.articleId)
   );
+  const upcomingRow = await db.get(
+    `SELECT scheduled_at, auto_slot_time
+     FROM posts
+     WHERE auto_scheduled = ?
+       AND status IN ('scheduled', 'pending_approval')
+       AND is_paused = ?
+       AND scheduled_at IS NOT NULL
+     ORDER BY scheduled_at ASC
+     LIMIT 1`,
+    [true, false]
+  );
   const nextScheduledSlot = todaySlots.filter((s) => (s.status === "scheduled" || s.status === "pending_approval") && s.scheduledAt).sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))[0];
+  const remainingQueueRow = await db.get(
+    `SELECT COUNT(*) as cnt
+     FROM posts
+     WHERE auto_scheduled = ?
+       AND status IN ('scheduled', 'pending_approval')`,
+    [true]
+  );
+  const lastPublishedRow = await db.get(
+    `SELECT published_at
+     FROM publishing_history
+     WHERE status = 'published'
+     ORDER BY published_at DESC
+     LIMIT 1`
+  );
+  const todayStartIso = zonedLocalToUtcIso(todayInZone, "00:00", config.timezone);
+  const fetchedTodayRow = await db.get(
+    `SELECT COUNT(*) as cnt
+     FROM news_articles
+     WHERE fetched_at >= ?`,
+    [todayStartIso]
+  );
+  const activeLocksRow = await db.get(
+    `SELECT COUNT(*) as cnt FROM worker_locks WHERE expires_at > ?`,
+    [now.toISOString()]
+  );
+  const coverage = await computeEditorialCoverageMetrics(db, now, config);
   const historyRows = await db.query(
     `SELECT ph.*
      FROM publishing_history ph
@@ -5490,11 +6533,37 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride) {
     publishedAt: String(r["published_at"] || ""),
     createdAt: String(r["created_at"] || "")
   }));
+  let workerHealthStatus = "idle";
+  let workerHealthMsg = "Worker ready.";
+  if (!config.enabled) {
+    workerHealthStatus = "disabled";
+    workerHealthMsg = "Automatic publishing is turned off.";
+  } else if (config.paused) {
+    workerHealthStatus = "paused";
+    workerHealthMsg = "Automatic publishing is paused globally; queued posts are preserved.";
+  } else if (config.lastError) {
+    workerHealthStatus = "attention";
+    workerHealthMsg = config.lastError;
+  } else if (config.lastWorkerTickAt) {
+    const tickAgeMin = (now.getTime() - new Date(config.lastWorkerTickAt).getTime()) / 6e4;
+    if (tickAgeMin <= 10) {
+      workerHealthStatus = "healthy";
+      workerHealthMsg = `Healthy \xB7 ${config.publishIntervalMinutes}-min schedule active`;
+    } else {
+      workerHealthStatus = "attention";
+      workerHealthMsg = `Last worker heartbeat was ${Math.round(tickAgeMin)} min ago.`;
+    }
+  } else {
+    workerHealthStatus = "healthy";
+    workerHealthMsg = "Configured for 24/7 autonomous execution.";
+  }
   return {
     config,
     scheduleDate,
-    nextPublicationAt: nextScheduledSlot?.scheduledAt ?? null,
-    nextSlotTime: nextScheduledSlot?.slotTime ?? null,
+    nextPublicationAt: upcomingRow?.scheduled_at ?? nextScheduledSlot?.scheduledAt ?? null,
+    nextSlotTime: upcomingRow?.auto_slot_time || nextScheduledSlot?.slotTime || null,
+    lastSuccessfulPublicationAt: lastPublishedRow?.published_at ?? config.lastPublishedAt ?? null,
+    articlesFetchedToday: Number(fetchedTodayRow?.cnt ?? 0),
     summary: {
       dailyTarget: config.dailyTarget,
       plannedArticlesToday: plannedArticleSet.size,
@@ -5505,7 +6574,19 @@ async function getAutoPublishDashboardStatus(scheduleDateOverride) {
       pausedToday: activeJobs.filter((s) => s.status === "paused").length,
       failedToday: activeJobs.filter((s) => s.status === "failed").length,
       retryingToday: activeJobs.filter((s) => s.status === "scheduled" && (s.retryCount ?? 0) > 0).length,
-      skippedToday: todaySlots.filter((s) => s.status === "skipped").length
+      skippedToday: todaySlots.filter((s) => s.status === "skipped").length,
+      remainingQueue: Number(remainingQueueRow?.cnt ?? 0)
+    },
+    rwandaCoverage: coverage.rwandaCoverage,
+    topicDistribution: coverage.topicDistribution,
+    workerHealth: {
+      status: workerHealthStatus,
+      lastTickAt: config.lastWorkerTickAt,
+      lastRunAt: config.lastRunAt,
+      lastPublishedAt: lastPublishedRow?.published_at ?? config.lastPublishedAt ?? null,
+      lastError: config.lastError,
+      activeLocks: Number(activeLocksRow?.cnt ?? 0),
+      message: workerHealthMsg
     },
     participatingAccounts,
     todaySlots,
@@ -6059,6 +7140,16 @@ async function executePublishPost(postId, actor, options = {}) {
     }
     await syncAutoPublishSlotForPost(post.id).catch(() => {
     });
+    if (post.auto_scheduled) {
+      const pubNow = (/* @__PURE__ */ new Date()).toISOString();
+      await db.run(
+        `UPDATE auto_publish_config
+           SET last_published_at = ?, last_worker_status = 'published', last_error = ''
+           WHERE id = 'default'`,
+        [pubNow]
+      ).catch(() => {
+      });
+    }
     await recordAuditLog({
       actorId: actor.id,
       actorEmail: actor.email,
@@ -8039,15 +9130,16 @@ import "dotenv/config";
 import crypto8 from "node:crypto";
 import os2 from "node:os";
 var globalWorker = globalThis;
-async function runWorkerTick() {
+async function runWorkerTick(options = {}) {
   if (globalWorker.__workerRunning) {
-    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0, expiredCatchup: 0 };
   }
   globalWorker.__workerRunning = true;
   let processed = 0;
   let succeeded = 0;
   let failed = 0;
   let recoveredLocks = 0;
+  let expiredCatchup = 0;
   const ownerToken = `${os2.hostname()}:${process.pid}:${crypto8.randomUUID()}`;
   let acquiredDbLock = false;
   try {
@@ -8057,12 +9149,20 @@ async function runWorkerTick() {
     }
     acquiredDbLock = await acquireWorkerLock(db, "worker_tick", ownerToken, 9e4);
     if (!acquiredDbLock) {
-      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0, expiredCatchup: 0 };
     }
-    const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+    const now = options.now ?? /* @__PURE__ */ new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
     await db.run("DELETE FROM sessions WHERE expires_at <= ?", [nowIso]);
     await db.run("DELETE FROM oauth_states WHERE expires_at <= ?", [nowIso]);
-    const legacyCutoff = new Date(Date.now() - 5 * 60 * 1e3).toISOString();
+    await db.run(
+      `UPDATE auto_publish_config
+       SET last_worker_tick_at = ?, last_worker_status = 'running'
+       WHERE id = 'default'`,
+      [nowIso]
+    );
+    const legacyCutoff = new Date(nowMs - 5 * 60 * 1e3).toISOString();
     const stalePosts = await db.query(
       `SELECT id, publish_lock_token, publish_lock_owner
        FROM posts
@@ -8100,34 +9200,36 @@ async function runWorkerTick() {
         });
       }
     }
-    const autoConfig = await getAutoPublishConfig();
+    let autoConfig = await getAutoPublishConfig();
+    let plannerError = "";
     if (autoConfig.enabled && !autoConfig.paused) {
       try {
-        await planDailyAutoPublish();
+        await planDailyAutoPublish({ referenceDate: now });
+        autoConfig = await getAutoPublishConfig();
       } catch (err) {
-        console.warn("Auto-publish planner skipped:", err instanceof Error ? err.message : err);
+        plannerError = err instanceof Error ? err.message : String(err);
+        console.warn("Auto-publish planner skipped:", plannerError);
+        await db.run(
+          `UPDATE auto_publish_config
+           SET last_error = ?, last_worker_status = 'error', updated_at = ?
+           WHERE id = 'default'`,
+          [plannerError, nowIso]
+        );
       }
     }
-    const duePosts = await db.query(
-      autoConfig.paused ? `SELECT id FROM posts
-           WHERE status = 'scheduled'
-             AND scheduled_at IS NOT NULL
-             AND scheduled_at <= ?
-             AND publish_lock_token = ''
-             AND is_paused = ?
-             AND auto_scheduled = ?
-           ORDER BY scheduled_at ASC
-           LIMIT 10` : `SELECT id FROM posts
-           WHERE status = 'scheduled'
-             AND scheduled_at IS NOT NULL
-             AND scheduled_at <= ?
-             AND publish_lock_token = ''
-             AND is_paused = ?
-           ORDER BY scheduled_at ASC
-           LIMIT 10`,
-      autoConfig.paused ? [nowIso, false, false] : [nowIso, false]
+    const dueManualPosts = await db.query(
+      `SELECT id FROM posts
+       WHERE status = 'scheduled'
+         AND scheduled_at IS NOT NULL
+         AND scheduled_at <= ?
+         AND publish_lock_token = ''
+         AND is_paused = ?
+         AND auto_scheduled = ?
+       ORDER BY scheduled_at ASC
+       LIMIT 10`,
+      [nowIso, false, false]
     );
-    for (const row of duePosts) {
+    for (const row of dueManualPosts) {
       processed += 1;
       const result = await executePublishPost(row.id, {
         id: "system-worker",
@@ -8136,37 +9238,122 @@ async function runWorkerTick() {
       if (result.ok) succeeded += 1;
       else failed += 1;
     }
-    const nowMs = Date.now();
-    const lastSync = globalWorker.__lastNewsSyncAt ?? 0;
-    if (nowMs - lastSync >= 30 * 60 * 1e3) {
-      globalWorker.__lastNewsSyncAt = nowMs;
-      const settings = await loadAppSettings();
-      if (settings.auto_fetch_newsplus) {
-        try {
-          await syncNewsPlusArticles(20);
-          if (settings.auto_draft_top_articles) {
-            const fresh = await db.query(
-              `SELECT id FROM news_articles WHERE status = 'new' ORDER BY published_at DESC LIMIT 2`
+    let autoPublishedThisTick = 0;
+    if (!autoConfig.paused) {
+      const dueAutoPosts = await db.query(
+        `SELECT id, scheduled_at FROM posts
+         WHERE status = 'scheduled'
+           AND scheduled_at IS NOT NULL
+           AND scheduled_at <= ?
+           AND publish_lock_token = ''
+           AND is_paused = ?
+           AND auto_scheduled = ?
+         ORDER BY scheduled_at ASC
+         LIMIT 100`,
+        [nowIso, false, true]
+      );
+      const catchupMaxAgeMs = autoConfig.catchupMaxAgeMinutes > 0 ? autoConfig.catchupMaxAgeMinutes * 6e4 : 0;
+      const freshDueAutoPosts = [];
+      for (const row of dueAutoPosts) {
+        const scheduledMs = new Date(row.scheduled_at).getTime();
+        if (catchupMaxAgeMs > 0 && Number.isFinite(scheduledMs) && nowMs - scheduledMs > catchupMaxAgeMs) {
+          const expireMsg = `Missed scheduled slot exceeded ${autoConfig.catchupMaxAgeMinutes}-minute catch-up window.`;
+          const cancelRes = await db.run(
+            `UPDATE posts
+             SET status = 'cancelled',
+                 error_message = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'scheduled' AND publish_lock_token = ''`,
+            [expireMsg, nowIso, row.id]
+          );
+          if (cancelRes.changes > 0) {
+            expiredCatchup += 1;
+            await syncAutoPublishSlotForPost(row.id);
+            await db.run(
+              `UPDATE auto_publish_slots
+               SET status = 'skipped', reason = ?, updated_at = ?
+               WHERE post_id = ?`,
+              [expireMsg, nowIso, row.id]
             );
-            for (const art of fresh) {
-              await createDraftFromNewsArticle({
-                articleId: art.id,
-                actorId: "system-worker",
-                actorEmail: "automation@newsplus.ink",
-                useAi: Boolean(getEffectiveGeminiApiKey())
-              });
-            }
           }
-        } catch (err) {
-          console.warn("Background News+ sync skipped:", err instanceof Error ? err.message : err);
+          continue;
+        }
+        freshDueAutoPosts.push(row);
+      }
+      if (freshDueAutoPosts.length > 0) {
+        const lastAutoRow = await db.get(
+          `SELECT MAX(published_at) as last_pub
+           FROM posts
+           WHERE auto_scheduled = ? AND status = 'published' AND published_at IS NOT NULL`,
+          [true]
+        );
+        const candidatesMs = [
+          autoConfig.lastPublishedAt ? new Date(autoConfig.lastPublishedAt).getTime() : NaN,
+          lastAutoRow?.last_pub ? new Date(lastAutoRow.last_pub).getTime() : NaN
+        ].filter((v) => Number.isFinite(v));
+        const lastAutoPubMs = candidatesMs.length > 0 ? Math.max(...candidatesMs) : null;
+        const minSpacingMs = Math.max(1, autoConfig.publishIntervalMinutes - 2) * 6e4;
+        const maxPerRun = Math.max(1, autoConfig.maxCatchupPerRun);
+        let spacingOk = lastAutoPubMs === null || nowMs - lastAutoPubMs >= minSpacingMs;
+        for (const row of freshDueAutoPosts) {
+          if (autoPublishedThisTick >= maxPerRun) break;
+          if (!spacingOk) break;
+          processed += 1;
+          autoPublishedThisTick += 1;
+          const result = await executePublishPost(row.id, {
+            id: "system-worker",
+            email: "scheduler@newsplus.ink"
+          });
+          if (result.ok) {
+            succeeded += 1;
+            spacingOk = maxPerRun > 1;
+          } else {
+            failed += 1;
+            break;
+          }
         }
       }
-      try {
-        await cleanupUnusedUploads();
-      } catch (err) {
-        console.warn("Upload cleanup skipped:", err instanceof Error ? err.message : err);
+    }
+    if (!options.skipNewsSync) {
+      const lastSync = globalWorker.__lastNewsSyncAt ?? 0;
+      const syncIntervalMs = autoConfig.enabled && !autoConfig.paused ? 15 * 60 * 1e3 : 30 * 60 * 1e3;
+      if (lastSync === 0 || nowMs - lastSync >= syncIntervalMs) {
+        globalWorker.__lastNewsSyncAt = nowMs;
+        const settings = await loadAppSettings();
+        if (settings.auto_fetch_newsplus || autoConfig.enabled && !autoConfig.paused) {
+          try {
+            await syncNewsPlusArticles(50, autoConfig.approvedRssFeeds);
+            if (settings.auto_draft_top_articles && !autoConfig.enabled) {
+              const fresh = await db.query(
+                `SELECT id FROM news_articles WHERE status = 'new' ORDER BY published_at DESC LIMIT 2`
+              );
+              for (const art of fresh) {
+                await createDraftFromNewsArticle({
+                  articleId: art.id,
+                  actorId: "system-worker",
+                  actorEmail: "automation@newsplus.ink",
+                  useAi: Boolean(getEffectiveGeminiApiKey())
+                });
+              }
+            }
+          } catch (err) {
+            console.warn("Background News+ sync skipped:", err instanceof Error ? err.message : err);
+          }
+        }
+        try {
+          await cleanupUnusedUploads();
+        } catch (err) {
+          console.warn("Upload cleanup skipped:", err instanceof Error ? err.message : err);
+        }
       }
     }
+    const finalStatus = plannerError ? "error" : autoConfig.paused ? "paused" : !autoConfig.enabled ? "disabled" : succeeded > 0 ? "published" : "idle";
+    await db.run(
+      `UPDATE auto_publish_config
+       SET last_worker_tick_at = ?, last_worker_status = ?
+       WHERE id = 'default'`,
+      [nowIso, finalStatus]
+    );
   } finally {
     if (acquiredDbLock) {
       try {
@@ -8177,7 +9364,7 @@ async function runWorkerTick() {
     }
     globalWorker.__workerRunning = false;
   }
-  return { processed, succeeded, failed, recoveredLocks };
+  return { processed, succeeded, failed, recoveredLocks, expiredCatchup };
 }
 function startBackgroundWorker() {
   if (globalWorker.__workerTimer) return;
@@ -8337,6 +9524,10 @@ function mapPostRow(row) {
     autoScheduleDate: String(row["auto_schedule_date"] || ""),
     autoSlotTime: String(row["auto_slot_time"] || ""),
     isPaused: Boolean(row["is_paused"]),
+    editorialCategory: row["editorial_category"] ? String(row["editorial_category"]) : void 0,
+    isRwanda: row["is_rwanda"] !== null && row["is_rwanda"] !== void 0 ? Boolean(row["is_rwanda"]) : void 0,
+    approvalPolicy: row["approval_policy"] ? String(row["approval_policy"]) : void 0,
+    approvalReason: row["approval_reason"] ? String(row["approval_reason"]) : void 0,
     createdBy: String(row["created_by"] || ""),
     createdAt: String(row["created_at"] || ""),
     updatedAt: String(row["updated_at"] || "")
@@ -9064,12 +10255,20 @@ async function createApp() {
           enabled: typeof body.enabled === "boolean" ? body.enabled : void 0,
           paused: typeof body.paused === "boolean" ? body.paused : void 0,
           dailyTarget: body.dailyTarget !== void 0 ? Number(body.dailyTarget) : void 0,
+          publishIntervalMinutes: body.publishIntervalMinutes !== void 0 ? Number(body.publishIntervalMinutes) : void 0,
           timezone: typeof body.timezone === "string" ? body.timezone : void 0,
           scheduleTimes: Array.isArray(body.scheduleTimes) ? body.scheduleTimes : void 0,
+          regenerateScheduleTimes: typeof body.regenerateScheduleTimes === "boolean" ? body.regenerateScheduleTimes : void 0,
           selectedAccountIds: Array.isArray(body.selectedAccountIds) ? body.selectedAccountIds : void 0,
           approvalMode: body.approvalMode === "automatic" || body.approvalMode === "approval_required" ? body.approvalMode : void 0,
           useAi: typeof body.useAi === "boolean" ? body.useAi : void 0,
-          tone: typeof body.tone === "string" ? body.tone : void 0
+          tone: typeof body.tone === "string" ? body.tone : void 0,
+          rwandaMinimumShare: body.rwandaMinimumShare !== void 0 ? Number(body.rwandaMinimumShare) : void 0,
+          editorialWeights: body.editorialWeights && typeof body.editorialWeights === "object" ? body.editorialWeights : void 0,
+          maxCatchupPerRun: body.maxCatchupPerRun !== void 0 ? Number(body.maxCatchupPerRun) : void 0,
+          catchupMaxAgeMinutes: body.catchupMaxAgeMinutes !== void 0 ? Number(body.catchupMaxAgeMinutes) : void 0,
+          duplicateCooldownHours: body.duplicateCooldownHours !== void 0 ? Number(body.duplicateCooldownHours) : void 0,
+          approvedRssFeeds: Array.isArray(body.approvedRssFeeds) ? body.approvedRssFeeds : void 0
         },
         { id: req.authUser.id, email: req.authUser.email },
         getClientIp(req)
@@ -9081,6 +10280,24 @@ async function createApp() {
         error: err instanceof Error ? err.message : "Failed to update auto-publish configuration."
       });
     }
+  });
+  app.post("/api/auto-publish/enable", requireAuth("manage_settings"), async (req, res) => {
+    const config = await updateAutoPublishConfig(
+      { enabled: true },
+      { id: req.authUser.id, email: req.authUser.email },
+      getClientIp(req)
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
+  });
+  app.post("/api/auto-publish/disable", requireAuth("manage_settings"), async (req, res) => {
+    const config = await updateAutoPublishConfig(
+      { enabled: false },
+      { id: req.authUser.id, email: req.authUser.email },
+      getClientIp(req)
+    );
+    const status = await getAutoPublishDashboardStatus();
+    res.json({ config, status });
   });
   app.post("/api/auto-publish/run-now", requireAuth("manage_settings"), async (req, res) => {
     const limit = checkRateLimit(`auto-run:${req.authUser.id}`, 10, 6e4);
@@ -9161,6 +10378,9 @@ async function createApp() {
           category: String(r["category"] || ""),
           region: String(r["region"] || ""),
           publisherName: String(r["publisher_name"] || "News+"),
+          editorialCategory: r["editorial_category"] ? String(r["editorial_category"]) : void 0,
+          isRwanda: r["is_rwanda"] !== null && r["is_rwanda"] !== void 0 ? Boolean(r["is_rwanda"]) : void 0,
+          rwandaConfidence: r["rwanda_confidence"] !== null && r["rwanda_confidence"] !== void 0 ? Number(r["rwanda_confidence"]) : void 0,
           publishedAt: r["published_at"] ? String(r["published_at"]) : null,
           fetchedAt: String(r["fetched_at"] || ""),
           status: String(r["status"] || "new"),

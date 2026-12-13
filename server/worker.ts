@@ -21,20 +21,22 @@ const globalWorker = globalThis as typeof globalThis & {
   __lastNewsSyncAt?: number;
 };
 
-export async function runWorkerTick(): Promise<{
+export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolean } = {}): Promise<{
   processed: number;
   succeeded: number;
   failed: number;
   recoveredLocks: number;
+  expiredCatchup: number;
 }> {
   if (globalWorker.__workerRunning) {
-    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+    return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0, expiredCatchup: 0 };
   }
   globalWorker.__workerRunning = true;
   let processed = 0;
   let succeeded = 0;
   let failed = 0;
   let recoveredLocks = 0;
+  let expiredCatchup = 0;
   const ownerToken = `${os.hostname()}:${process.pid}:${crypto.randomUUID()}`;
   let acquiredDbLock = false;
 
@@ -46,17 +48,27 @@ export async function runWorkerTick(): Promise<{
 
     acquiredDbLock = await acquireWorkerLock(db, 'worker_tick', ownerToken, 90_000);
     if (!acquiredDbLock) {
-      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0 };
+      return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0, expiredCatchup: 0 };
     }
 
-    const nowIso = new Date().toISOString();
+    const now = options.now ?? new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
 
     // Purge expired user sessions and expired OAuth states
     await db.run('DELETE FROM sessions WHERE expires_at <= ?', [nowIso]);
     await db.run('DELETE FROM oauth_states WHERE expires_at <= ?', [nowIso]);
 
+    // Record active heartbeat
+    await db.run(
+      `UPDATE auto_publish_config
+       SET last_worker_tick_at = ?, last_worker_status = 'running'
+       WHERE id = 'default'`,
+      [nowIso],
+    );
+
     // Recover only posts whose active lease has expired (or legacy rows without a lease > 5 min old).
-    const legacyCutoff = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const legacyCutoff = new Date(nowMs - 5 * 60 * 1000).toISOString();
     const stalePosts = await db.query<{
       id: string;
       publish_lock_token: string;
@@ -101,39 +113,40 @@ export async function runWorkerTick(): Promise<{
       }
     }
 
-    // Run automatic daily publishing planner before dispatching due scheduled posts
-    const autoConfig = await getAutoPublishConfig();
+    // Run automatic 24/7 newsroom planner before dispatching due scheduled posts
+    let autoConfig = await getAutoPublishConfig();
+    let plannerError = '';
     if (autoConfig.enabled && !autoConfig.paused) {
       try {
-        await planDailyAutoPublish();
+        await planDailyAutoPublish({ referenceDate: now });
+        autoConfig = await getAutoPublishConfig();
       } catch (err) {
-        console.warn('Auto-publish planner skipped:', err instanceof Error ? err.message : err);
+        plannerError = err instanceof Error ? err.message : String(err);
+        console.warn('Auto-publish planner skipped:', plannerError);
+        await db.run(
+          `UPDATE auto_publish_config
+           SET last_error = ?, last_worker_status = 'error', updated_at = ?
+           WHERE id = 'default'`,
+          [plannerError, nowIso],
+        );
       }
     }
 
-    const duePosts = await db.query<{ id: string }>(
-      autoConfig.paused
-        ? `SELECT id FROM posts
-           WHERE status = 'scheduled'
-             AND scheduled_at IS NOT NULL
-             AND scheduled_at <= ?
-             AND publish_lock_token = ''
-             AND is_paused = ?
-             AND auto_scheduled = ?
-           ORDER BY scheduled_at ASC
-           LIMIT 10`
-        : `SELECT id FROM posts
-           WHERE status = 'scheduled'
-             AND scheduled_at IS NOT NULL
-             AND scheduled_at <= ?
-             AND publish_lock_token = ''
-             AND is_paused = ?
-           ORDER BY scheduled_at ASC
-           LIMIT 10`,
-      autoConfig.paused ? [nowIso, false, false] : [nowIso, false],
+    // 1) Always execute due manual scheduled posts regardless of auto-publish global pause
+    const dueManualPosts = await db.query<{ id: string }>(
+      `SELECT id FROM posts
+       WHERE status = 'scheduled'
+         AND scheduled_at IS NOT NULL
+         AND scheduled_at <= ?
+         AND publish_lock_token = ''
+         AND is_paused = ?
+         AND auto_scheduled = ?
+       ORDER BY scheduled_at ASC
+       LIMIT 10`,
+      [nowIso, false, false],
     );
 
-    for (const row of duePosts) {
+    for (const row of dueManualPosts) {
       processed += 1;
       const result = await executePublishPost(row.id, {
         id: 'system-worker',
@@ -143,38 +156,145 @@ export async function runWorkerTick(): Promise<{
       else failed += 1;
     }
 
-    // Periodic News+ feed sync every 30 minutes
-    const nowMs = Date.now();
-    const lastSync = globalWorker.__lastNewsSyncAt ?? 0;
-    if (nowMs - lastSync >= 30 * 60 * 1000) {
-      globalWorker.__lastNewsSyncAt = nowMs;
-      const settings = await loadAppSettings();
-      if (settings.auto_fetch_newsplus) {
-        try {
-          await syncNewsPlusArticles(20);
-          if (settings.auto_draft_top_articles) {
-            const fresh = await db.query<{ id: string }>(
-              `SELECT id FROM news_articles WHERE status = 'new' ORDER BY published_at DESC LIMIT 2`,
+    // 2) Execute due autonomous scheduled posts with strict catch-up age limits & interval pacing
+    let autoPublishedThisTick = 0;
+    if (!autoConfig.paused) {
+      const dueAutoPosts = await db.query<{ id: string; scheduled_at: string }>(
+        `SELECT id, scheduled_at FROM posts
+         WHERE status = 'scheduled'
+           AND scheduled_at IS NOT NULL
+           AND scheduled_at <= ?
+           AND publish_lock_token = ''
+           AND is_paused = ?
+           AND auto_scheduled = ?
+         ORDER BY scheduled_at ASC
+         LIMIT 100`,
+        [nowIso, false, true],
+      );
+
+      const catchupMaxAgeMs =
+        autoConfig.catchupMaxAgeMinutes > 0 ? autoConfig.catchupMaxAgeMinutes * 60_000 : 0;
+      const freshDueAutoPosts: Array<{ id: string; scheduled_at: string }> = [];
+
+      for (const row of dueAutoPosts) {
+        const scheduledMs = new Date(row.scheduled_at).getTime();
+        if (catchupMaxAgeMs > 0 && Number.isFinite(scheduledMs) && nowMs - scheduledMs > catchupMaxAgeMs) {
+          const expireMsg = `Missed scheduled slot exceeded ${autoConfig.catchupMaxAgeMinutes}-minute catch-up window.`;
+          const cancelRes = await db.run(
+            `UPDATE posts
+             SET status = 'cancelled',
+                 error_message = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'scheduled' AND publish_lock_token = ''`,
+            [expireMsg, nowIso, row.id],
+          );
+          if (cancelRes.changes > 0) {
+            expiredCatchup += 1;
+            await syncAutoPublishSlotForPost(row.id);
+            await db.run(
+              `UPDATE auto_publish_slots
+               SET status = 'skipped', reason = ?, updated_at = ?
+               WHERE post_id = ?`,
+              [expireMsg, nowIso, row.id],
             );
-            for (const art of fresh) {
-              await createDraftFromNewsArticle({
-                articleId: art.id,
-                actorId: 'system-worker',
-                actorEmail: 'automation@newsplus.ink',
-                useAi: Boolean(getEffectiveGeminiApiKey()),
-              });
-            }
           }
-        } catch (err) {
-          console.warn('Background News+ sync skipped:', err instanceof Error ? err.message : err);
+          continue;
+        }
+        freshDueAutoPosts.push(row);
+      }
+
+      if (freshDueAutoPosts.length > 0) {
+        const lastAutoRow = await db.get<{ last_pub: string | null }>(
+          `SELECT MAX(published_at) as last_pub
+           FROM posts
+           WHERE auto_scheduled = ? AND status = 'published' AND published_at IS NOT NULL`,
+          [true],
+        );
+        const candidatesMs = [
+          autoConfig.lastPublishedAt ? new Date(autoConfig.lastPublishedAt).getTime() : NaN,
+          lastAutoRow?.last_pub ? new Date(lastAutoRow.last_pub).getTime() : NaN,
+        ].filter((v) => Number.isFinite(v));
+        const lastAutoPubMs = candidatesMs.length > 0 ? Math.max(...candidatesMs) : null;
+
+        // Allow a 2-minute alignment buffer so 5-minute cPanel crons hit 20-minute slots cleanly
+        const minSpacingMs = Math.max(1, autoConfig.publishIntervalMinutes - 2) * 60_000;
+        const maxPerRun = Math.max(1, autoConfig.maxCatchupPerRun);
+        let spacingOk = lastAutoPubMs === null || nowMs - lastAutoPubMs >= minSpacingMs;
+
+        for (const row of freshDueAutoPosts) {
+          if (autoPublishedThisTick >= maxPerRun) break;
+          if (!spacingOk) break;
+
+          processed += 1;
+          autoPublishedThisTick += 1;
+          const result = await executePublishPost(row.id, {
+            id: 'system-worker',
+            email: 'scheduler@newsplus.ink',
+          });
+          if (result.ok) {
+            succeeded += 1;
+            // After publishing one catch-up/scheduled slot, enforce spacing if another would follow
+            spacingOk = maxPerRun > 1;
+          } else {
+            failed += 1;
+            break;
+          }
         }
       }
-      try {
-        await cleanupUnusedUploads();
-      } catch (err) {
-        console.warn('Upload cleanup skipped:', err instanceof Error ? err.message : err);
+    }
+
+    // Periodic News+ & optional RSS feed sync (every 15 min when auto-publishing active, else 30 min)
+    if (!options.skipNewsSync) {
+      const lastSync = globalWorker.__lastNewsSyncAt ?? 0;
+      const syncIntervalMs =
+        autoConfig.enabled && !autoConfig.paused ? 15 * 60 * 1000 : 30 * 60 * 1000;
+      if (lastSync === 0 || nowMs - lastSync >= syncIntervalMs) {
+        globalWorker.__lastNewsSyncAt = nowMs;
+        const settings = await loadAppSettings();
+        if (settings.auto_fetch_newsplus || (autoConfig.enabled && !autoConfig.paused)) {
+          try {
+            await syncNewsPlusArticles(50, autoConfig.approvedRssFeeds);
+            if (settings.auto_draft_top_articles && !autoConfig.enabled) {
+              const fresh = await db.query<{ id: string }>(
+                `SELECT id FROM news_articles WHERE status = 'new' ORDER BY published_at DESC LIMIT 2`,
+              );
+              for (const art of fresh) {
+                await createDraftFromNewsArticle({
+                  articleId: art.id,
+                  actorId: 'system-worker',
+                  actorEmail: 'automation@newsplus.ink',
+                  useAi: Boolean(getEffectiveGeminiApiKey()),
+                });
+              }
+            }
+          } catch (err) {
+            console.warn('Background News+ sync skipped:', err instanceof Error ? err.message : err);
+          }
+        }
+        try {
+          await cleanupUnusedUploads();
+        } catch (err) {
+          console.warn('Upload cleanup skipped:', err instanceof Error ? err.message : err);
+        }
       }
     }
+
+    const finalStatus = plannerError
+      ? 'error'
+      : autoConfig.paused
+        ? 'paused'
+        : !autoConfig.enabled
+          ? 'disabled'
+          : succeeded > 0
+            ? 'published'
+            : 'idle';
+
+    await db.run(
+      `UPDATE auto_publish_config
+       SET last_worker_tick_at = ?, last_worker_status = ?
+       WHERE id = 'default'`,
+      [nowIso, finalStatus],
+    );
   } finally {
     if (acquiredDbLock) {
       try {
@@ -187,7 +307,7 @@ export async function runWorkerTick(): Promise<{
     globalWorker.__workerRunning = false;
   }
 
-  return { processed, succeeded, failed, recoveredLocks };
+  return { processed, succeeded, failed, recoveredLocks, expiredCatchup };
 }
 
 export function startBackgroundWorker(): void {

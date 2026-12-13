@@ -288,6 +288,7 @@ export async function executePublishPost(
     approval_required: number | boolean;
     approved_by: string | null;
     approved_at: string | null;
+    auto_scheduled: number | boolean;
     retry_count: number;
   }>('SELECT * FROM posts WHERE id = ?', [postId]);
 
@@ -739,6 +740,17 @@ export async function executePublishPost(
     }
 
     await syncAutoPublishSlotForPost(post.id).catch(() => {});
+    if (post.auto_scheduled) {
+      const pubNow = new Date().toISOString();
+      await db
+        .run(
+          `UPDATE auto_publish_config
+           SET last_published_at = ?, last_worker_status = 'published', last_error = ''
+           WHERE id = 'default'`,
+          [pubNow],
+        )
+        .catch(() => {});
+    }
 
     await recordAuditLog({
       actorId: actor.id,

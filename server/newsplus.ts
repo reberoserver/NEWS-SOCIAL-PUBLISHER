@@ -1,11 +1,17 @@
 import crypto from 'node:crypto';
 import { getPlatformSpec } from '../shared/platforms.ts';
-import type { PostMediaItem, SocialPlatform } from '../shared/types.ts';
+import type { ApprovedRssFeed, EditorialCategory, PostMediaItem, SocialPlatform } from '../shared/types.ts';
 import { generateMultiPlatformArticleDrafts, generatePlatformDraftFromArticle } from './ai.ts';
 import { getDb } from './db.ts';
+import {
+  classifyEditorialCategory,
+  classifyRwandaRelevance,
+  normalizeHeadlineForDedup,
+  normalizeUrlForDedup,
+} from './editorial.ts';
 import { normalizeHashtags } from './rules.ts';
 import { getEffectiveNewsPlusBaseUrl } from './runtimeConfig.ts';
-import { recordAuditLog } from './security.ts';
+import { recordAuditLog, validateExternalHttpUrl } from './security.ts';
 
 interface RawNewsPlusArticle {
   id: string;
@@ -39,7 +45,210 @@ export function decodeHtmlEntities(input: string): string {
     .trim();
 }
 
-export async function syncNewsPlusArticles(limit = 25): Promise<{
+function stripXmlHtml(raw: string): string {
+  const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, '$1');
+  const withoutTags = withoutCdata.replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(withoutTags);
+}
+
+function extractXmlTag(block: string, tagName: string): string {
+  const re = new RegExp(`<${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = re.exec(block);
+  return match ? stripXmlHtml(match[1]) : '';
+}
+
+function extractRssImage(block: string): string {
+  const mediaMatch = /<(?:media:content|media:thumbnail|enclosure)\b[^>]*url=["'](https?:\/\/[^"']+)["']/i.exec(block);
+  if (mediaMatch?.[1]) return mediaMatch[1].trim();
+  const imgMatch = /<img[^>]+src=["'](https?:\/\/[^"']+)["']/i.exec(block);
+  return imgMatch?.[1] ? imgMatch[1].trim() : '';
+}
+
+export function parseRssOrAtomFeed(
+  xml: string,
+  feed: ApprovedRssFeed,
+): Array<{
+  externalId: string;
+  title: string;
+  articleUrl: string;
+  originalUrl: string;
+  summary: string;
+  imageUrl: string;
+  category: string;
+  region: string;
+  publisherName: string;
+  publishedAt: string;
+}> {
+  const items: Array<{
+    externalId: string;
+    title: string;
+    articleUrl: string;
+    originalUrl: string;
+    summary: string;
+    imageUrl: string;
+    category: string;
+    region: string;
+    publisherName: string;
+    publishedAt: string;
+  }> = [];
+
+  const rssMatches = Array.from(xml.matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi));
+  const atomMatches =
+    rssMatches.length === 0 ? Array.from(xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) : [];
+
+  for (const m of rssMatches.slice(0, 20)) {
+    const block = m[1];
+    const title = extractXmlTag(block, 'title');
+    const link = extractXmlTag(block, 'link') || extractXmlTag(block, 'guid');
+    if (!title || !/^https?:\/\//i.test(link)) continue;
+    const guid = extractXmlTag(block, 'guid') || link;
+    const desc =
+      extractXmlTag(block, 'description') ||
+      extractXmlTag(block, 'content:encoded') ||
+      '';
+    const pubDateRaw = extractXmlTag(block, 'pubDate') || extractXmlTag(block, 'dc:date');
+    const parsedPub = pubDateRaw ? new Date(pubDateRaw) : new Date();
+    const publishedAt = Number.isNaN(parsedPub.getTime())
+      ? new Date().toISOString()
+      : parsedPub.toISOString();
+    const category = extractXmlTag(block, 'category') || feed.defaultCategory || 'News';
+    const hash = crypto.createHash('sha1').update(`${feed.id}:${guid}`).digest('hex').slice(0, 16);
+
+    items.push({
+      externalId: `rss-${hash}`,
+      title,
+      articleUrl: link,
+      originalUrl: link,
+      summary: desc.slice(0, 420),
+      imageUrl: extractRssImage(block),
+      category,
+      region: feed.defaultRegion || 'Global',
+      publisherName: feed.name || 'RSS Feed',
+      publishedAt,
+    });
+  }
+
+  for (const m of atomMatches.slice(0, 20)) {
+    const block = m[1];
+    const title = extractXmlTag(block, 'title');
+    const linkAttr = /<link\b[^>]*href=["'](https?:\/\/[^"']+)["']/i.exec(block)?.[1] || '';
+    const link = linkAttr || extractXmlTag(block, 'id');
+    if (!title || !/^https?:\/\//i.test(link)) continue;
+    const entryId = extractXmlTag(block, 'id') || link;
+    const summary = extractXmlTag(block, 'summary') || extractXmlTag(block, 'content') || '';
+    const updatedRaw = extractXmlTag(block, 'published') || extractXmlTag(block, 'updated');
+    const parsedPub = updatedRaw ? new Date(updatedRaw) : new Date();
+    const publishedAt = Number.isNaN(parsedPub.getTime())
+      ? new Date().toISOString()
+      : parsedPub.toISOString();
+    const hash = crypto.createHash('sha1').update(`${feed.id}:${entryId}`).digest('hex').slice(0, 16);
+
+    items.push({
+      externalId: `atom-${hash}`,
+      title,
+      articleUrl: link,
+      originalUrl: link,
+      summary: summary.slice(0, 420),
+      imageUrl: extractRssImage(block),
+      category: feed.defaultCategory || 'News',
+      region: feed.defaultRegion || 'Global',
+      publisherName: feed.name || 'RSS Feed',
+      publishedAt,
+    });
+  }
+
+  return items;
+}
+
+async function upsertClassifiedArticle(
+  db: Awaited<ReturnType<typeof getDb>>,
+  item: {
+    externalId: string;
+    title: string;
+    articleUrl: string;
+    originalUrl: string;
+    summary: string;
+    imageUrl: string;
+    category: string;
+    region: string;
+    publisherName: string;
+    publishedAt: string;
+  },
+): Promise<'inserted' | 'updated'> {
+  const editorialCategory = classifyEditorialCategory(item);
+  const rwandaMatch = classifyRwandaRelevance(item);
+  const normalizedUrl = normalizeUrlForDedup(item.originalUrl || item.articleUrl);
+  const normalizedTitle = normalizeHeadlineForDedup(item.title);
+  const nowIso = new Date().toISOString();
+
+  const existing = await db.get<{ id: string }>(
+    'SELECT id FROM news_articles WHERE external_id = ?',
+    [item.externalId],
+  );
+
+  if (existing) {
+    await db.run(
+      `UPDATE news_articles
+       SET title = ?, article_url = ?, original_url = ?, summary = ?, image_url = ?,
+           category = ?, region = ?, publisher_name = ?, published_at = ?, fetched_at = ?,
+           editorial_category = ?, is_rwanda = ?, rwanda_confidence = ?,
+           normalized_url = ?, normalized_title = ?
+       WHERE id = ?`,
+      [
+        item.title,
+        item.articleUrl,
+        item.originalUrl,
+        item.summary,
+        item.imageUrl,
+        item.category,
+        item.region,
+        item.publisherName,
+        item.publishedAt,
+        nowIso,
+        editorialCategory,
+        rwandaMatch.isRwanda,
+        rwandaMatch.confidence,
+        normalizedUrl,
+        normalizedTitle,
+        existing.id,
+      ],
+    );
+    return 'updated';
+  }
+
+  await db.run(
+    `INSERT INTO news_articles (
+       id, external_id, title, article_url, original_url, summary, image_url,
+       category, region, publisher_name, published_at, fetched_at, status,
+       editorial_category, is_rwanda, rwanda_confidence, normalized_url, normalized_title
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, ?, ?)`,
+    [
+      crypto.randomUUID(),
+      item.externalId,
+      item.title,
+      item.articleUrl,
+      item.originalUrl,
+      item.summary,
+      item.imageUrl,
+      item.category,
+      item.region,
+      item.publisherName,
+      item.publishedAt,
+      nowIso,
+      editorialCategory,
+      rwandaMatch.isRwanda,
+      rwandaMatch.confidence,
+      normalizedUrl,
+      normalizedTitle,
+    ],
+  );
+  return 'inserted';
+}
+
+export async function syncNewsPlusArticles(
+  limit = 25,
+  overrideFeeds?: ApprovedRssFeed[],
+): Promise<{
   fetched: number;
   inserted: number;
   updated: number;
@@ -58,6 +267,7 @@ export async function syncNewsPlusArticles(limit = 25): Promise<{
   const rawArticles = Array.isArray(payload.articles) ? payload.articles : [];
 
   const db = await getDb();
+  let fetched = rawArticles.length;
   let inserted = 0;
   let updated = 0;
 
@@ -65,109 +275,186 @@ export async function syncNewsPlusArticles(limit = 25): Promise<{
     if (!raw.id || !raw.title) continue;
     const articleUrl = `${baseUrl}/article/${encodeURIComponent(raw.id)}`;
     const cleanTitle = decodeHtmlEntities(raw.title);
-    const summary = decodeHtmlEntities(raw.summaryMedium || raw.summaryShort || raw.summaryDetailed || '');
+    const summary = decodeHtmlEntities(raw.summaryMedium || raw.summaryShort || raw.summaryDetailed || '').slice(0, 600);
     const imageUrl = (raw.featuredImage || '').trim();
     const category = (raw.category || 'News').trim();
     const region = (raw.region || 'Global').trim();
     const publisherName = (raw.mainPublisher?.name || 'News+').trim();
     const publishedAt = raw.publishedAt ? new Date(raw.publishedAt).toISOString() : new Date().toISOString();
 
-    const existing = await db.get<{ id: string }>(
-      'SELECT id FROM news_articles WHERE external_id = ?',
-      [raw.id],
-    );
+    const outcome = await upsertClassifiedArticle(db, {
+      externalId: raw.id,
+      title: cleanTitle,
+      articleUrl,
+      originalUrl: raw.originalUrl || '',
+      summary,
+      imageUrl,
+      category,
+      region,
+      publisherName,
+      publishedAt,
+    });
+    if (outcome === 'inserted') inserted += 1;
+    else updated += 1;
+  }
 
-    if (existing) {
-      await db.run(
-        `UPDATE news_articles
-         SET title = ?, article_url = ?, original_url = ?, summary = ?, image_url = ?,
-             category = ?, region = ?, publisher_name = ?, published_at = ?, fetched_at = ?
-         WHERE id = ?`,
-        [
-          cleanTitle,
-          articleUrl,
-          raw.originalUrl || '',
-          summary,
-          imageUrl,
-          category,
-          region,
-          publisherName,
-          publishedAt,
-          new Date().toISOString(),
-          existing.id,
-        ],
+  // Optional admin-approved RSS/Atom feeds
+  let feeds: ApprovedRssFeed[] = overrideFeeds ?? [];
+  if (!overrideFeeds) {
+    try {
+      const cfgRow = await db.get<{ approved_rss_feeds_json?: string }>(
+        `SELECT approved_rss_feeds_json FROM auto_publish_config WHERE id = 'default'`,
       );
-      updated += 1;
-    } else {
-      await db.run(
-        `INSERT INTO news_articles (
-           id, external_id, title, article_url, original_url, summary, image_url,
-           category, region, publisher_name, published_at, fetched_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new')`,
-        [
-          crypto.randomUUID(),
-          raw.id,
-          cleanTitle,
-          articleUrl,
-          raw.originalUrl || '',
-          summary,
-          imageUrl,
-          category,
-          region,
-          publisherName,
-          publishedAt,
-          new Date().toISOString(),
-        ],
-      );
-      inserted += 1;
+      const parsed = JSON.parse(String(cfgRow?.approved_rss_feeds_json || '[]')) as ApprovedRssFeed[];
+      if (Array.isArray(parsed)) feeds = parsed;
+    } catch {
+      feeds = [];
     }
   }
 
-  return { fetched: rawArticles.length, inserted, updated };
+  for (const feed of feeds) {
+    if (!feed?.enabled || !feed.url) continue;
+    try {
+      validateExternalHttpUrl(feed.url);
+      const rssResp = await fetch(feed.url, {
+        headers: { Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!rssResp.ok) continue;
+      const xml = await rssResp.text();
+      const parsedItems = parseRssOrAtomFeed(xml, feed);
+      fetched += parsedItems.length;
+      for (const rssItem of parsedItems) {
+        const outcome = await upsertClassifiedArticle(db, rssItem);
+        if (outcome === 'inserted') inserted += 1;
+        else updated += 1;
+      }
+    } catch {
+      // Non-fatal: continue even if an optional RSS feed fails temporarily
+    }
+  }
+
+  return { fetched, inserted, updated };
 }
 
-function buildFallbackPlatformCopy(
+function buildWhyItMattersLine(
+  editorialCategory: EditorialCategory,
+  isRwanda: boolean,
+): string {
+  if (isRwanda) {
+    switch (editorialCategory) {
+      case 'sports':
+        return 'Why it matters: Highlights Rwanda’s growing momentum across competitive sports, athlete development, and international fixtures.';
+      case 'entertainment':
+        return 'Why it matters: Reflects the expanding reach of Rwanda’s creative industry and regional cultural exchange.';
+      case 'politics':
+        return 'Why it matters: Signals key policy and diplomatic developments shaping governance and regional cooperation in Rwanda.';
+      case 'business_tech':
+        return 'Why it matters: Tracks investment, digital innovation, and economic activity influencing Rwanda’s growth trajectory.';
+      default:
+        return 'Why it matters: Provides timely national context for readers following developments across Rwanda.';
+    }
+  }
+  switch (editorialCategory) {
+    case 'sports':
+      return 'Why it matters: Key developments for fans and stakeholders tracking major regional and global sporting competitions.';
+    case 'entertainment':
+      return 'Why it matters: Captures major shifts across music, cinema, and cultural moments shaping audiences worldwide.';
+    case 'politics':
+      return 'Why it matters: Offers important context on policy decisions and international affairs with broader regional impact.';
+    case 'business_tech':
+      return 'Why it matters: Points to market, technology, and industry trends influencing global and African economies.';
+    default:
+      return 'Why it matters: Keeps readers informed on consequential developments with verified reporting.';
+  }
+}
+
+export function buildNewsroomFallbackCopy(
   article: {
     title: string;
     summary: string;
     article_url: string;
     category: string;
     region: string;
+    publisher_name?: string;
+    published_at?: string | null;
+    editorial_category?: string;
+    is_rwanda?: number | boolean;
   },
   platform: SocialPlatform,
 ): { title: string; content: string; hashtags: string[] } {
   const spec = getPlatformSpec(platform);
-  const cleanSummary = article.summary ? `${article.summary.replace(/\s+/g, ' ').trim()}\n\n` : '';
+  const cleanSummary = article.summary ? article.summary.replace(/\s+/g, ' ').trim() : '';
+  const editorialCat = (article.editorial_category as EditorialCategory) || classifyEditorialCategory(article);
+  const isRwanda =
+    article.is_rwanda !== undefined
+      ? Boolean(article.is_rwanda)
+      : classifyRwandaRelevance(article).isRwanda;
+  const publisher = (article.publisher_name || 'News+').trim();
+  const dateLabel =
+    article.published_at && !Number.isNaN(new Date(article.published_at).getTime())
+      ? new Date(article.published_at).toISOString().slice(0, 10)
+      : '';
+
+  const categoryTag =
+    editorialCat === 'sports'
+      ? 'Sports'
+      : editorialCat === 'entertainment'
+        ? 'Entertainment'
+        : editorialCat === 'politics'
+          ? 'Politics'
+          : editorialCat === 'business_tech'
+            ? 'BusinessTech'
+            : article.category || 'WorldNews';
+
   const baseTags = normalizeHashtags([
     'NewsPlus',
-    article.category || 'WorldNews',
-    article.region || 'Africa',
-  ]);
+    isRwanda ? 'Rwanda' : '',
+    categoryTag,
+    isRwanda ? 'Kigali' : article.region || 'Africa',
+    'Journalism',
+  ]).slice(0, platform === 'linkedin' ? 6 : spec.maxHashtags);
 
   if (platform === 'instagram') {
     return {
       title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}\n\n${cleanSummary}Read the full report on News+ (newsplus.ink).`,
-      hashtags: normalizeHashtags([...baseTags, 'BreakingNews', 'Journalism']),
+      content: `${article.title}\n\n${cleanSummary ? `${cleanSummary}\n\n` : ''}Reported via ${publisher}. Read the full report on News+ (newsplus.ink).`,
+      hashtags: normalizeHashtags([...baseTags, 'NewsUpdate']),
     };
   }
   if (platform === 'tiktok') {
     return {
       title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}\n\n${cleanSummary}Follow for more updates from News+.`,
-      hashtags: normalizeHashtags([...baseTags, 'NewsTok', 'Update']),
+      content: `${article.title}\n\n${cleanSummary ? `${cleanSummary}\n\n` : ''}Follow for verified updates from News+.`,
+      hashtags: normalizeHashtags([...baseTags, 'NewsTok']),
     };
   }
   if (platform === 'youtube') {
     return {
       title: article.title.slice(0, spec.maxTitleLength),
-      content: `${article.title}\n\n${cleanSummary}Full story on News+: ${article.article_url}`,
-      hashtags: normalizeHashtags([...baseTags, 'NewsPlus', 'VideoReport']),
+      content: `${article.title}\n\n${cleanSummary ? `${cleanSummary}\n\n` : ''}Full story on News+: ${article.article_url}`,
+      hashtags: normalizeHashtags([...baseTags, 'VideoReport']),
+    };
+  }
+  if (platform === 'linkedin') {
+    const attributionLine = `Source context: Reported by ${publisher}${dateLabel ? ` (${dateLabel})` : ''} · ${categoryTag}${isRwanda ? ' · Rwanda' : article.region ? ` · ${article.region}` : ''}.`;
+    const whyLine = buildWhyItMattersLine(editorialCat, isRwanda);
+    const parts = [
+      article.title,
+      cleanSummary || `Verified coverage from ${publisher} now available on News+.`,
+      attributionLine,
+      whyLine,
+      `Read the full report on News+: ${article.article_url}`,
+    ];
+    return {
+      title: article.title.slice(0, spec.maxTitleLength),
+      content: parts.join('\n\n'),
+      hashtags: baseTags,
     };
   }
   return {
     title: article.title.slice(0, spec.maxTitleLength),
-    content: `${article.title}\n\n${cleanSummary}Read the full report on News+: ${article.article_url}`,
+    content: `${article.title}\n\n${cleanSummary ? `${cleanSummary}\n\n` : ''}Read the full report on News+: ${article.article_url}`,
     hashtags: baseTags,
   };
 }
@@ -190,11 +477,15 @@ export async function createDraftFromNewsArticle(params: {
     external_id: string;
     title: string;
     article_url: string;
+    original_url: string;
     summary: string;
     image_url: string;
     category: string;
     region: string;
     publisher_name: string;
+    published_at: string | null;
+    editorial_category?: string;
+    is_rwanda?: number | boolean;
   }>('SELECT * FROM news_articles WHERE id = ?', [params.articleId]);
 
   if (!article) {
@@ -224,6 +515,13 @@ export async function createDraftFromNewsArticle(params: {
     return { postId: existingPost.id, accountId: targetAccountId, duplicate: true };
   }
 
+  const editorialCategory =
+    (article.editorial_category as EditorialCategory) || classifyEditorialCategory(article);
+  const isRwanda =
+    article.is_rwanda !== undefined
+      ? Boolean(article.is_rwanda)
+      : classifyRwandaRelevance(article).isRwanda;
+
   let title = article.title;
   let content = '';
   let hashtags: string[] = [];
@@ -241,13 +539,14 @@ export async function createDraftFromNewsArticle(params: {
       category: article.category,
       region: article.region,
       publisherName: article.publisher_name,
+      publishedAt: article.published_at,
       tone: params.tone || 'editorial',
     });
     title = aiDraft.title || article.title;
     content = aiDraft.content;
     hashtags = normalizeHashtags(aiDraft.hashtags);
   } else {
-    const fallback = buildFallbackPlatformCopy(article, platform);
+    const fallback = buildNewsroomFallbackCopy(article, platform);
     title = fallback.title;
     content = fallback.content;
     hashtags = fallback.hashtags;
@@ -288,8 +587,9 @@ export async function createDraftFromNewsArticle(params: {
        platform_config_json, distribution_group_id, article_id,
        article_url, article_title, article_summary, article_image_url,
        account_id, platform, status, ai_generated, approval_required,
+       editorial_category, is_rwanda,
        idempotency_key, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       postId,
       title,
@@ -308,6 +608,8 @@ export async function createDraftFromNewsArticle(params: {
       platform,
       Boolean(params.useAi),
       true,
+      editorialCategory,
+      isRwanda,
       idempotencyKey,
       params.actorEmail,
       now,

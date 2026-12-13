@@ -1,6 +1,6 @@
 export const KIGALI_TIMEZONE = 'Africa/Kigali';
 
-export const DEFAULT_AUTO_SCHEDULE_TIMES = [
+export const DEFAULT_HOURLY_SCHEDULE_TIMES = [
   '08:00',
   '09:00',
   '10:00',
@@ -15,6 +15,19 @@ export const DEFAULT_AUTO_SCHEDULE_TIMES = [
   '19:00',
   '20:00',
 ] as const;
+
+export function generateIntervalScheduleTimes(intervalMinutes = 20): string[] {
+  const safeInterval = Math.min(Math.max(Math.floor(intervalMinutes || 20), 10), 1440);
+  const times: string[] = [];
+  for (let mins = 0; mins < 24 * 60; mins += safeInterval) {
+    const hh = String(Math.floor(mins / 60)).padStart(2, '0');
+    const mm = String(mins % 60).padStart(2, '0');
+    times.push(`${hh}:${mm}`);
+  }
+  return times;
+}
+
+export const DEFAULT_AUTO_SCHEDULE_TIMES: readonly string[] = generateIntervalScheduleTimes(20);
 
 const kigaliPartsFormatter = new Intl.DateTimeFormat('en-CA', {
   timeZone: KIGALI_TIMEZONE,

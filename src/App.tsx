@@ -110,9 +110,12 @@ export default function App() {
   }, [loadSession]);
 
   useEffect(() => {
-    if (sessionState?.authenticated) {
+    if (!sessionState?.authenticated) return;
+    void refreshWorkspace();
+    const intervalId = window.setInterval(() => {
       void refreshWorkspace();
-    }
+    }, 60_000);
+    return () => window.clearInterval(intervalId);
   }, [sessionState?.authenticated, refreshWorkspace]);
 
   const handleSignOut = async () => {

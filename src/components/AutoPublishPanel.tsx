@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Clock,
   Pause,
@@ -12,14 +13,22 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  ApprovedRssFeed,
   AutoApprovalMode,
   AutoPublishStatusResponse,
   AutoSlotStatus,
+  EditorialCategory,
+  EditorialWeights,
   SocialAccountSummary,
   WorkspaceUser,
 } from '../../shared/types';
 import { apiFetch } from '../lib/api';
-import { DEFAULT_AUTO_SCHEDULE_TIMES, formatZonedDateTime } from '../utils/timezone';
+import {
+  DEFAULT_AUTO_SCHEDULE_TIMES,
+  formatKigaliDateTime,
+  formatZonedDateTime,
+  generateIntervalScheduleTimes,
+} from '../utils/timezone';
 import { PlatformBadge } from './PlatformBadge';
 
 interface AutoPublishPanelProps {
@@ -29,6 +38,22 @@ interface AutoPublishPanelProps {
   onRefresh: () => Promise<void>;
   onOpenPostInStudio: (postId: string) => void;
 }
+
+const DEFAULT_WEIGHTS: EditorialWeights = {
+  sports: 30,
+  entertainment: 25,
+  politics: 20,
+  business_tech: 15,
+  other: 10,
+};
+
+const CATEGORY_LABELS: Record<EditorialCategory, string> = {
+  sports: 'Sports',
+  entertainment: 'Entertainment',
+  politics: 'Politics & Governance',
+  business_tech: 'Business & Tech',
+  other: 'Other News',
+};
 
 function renderSlotStatusLabel(status: AutoSlotStatus, retryCount?: number): { label: string; className: string } {
   switch (status) {
@@ -54,6 +79,24 @@ function renderSlotStatusLabel(status: AutoSlotStatus, retryCount?: number): { l
   }
 }
 
+function renderWorkerHealthLabel(status: string): { label: string; className: string } {
+  switch (status) {
+    case 'healthy':
+    case 'published':
+    case 'running':
+      return { label: 'Healthy', className: 'text-emerald-400' };
+    case 'paused':
+      return { label: 'Paused', className: 'text-amber-300' };
+    case 'disabled':
+      return { label: 'Standby', className: 'text-slate-400' };
+    case 'attention':
+    case 'error':
+      return { label: 'Attention', className: 'text-red-400' };
+    default:
+      return { label: 'Ready', className: 'text-slate-200' };
+  }
+}
+
 export function AutoPublishPanel({
   user,
   autoPublish,
@@ -65,32 +108,64 @@ export function AutoPublishPanel({
   const canSchedule = user.role === 'admin' || user.role === 'editor';
 
   const [showConfig, setShowConfig] = useState(false);
+  const [slotFilter, setSlotFilter] = useState<'all' | 'queued' | 'published' | 'held' | 'failed'>('all');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  const [dailyTarget, setDailyTarget] = useState(10);
+  const [dailyTarget, setDailyTarget] = useState(72);
+  const [publishIntervalMinutes, setPublishIntervalMinutes] = useState(20);
   const [timezone, setTimezone] = useState('Africa/Kigali');
   const [scheduleTimes, setScheduleTimes] = useState<string[]>([...DEFAULT_AUTO_SCHEDULE_TIMES]);
   const [newTimeInput, setNewTimeInput] = useState('21:00');
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
-  const [approvalMode, setApprovalMode] = useState<AutoApprovalMode>('approval_required');
+  const [approvalMode, setApprovalMode] = useState<AutoApprovalMode>('automatic');
   const [useAi, setUseAi] = useState(false);
+  const [rwandaMinimumShare, setRwandaMinimumShare] = useState(30);
+  const [editorialWeights, setEditorialWeights] = useState<EditorialWeights>({ ...DEFAULT_WEIGHTS });
+  const [duplicateCooldownHours, setDuplicateCooldownHours] = useState(72);
+  const [maxCatchupPerRun, setMaxCatchupPerRun] = useState(1);
+  const [catchupMaxAgeMinutes, setCatchupMaxAgeMinutes] = useState(120);
+  const [approvedRssFeeds, setApprovedRssFeeds] = useState<ApprovedRssFeed[]>([]);
+  const [newFeedName, setNewFeedName] = useState('');
+  const [newFeedUrl, setNewFeedUrl] = useState('');
+  const [newFeedCategory, setNewFeedCategory] = useState<EditorialCategory>('sports');
+  const [newFeedRegion, setNewFeedRegion] = useState('Rwanda');
 
   useEffect(() => {
     if (!autoPublish?.config) return;
     setDailyTarget(autoPublish.config.dailyTarget);
+    setPublishIntervalMinutes(autoPublish.config.publishIntervalMinutes);
     setTimezone(autoPublish.config.timezone);
     setScheduleTimes(autoPublish.config.scheduleTimes);
     setSelectedAccountIds(autoPublish.config.selectedAccountIds);
     setApprovalMode(autoPublish.config.approvalMode);
     setUseAi(autoPublish.config.useAi);
+    setRwandaMinimumShare(autoPublish.config.rwandaMinimumShare);
+    setEditorialWeights(autoPublish.config.editorialWeights ?? { ...DEFAULT_WEIGHTS });
+    setDuplicateCooldownHours(autoPublish.config.duplicateCooldownHours);
+    setMaxCatchupPerRun(autoPublish.config.maxCatchupPerRun);
+    setCatchupMaxAgeMinutes(autoPublish.config.catchupMaxAgeMinutes);
+    setApprovedRssFeeds(autoPublish.config.approvedRssFeeds ?? []);
   }, [autoPublish?.config]);
 
   const connectedAccounts = accounts.filter((a) => a.status === 'connected');
+  const linkedInAccounts = accounts.filter((a) => a.platform === 'linkedin');
+  const connectedLinkedIn = linkedInAccounts.find((a) => a.status === 'connected');
   const config = autoPublish?.config;
   const summary = autoPublish?.summary;
   const slots = autoPublish?.todaySlots ?? [];
   const recentHistory = autoPublish?.recentHistory ?? [];
+  const rwandaCoverage = autoPublish?.rwandaCoverage;
+  const topicDistribution = autoPublish?.topicDistribution ?? [];
+  const workerHealth = autoPublish?.workerHealth;
+
+  const filteredSlots = slots.filter((slot) => {
+    if (slotFilter === 'queued') return slot.status === 'scheduled' || slot.status === 'paused';
+    if (slotFilter === 'published') return slot.status === 'published';
+    if (slotFilter === 'held') return slot.status === 'pending_approval';
+    if (slotFilter === 'failed') return slot.status === 'failed' || slot.status === 'skipped';
+    return true;
+  });
 
   const handleToggleEnabled = async () => {
     if (!config || !isAdmin) return;
@@ -98,21 +173,49 @@ export function AutoPublishPanel({
     setFeedback(null);
     try {
       const nextEnabled = !config.enabled;
-      await apiFetch('/api/auto-publish/config', {
-        method: 'PUT',
-        body: JSON.stringify({ enabled: nextEnabled }),
+      await apiFetch(nextEnabled ? '/api/auto-publish/enable' : '/api/auto-publish/disable', {
+        method: 'POST',
       });
       await onRefresh();
       setFeedback({
         type: 'success',
         message: nextEnabled
-          ? 'Automatic daily publishing enabled.'
-          : 'Automatic daily publishing disabled.',
+          ? '24/7 automatic publishing enabled.'
+          : 'Automatic publishing disabled.',
       });
     } catch (err) {
       setFeedback({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to update status',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleAutoApproval = async () => {
+    if (!config || !isAdmin) return;
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const nextMode: AutoApprovalMode =
+        config.approvalMode === 'automatic' ? 'approval_required' : 'automatic';
+      await apiFetch('/api/auto-publish/config', {
+        method: 'PUT',
+        body: JSON.stringify({ approvalMode: nextMode }),
+      });
+      await onRefresh();
+      setFeedback({
+        type: 'success',
+        message:
+          nextMode === 'automatic'
+            ? 'Automatic post approval enabled (eligible scheduled posts publish autonomously).'
+            : 'Manual approval fallback enabled.',
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Failed to update approval policy',
       });
     } finally {
       setBusy(false);
@@ -129,7 +232,9 @@ export function AutoPublishPanel({
       await onRefresh();
       setFeedback({
         type: 'success',
-        message: config.paused ? 'Auto-publishing resumed.' : 'Auto-publishing paused.',
+        message: config.paused
+          ? 'Scheduled publishing resumed.'
+          : 'All automatic publishing paused; queued posts preserved.',
       });
     } catch (err) {
       setFeedback({
@@ -177,6 +282,14 @@ export function AutoPublishPanel({
     }
   };
 
+  const handleApply20MinPreset = () => {
+    const generated = generateIntervalScheduleTimes(20);
+    setPublishIntervalMinutes(20);
+    setDailyTarget(generated.length);
+    setScheduleTimes(generated);
+    setTimezone('Africa/Kigali');
+  };
+
   const handleSaveConfig = async () => {
     if (!isAdmin) return;
     setBusy(true);
@@ -186,16 +299,23 @@ export function AutoPublishPanel({
         method: 'PUT',
         body: JSON.stringify({
           dailyTarget,
+          publishIntervalMinutes,
           timezone,
           scheduleTimes,
           selectedAccountIds,
           approvalMode,
           useAi,
+          rwandaMinimumShare,
+          editorialWeights,
+          duplicateCooldownHours,
+          maxCatchupPerRun,
+          catchupMaxAgeMinutes,
+          approvedRssFeeds,
         }),
       });
       await onRefresh();
       setShowConfig(false);
-      setFeedback({ type: 'success', message: 'Daily auto-publishing configuration saved.' });
+      setFeedback({ type: 'success', message: '24/7 newsroom publishing settings saved.' });
     } catch (err) {
       setFeedback({
         type: 'error',
@@ -255,31 +375,57 @@ export function AutoPublishPanel({
     setScheduleTimes((prev) => prev.filter((t) => t !== time));
   };
 
+  const handleAddRssFeed = () => {
+    const url = newFeedUrl.trim();
+    const name = newFeedName.trim();
+    if (!name || !/^https?:\/\//i.test(url)) return;
+    setApprovedRssFeeds((prev) => [
+      ...prev,
+      {
+        id: `rss-${Date.now()}`,
+        name,
+        url,
+        defaultCategory: newFeedCategory,
+        defaultRegion: newFeedRegion.trim() || 'Global',
+        enabled: true,
+      },
+    ]);
+    setNewFeedName('');
+    setNewFeedUrl('');
+  };
+
   const statusLabel = !config?.enabled
-    ? 'Disabled'
+    ? 'Auto-Publish OFF'
     : config.paused
-      ? 'Paused'
-      : 'Active';
+      ? 'Paused Globally'
+      : '24/7 Active';
   const statusColor = !config?.enabled
     ? 'text-slate-400'
     : config.paused
       ? 'text-amber-300'
       : 'text-emerald-400';
 
+  const workerMeta = renderWorkerHealthLabel(workerHealth?.status ?? 'idle');
+
   return (
     <section className="bg-[#111827] border border-white/10 rounded-xl p-6 space-y-5">
-      {/* Header & Controls */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+      {/* Header & Primary Controls */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-3">
-            <h2 className="text-base font-semibold text-white">Automatic Daily Publishing</h2>
+            <h2 className="text-base font-semibold text-white">
+              Autonomous 24/7 Newsroom Scheduler
+            </h2>
             <span className={`text-xs font-medium ${statusColor}`}>{statusLabel}</span>
-            <span className="text-xs text-slate-400 font-mono">
-              {config?.timezone || 'Africa/Kigali'}
+            <span className="text-xs text-slate-500">·</span>
+            <span className="text-xs text-slate-400 font-mono tabular-nums">
+              Every {config?.publishIntervalMinutes ?? 20} min ({config?.dailyTarget ?? 72} slots/day ·{' '}
+              {config?.timezone || 'Africa/Kigali'})
             </span>
           </div>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Distributes up to {config?.dailyTarget ?? 10} unique News+ articles daily across selected destinations
+          <p className="text-xs text-slate-400 mt-1">
+            Publishes 1 verified News+ story every {config?.publishIntervalMinutes ?? 20} minutes 24/7
+            with {config?.rwandaMinimumShare ?? 30}% rolling Rwanda coverage enforcement.
           </p>
         </div>
 
@@ -293,10 +439,25 @@ export function AutoPublishPanel({
                 className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
                   config?.enabled
                     ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                    : 'bg-blue-600 border-blue-500 text-white hover:bg-blue-500'
+                }`}
+              >
+                {config?.enabled ? 'Disable Auto-Publish' : 'Enable Auto-Publish'}
+              </button>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleToggleAutoApproval}
+                className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                  config?.approvalMode === 'automatic'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
                     : 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
                 }`}
               >
-                {config?.enabled ? 'Enabled' : 'Enable Auto-Publish'}
+                {config?.approvalMode === 'automatic'
+                  ? 'Auto-Approval: ON'
+                  : 'Auto-Approval: OFF'}
               </button>
 
               <button
@@ -307,11 +468,11 @@ export function AutoPublishPanel({
               >
                 {config?.paused ? (
                   <>
-                    <Play className="w-3.5 h-3.5" /> Resume Queue
+                    <Play className="w-3.5 h-3.5" /> Resume Publishing
                   </>
                 ) : (
                   <>
-                    <Pause className="w-3.5 h-3.5" /> Pause Queue
+                    <Pause className="w-3.5 h-3.5" /> Pause All Publishing
                   </>
                 )}
               </button>
@@ -322,7 +483,7 @@ export function AutoPublishPanel({
                 onClick={handlePlanNow}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-40 rounded-lg cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5" /> Plan Today&apos;s Queue
+                <RefreshCw className="w-3.5 h-3.5" /> Plan 24/7 Queue
               </button>
 
               <button
@@ -330,7 +491,8 @@ export function AutoPublishPanel({
                 onClick={() => setShowConfig((prev) => !prev)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg cursor-pointer"
               >
-                <Sliders className="w-3.5 h-3.5" /> {showConfig ? 'Hide Schedule Settings' : 'Configure Schedule'}
+                <Sliders className="w-3.5 h-3.5" />{' '}
+                {showConfig ? 'Hide Settings' : 'Newsroom Settings'}
               </button>
             </>
           )}
@@ -352,26 +514,32 @@ export function AutoPublishPanel({
 
       {config?.lastError && (
         <div className="text-xs px-4 py-2.5 rounded-lg border bg-amber-950/30 border-amber-500/30 text-amber-300">
-          Scheduler note: {config.lastError}
+          Scheduler alert: {config.lastError}
         </div>
       )}
 
-      {/* Key Daily Telemetry Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      {/* Operational Telemetry Grid */}
+      <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
         <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
-          <p className="text-[11px] text-slate-400">Daily Target</p>
-          <p className="mt-1 text-lg font-semibold text-white tabular-nums">
-            {summary?.publishedToday ?? 0} / {summary?.dailyTarget ?? config?.dailyTarget ?? 10}
+          <p className="text-[11px] text-slate-400">LinkedIn Channel</p>
+          <p
+            className={`mt-1 text-sm font-semibold truncate ${
+              connectedLinkedIn ? 'text-emerald-400' : 'text-amber-300'
+            }`}
+          >
+            {connectedLinkedIn ? 'Connected' : 'Disconnected'}
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">
-            {summary?.plannedArticlesToday ?? 0} unique articles planned
+          <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+            {connectedLinkedIn?.displayName || 'No active token'}
           </p>
         </div>
 
         <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
           <p className="text-[11px] text-slate-400">Next Publication</p>
           <p className="mt-1 text-sm font-semibold text-white font-mono tabular-nums truncate">
-            {autoPublish?.nextSlotTime ? `${autoPublish.nextSlotTime} (${config?.timezone === 'Africa/Kigali' ? 'CAT' : config?.timezone})` : '—'}
+            {autoPublish?.nextSlotTime
+              ? `${autoPublish.nextSlotTime} (${config?.timezone === 'Africa/Kigali' ? 'CAT' : config?.timezone})`
+              : '—'}
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5 truncate">
             {autoPublish?.nextPublicationAt
@@ -381,84 +549,234 @@ export function AutoPublishPanel({
         </div>
 
         <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
-          <p className="text-[11px] text-slate-400">Approval Policy</p>
-          <p className="mt-1 text-sm font-semibold text-white">
-            {config?.approvalMode === 'automatic' ? 'Automatic' : 'Approval Required'}
+          <p className="text-[11px] text-slate-400">Last Published</p>
+          <p className="mt-1 text-xs font-semibold text-white font-mono tabular-nums truncate">
+            {autoPublish?.lastSuccessfulPublicationAt
+              ? formatKigaliDateTime(autoPublish.lastSuccessfulPublicationAt)
+              : 'None yet'}
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">
+          <p className="text-[11px] text-slate-500 mt-0.5 truncate">Africa/Kigali</p>
+        </div>
+
+        <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
+          <p className="text-[11px] text-slate-400">Published Today</p>
+          <p className="mt-1 text-lg font-semibold text-white tabular-nums">
+            {summary?.publishedToday ?? 0} / {summary?.dailyTarget ?? config?.dailyTarget ?? 72}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {summary?.plannedArticlesToday ?? 0} planned today
+          </p>
+        </div>
+
+        <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
+          <p className="text-[11px] text-slate-400">Remaining Queue</p>
+          <p className="mt-1 text-lg font-semibold text-white tabular-nums">
+            {summary?.remainingQueue ?? 0}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
             {summary?.pendingApprovalToday ?? 0} awaiting review
           </p>
         </div>
 
         <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
-          <p className="text-[11px] text-slate-400">Participating Accounts</p>
+          <p className="text-[11px] text-slate-400">Fetched Today</p>
           <p className="mt-1 text-lg font-semibold text-white tabular-nums">
-            {autoPublish?.participatingAccounts.filter((a) => a.status === 'connected').length ?? 0}
+            {autoPublish?.articlesFetchedToday ?? 0}
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">
-            {summary?.scheduledToday ?? 0} queued jobs
-          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5">News+ &amp; RSS feed</p>
         </div>
 
         <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
-          <p className="text-[11px] text-slate-400">Paused / Skipped</p>
-          <p className="mt-1 text-lg font-semibold text-slate-200 tabular-nums">
-            {summary?.pausedToday ?? 0} / {summary?.skippedToday ?? 0}
-          </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">Media rules enforced</p>
-        </div>
-
-        <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
-          <p className="text-[11px] text-slate-400">Failures &amp; Retries</p>
+          <p className="text-[11px] text-slate-400">Failed / Skipped</p>
           <p
             className={`mt-1 text-lg font-semibold tabular-nums ${
               (summary?.failedToday ?? 0) > 0 ? 'text-red-400' : 'text-white'
             }`}
           >
-            {summary?.failedToday ?? 0} / {summary?.retryingToday ?? 0}
+            {summary?.failedToday ?? 0} / {summary?.skippedToday ?? 0}
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">Auto-backoff active</p>
+          <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+            {summary?.retryingToday ?? 0} retrying
+          </p>
+        </div>
+
+        <div className="p-3.5 rounded-lg bg-[#090d16] border border-white/10">
+          <p className="text-[11px] text-slate-400">Worker Health</p>
+          <p className={`mt-1 text-sm font-semibold ${workerMeta.className}`}>
+            {workerMeta.label}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-0.5 truncate" title={workerHealth?.message}>
+            {workerHealth?.lastTickAt
+              ? formatKigaliDateTime(workerHealth.lastTickAt)
+              : workerHealth?.message || 'Ready'}
+          </p>
+        </div>
+      </div>
+
+      {/* Rolling 24h Rwanda Coverage & Editorial Topic Distribution */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div className="lg:col-span-5 p-4 rounded-lg bg-[#090d16] border border-white/10 flex flex-col justify-between gap-3">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Rwanda News Coverage (Rolling 24h)
+              </p>
+              <p className="text-xs text-slate-400 mt-1">
+                Calculated strictly on published posts (target &ge; {rwandaCoverage?.targetPercentage ?? 30}%)
+              </p>
+            </div>
+            <span
+              className={`text-xl font-semibold tabular-nums ${
+                rwandaCoverage && !rwandaCoverage.onTarget ? 'text-amber-300' : 'text-emerald-400'
+              }`}
+            >
+              {rwandaCoverage?.percentage ?? 0}%
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            <div className="w-full h-2 rounded-sm bg-white/10 overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  rwandaCoverage && !rwandaCoverage.onTarget ? 'bg-amber-400' : 'bg-emerald-500'
+                }`}
+                style={{ width: `${Math.min(100, rwandaCoverage?.percentage ?? 0)}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-slate-400 tabular-nums">
+              <span>
+                {rwandaCoverage?.rwandaPublished ?? 0} Rwanda of {rwandaCoverage?.totalPublished ?? 0}{' '}
+                published
+              </span>
+              <span>
+                Planned today: {rwandaCoverage?.plannedRwandaToday ?? 0}/
+                {rwandaCoverage?.plannedTotalToday ?? 0} (
+                {rwandaCoverage && rwandaCoverage.plannedTotalToday > 0
+                  ? Math.round((rwandaCoverage.plannedRwandaToday / rwandaCoverage.plannedTotalToday) * 100)
+                  : 0}
+                %)
+              </span>
+            </div>
+          </div>
+
+          {rwandaCoverage && !rwandaCoverage.onTarget && (
+            <div className="flex items-start gap-2 text-xs text-amber-300 pt-2 border-t border-white/10">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Coverage shortfall of {rwandaCoverage.shortfallCount} Rwanda story
+                {rwandaCoverage.shortfallCount === 1 ? '' : 's'} in the rolling 24h window.
+                Upcoming slots prioritize genuine Rwanda coverage without fabricating stories.
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-7 p-4 rounded-lg bg-[#090d16] border border-white/10 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Editorial Topic Distribution (Rolling 24h vs Target)
+            </p>
+            <span className="text-[11px] text-slate-500">
+              Priority: Sports &rarr; Entertainment &rarr; Politics
+            </span>
+          </div>
+
+          <div className="space-y-2">
+            {topicDistribution.map((topic) => (
+              <div key={topic.category} className="grid grid-cols-12 items-center gap-3 text-xs">
+                <span className="col-span-4 sm:col-span-3 text-slate-200 truncate">
+                  {topic.label}
+                </span>
+                <div className="col-span-5 sm:col-span-6 h-2 rounded-sm bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-blue-500"
+                    style={{ width: `${Math.min(100, topic.actualPercentage)}%` }}
+                  />
+                </div>
+                <span className="col-span-3 text-right font-mono text-[11px] text-slate-300 tabular-nums">
+                  {topic.actualPercentage}% / {topic.targetPercentage}% ({topic.publishedCount})
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 
       {/* Participating Accounts Strip */}
       {autoPublish && autoPublish.participatingAccounts.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-slate-300">
-          <span className="text-slate-500">Destinations:</span>
+          <span className="text-slate-500">Active Destinations:</span>
           {autoPublish.participatingAccounts.map((acc) => (
             <span
               key={acc.id}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#090d16] border border-white/10 text-xs"
             >
               <PlatformBadge platform={acc.platform} compact />
-              <span className="truncate max-w-[140px]">{acc.displayName}</span>
+              <span className="truncate max-w-[160px]">{acc.displayName}</span>
             </span>
           ))}
         </div>
       )}
 
-      {/* Configurable Schedule & Participating Accounts Editor (Admin) */}
+      {/* Newsroom & Schedule Settings Drawer (Admin) */}
       {showConfig && isAdmin && (
         <div className="p-5 rounded-xl bg-[#090d16] border border-blue-500/30 space-y-5">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-white/10">
+            <div>
+              <h3 className="text-sm font-semibold text-white">
+                24/7 Publishing Schedule &amp; Editorial Configuration
+              </h3>
+              <p className="text-xs text-slate-400">
+                Configure 20-minute publishing cadence, Rwanda minimum coverage, topic weights, and RSS feeds.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleApply20MinPreset}
+              className="px-3 py-1.5 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/30 rounded-lg cursor-pointer"
+            >
+              Apply 20-Min 24/7 (72 Slots)
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="auto-interval" className="block text-xs font-medium text-slate-300 mb-1">
+                Interval (Minutes)
+              </label>
+              <input
+                id="auto-interval"
+                type="number"
+                min={5}
+                max={1440}
+                value={publishIntervalMinutes}
+                onChange={(e) =>
+                  setPublishIntervalMinutes(Math.min(1440, Math.max(5, Number(e.target.value) || 20)))
+                }
+                className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
+              />
+            </div>
+
             <div>
               <label htmlFor="auto-daily-target" className="block text-xs font-medium text-slate-300 mb-1">
-                Daily Article Limit (1–24)
+                Daily Slot Target (1–144)
               </label>
               <input
                 id="auto-daily-target"
                 type="number"
                 min={1}
-                max={24}
+                max={144}
                 value={dailyTarget}
-                onChange={(e) => setDailyTarget(Math.min(24, Math.max(1, Number(e.target.value) || 1)))}
+                onChange={(e) =>
+                  setDailyTarget(Math.min(144, Math.max(1, Number(e.target.value) || 72)))
+                }
                 className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
               />
             </div>
 
             <div>
               <label htmlFor="auto-timezone" className="block text-xs font-medium text-slate-300 mb-1">
-                Scheduling Timezone (IANA)
+                Editorial Timezone (IANA)
               </label>
               <input
                 id="auto-timezone"
@@ -480,31 +798,137 @@ export function AutoPublishPanel({
                 onChange={(e) => setApprovalMode(e.target.value as AutoApprovalMode)}
                 className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white"
               >
-                <option value="approval_required">Approval Required (Prepare &amp; Review)</option>
-                <option value="automatic">Automatic (Publish at Scheduled Times)</option>
+                <option value="automatic">Automatic Approval (24/7 Autonomous)</option>
+                <option value="approval_required">Manual Approval Fallback</option>
               </select>
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label htmlFor="rwanda-share" className="block text-xs font-medium text-slate-300 mb-1">
+                Rwanda Coverage Minimum (%)
+              </label>
+              <input
+                id="rwanda-share"
+                type="number"
+                min={0}
+                max={100}
+                value={rwandaMinimumShare}
+                onChange={(e) =>
+                  setRwandaMinimumShare(Math.min(100, Math.max(0, Number(e.target.value) || 0)))
+                }
+                className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="dedup-cooldown" className="block text-xs font-medium text-slate-300 mb-1">
+                Duplicate Cooldown (Hours)
+              </label>
+              <input
+                id="dedup-cooldown"
+                type="number"
+                min={1}
+                max={720}
+                value={duplicateCooldownHours}
+                onChange={(e) =>
+                  setDuplicateCooldownHours(Math.min(720, Math.max(1, Number(e.target.value) || 72)))
+                }
+                className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="max-catchup" className="block text-xs font-medium text-slate-300 mb-1">
+                Max Catch-Up Per Tick
+              </label>
+              <input
+                id="max-catchup"
+                type="number"
+                min={1}
+                max={10}
+                value={maxCatchupPerRun}
+                onChange={(e) =>
+                  setMaxCatchupPerRun(Math.min(10, Math.max(1, Number(e.target.value) || 1)))
+                }
+                className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="catchup-age" className="block text-xs font-medium text-slate-300 mb-1">
+                Catch-Up Max Age (Minutes)
+              </label>
+              <input
+                id="catchup-age"
+                type="number"
+                min={0}
+                max={1440}
+                value={catchupMaxAgeMinutes}
+                onChange={(e) =>
+                  setCatchupMaxAgeMinutes(Math.min(1440, Math.max(0, Number(e.target.value) || 0)))
+                }
+                className="w-full px-3 py-2 text-xs bg-[#111827] border border-white/10 rounded-lg text-white font-mono"
+              />
+            </div>
+          </div>
+
+          {/* Editorial Hierarchy Weights */}
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-slate-300">
+              Editorial Topic Weights (Target %)
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              {(['sports', 'entertainment', 'politics', 'business_tech', 'other'] as EditorialCategory[]).map(
+                (cat) => (
+                  <div key={cat}>
+                    <label
+                      htmlFor={`weight-${cat}`}
+                      className="block text-[11px] text-slate-400 mb-1 truncate"
+                    >
+                      {CATEGORY_LABELS[cat]}
+                    </label>
+                    <input
+                      id={`weight-${cat}`}
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={editorialWeights[cat]}
+                      onChange={(e) =>
+                        setEditorialWeights((prev) => ({
+                          ...prev,
+                          [cat]: Math.min(100, Math.max(0, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white font-mono"
+                    />
+                  </div>
+                ),
+              )}
+            </div>
+          </div>
+
+          {/* Daily Schedule Slots (compact scrollable grid for 72 slots) */}
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-medium text-slate-300">
-                Daily Schedule Times ({timezone})
+                Daily Schedule Times ({scheduleTimes.length} slots · {timezone})
               </p>
               <button
                 type="button"
-                onClick={() => setScheduleTimes([...DEFAULT_AUTO_SCHEDULE_TIMES])}
+                onClick={handleApply20MinPreset}
                 className="text-xs text-blue-400 hover:text-blue-300 cursor-pointer"
               >
-                Reset to 10 Default Kigali Slots
+                Reset to 72 Default 20-Min Slots
               </button>
             </div>
 
-            <div className="flex flex-wrap gap-2">
+            <div className="max-h-36 overflow-y-auto p-2 rounded-lg bg-[#111827] border border-white/10 flex flex-wrap gap-1.5">
               {scheduleTimes.map((t) => (
                 <span
                   key={t}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#111827] border border-white/10 text-xs font-mono text-white"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#090d16] border border-white/10 text-[11px] font-mono text-white"
                 >
                   {t}
                   {scheduleTimes.length > 1 && (
@@ -512,9 +936,9 @@ export function AutoPublishPanel({
                       type="button"
                       aria-label={`Remove slot ${t}`}
                       onClick={() => removeScheduleTime(t)}
-                      className="text-slate-400 hover:text-red-400 cursor-pointer"
+                      className="text-slate-500 hover:text-red-400 cursor-pointer"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Trash2 className="w-2.5 h-2.5" />
                     </button>
                   )}
                 </span>
@@ -539,13 +963,99 @@ export function AutoPublishPanel({
             </div>
           </div>
 
+          {/* Approved RSS Feeds */}
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-slate-300">
+              Supplementary Approved RSS / Atom Feeds ({approvedRssFeeds.length})
+            </p>
+            {approvedRssFeeds.length > 0 && (
+              <div className="divide-y divide-white/10 rounded-lg bg-[#111827] border border-white/10">
+                {approvedRssFeeds.map((feed) => (
+                  <div
+                    key={feed.id}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={feed.enabled}
+                        onChange={(e) =>
+                          setApprovedRssFeeds((prev) =>
+                            prev.map((item) =>
+                              item.id === feed.id ? { ...item, enabled: e.target.checked } : item,
+                            ),
+                          )
+                        }
+                      />
+                      <span className="font-medium truncate">{feed.name}</span>
+                      <span className="text-slate-400 font-mono truncate max-w-[240px]">
+                        {feed.url}
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setApprovedRssFeeds((prev) => prev.filter((item) => item.id !== feed.id))
+                      }
+                      className="text-slate-400 hover:text-red-400 cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <input
+                type="text"
+                placeholder="Feed name (e.g. Kigali Sports)"
+                value={newFeedName}
+                onChange={(e) => setNewFeedName(e.target.value)}
+                className="sm:col-span-3 px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+              />
+              <input
+                type="url"
+                placeholder="https://example.com/rss.xml"
+                value={newFeedUrl}
+                onChange={(e) => setNewFeedUrl(e.target.value)}
+                className="sm:col-span-4 px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white font-mono"
+              />
+              <select
+                value={newFeedCategory}
+                onChange={(e) => setNewFeedCategory(e.target.value as EditorialCategory)}
+                className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+              >
+                <option value="sports">Sports</option>
+                <option value="entertainment">Entertainment</option>
+                <option value="politics">Politics</option>
+                <option value="business_tech">Business/Tech</option>
+                <option value="other">Other</option>
+              </select>
+              <input
+                type="text"
+                placeholder="Region (e.g. Rwanda)"
+                value={newFeedRegion}
+                onChange={(e) => setNewFeedRegion(e.target.value)}
+                className="sm:col-span-2 px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-white"
+              />
+              <button
+                type="button"
+                onClick={handleAddRssFeed}
+                className="sm:col-span-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md cursor-pointer"
+              >
+                Add
+              </button>
+            </div>
+          </div>
+
+          {/* Participating Accounts */}
           <div className="space-y-2">
             <p className="text-xs font-medium text-slate-300">
               Participating Social Accounts ({selectedAccountIds.length} selected)
             </p>
             {connectedAccounts.length === 0 ? (
               <p className="text-xs text-amber-400">
-                No connected accounts available. Connect accounts in Accounts &amp; Setup first.
+                No connected accounts available. Connect LinkedIn in Accounts &amp; Setup first.
               </p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
@@ -582,7 +1092,7 @@ export function AutoPublishPanel({
                 checked={useAi}
                 onChange={(e) => setUseAi(e.target.checked)}
               />
-              Use Gemini AI when writing auto-scheduled drafts
+              Use Gemini AI when generating autonomous newsroom copy (with deterministic fallback)
             </label>
             <div className="flex items-center gap-2">
               <button
@@ -598,37 +1108,58 @@ export function AutoPublishPanel({
                 onClick={handleSaveConfig}
                 className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-lg cursor-pointer"
               >
-                Save Auto-Schedule Settings
+                Save Newsroom Settings
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Today's Planned Slots Table */}
+      {/* Daily Slot Queue Table */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Daily Slot Queue ({autoPublish?.scheduleDate || 'Today'})
+            24/7 Slot Queue ({autoPublish?.scheduleDate || 'Today'})
           </h3>
-          <span className="text-xs text-slate-500 font-mono tabular-nums">
-            {slots.length} record(s)
-          </span>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {(
+              [
+                ['all', `All (${slots.length})`],
+                ['queued', `Queued (${(summary?.scheduledToday ?? 0) + (summary?.pausedToday ?? 0)})`],
+                ['published', `Published (${summary?.publishedToday ?? 0})`],
+                ['held', `Review (${summary?.pendingApprovalToday ?? 0})`],
+                ['failed', `Failed/Skipped (${(summary?.failedToday ?? 0) + (summary?.skippedToday ?? 0)})`],
+              ] as const
+            ).map(([key, text]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setSlotFilter(key)}
+                className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                  slotFilter === key
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-white bg-white/5'
+                }`}
+              >
+                {text}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {slots.length === 0 ? (
+        {filteredSlots.length === 0 ? (
           <div className="py-6 px-4 text-center rounded-lg bg-[#090d16] border border-white/10">
             <Clock className="w-5 h-5 text-slate-500 mx-auto mb-1.5" />
             <p className="text-xs text-slate-300">
-              No automatic publishing slots queued for {autoPublish?.scheduleDate || 'today'} yet.
+              No slots match this filter for {autoPublish?.scheduleDate || 'today'}.
             </p>
             <p className="text-[11px] text-slate-500 mt-1">
-              Select participating accounts, configure Kigali time slots, enable Auto-Publish, and click &quot;Plan Today&apos;s Queue&quot;.
+              Enable Auto-Publish with a connected LinkedIn account and click &quot;Plan 24/7 Queue&quot;.
             </p>
           </div>
         ) : (
-          <div className="divide-y divide-white/10 rounded-lg bg-[#090d16] border border-white/10 overflow-hidden">
-            {slots.map((slot) => {
+          <div className="max-h-[460px] overflow-y-auto divide-y divide-white/10 rounded-lg bg-[#090d16] border border-white/10">
+            {filteredSlots.map((slot) => {
               const badge = renderSlotStatusLabel(slot.status, slot.retryCount);
               return (
                 <div
@@ -636,24 +1167,32 @@ export function AutoPublishPanel({
                   className="px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-mono font-semibold text-white tabular-nums">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono font-semibold text-white tabular-nums">
                         {slot.slotTime}
                       </span>
                       <PlatformBadge platform={slot.platform} compact />
+                      {slot.editorialCategory && (
+                        <span className="text-slate-400">
+                          {CATEGORY_LABELS[slot.editorialCategory] || slot.editorialCategory}
+                        </span>
+                      )}
+                      {slot.isRwanda && (
+                        <span className="text-emerald-400 font-medium">Rwanda</span>
+                      )}
                       {slot.accountName && (
-                        <span className="text-xs text-slate-400 truncate max-w-[160px]">
+                        <span className="text-slate-500 truncate max-w-[140px]">
                           {slot.accountName}
                         </span>
                       )}
-                      <span className={`text-xs font-medium ${badge.className}`}>{badge.label}</span>
+                      <span className={`font-medium ${badge.className}`}>{badge.label}</span>
                     </div>
                     <p className="text-xs text-slate-200 truncate">
                       {slot.articleTitle || 'No eligible article assigned'}
                     </p>
-                    {(slot.errorMessage || slot.reason) && slot.status !== 'scheduled' && slot.status !== 'published' && (
+                    {(slot.errorMessage || slot.approvalReason || slot.reason) && (
                       <p className="text-[11px] text-slate-400 truncate">
-                        {slot.errorMessage || slot.reason}
+                        {slot.errorMessage || slot.approvalReason || slot.reason}
                       </p>
                     )}
                   </div>
@@ -723,7 +1262,7 @@ export function AutoPublishPanel({
       {recentHistory.length > 0 && (
         <div className="pt-2 border-t border-white/10 space-y-2">
           <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Recent Auto-Publish Runs
+            Recent Autonomous Runs
           </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
             {recentHistory.slice(0, 4).map((item) => (

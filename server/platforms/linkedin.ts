@@ -245,21 +245,46 @@ export const linkedinAdapter: PlatformAdapter = {
         return { platformPostId: postId };
       }
 
-      const result = await publishToLinkedInPostsApi({
-        accessToken: input.accessToken,
-        personId: input.account.platformAccountId,
-        commentary: input.formattedText,
-        images: publishImages.length > 0 ? publishImages : undefined,
-        article:
-          publishImages.length === 0 && input.articleUrl
+      let result;
+      try {
+        result = await publishToLinkedInPostsApi({
+          accessToken: input.accessToken,
+          personId: input.account.platformAccountId,
+          commentary: input.formattedText,
+          images: publishImages.length > 0 ? publishImages : undefined,
+          article:
+            publishImages.length === 0 && input.articleUrl
+              ? {
+                  source: input.articleUrl,
+                  title: input.articleTitle || input.title || 'News+ Story',
+                  description: input.articleSummary || '',
+                  thumbnailImage: input.articleThumbnail,
+                }
+              : undefined,
+        });
+      } catch (publishErr) {
+        const usingAutoArticleImage =
+          images.length === 0 && requestedImages.length === 0 && articleImage.length > 0;
+        const isAuthErr =
+          publishErr instanceof LinkedInApiError &&
+          (publishErr.isTokenExpired || publishErr.statusCode === 401 || publishErr.statusCode === 403);
+        if (!usingAutoArticleImage || isAuthErr) {
+          throw publishErr;
+        }
+        // Auto-fetched article featured image failed LinkedIn upload; gracefully fall back to link/text post
+        result = await publishToLinkedInPostsApi({
+          accessToken: input.accessToken,
+          personId: input.account.platformAccountId,
+          commentary: input.formattedText,
+          article: input.articleUrl
             ? {
                 source: input.articleUrl,
                 title: input.articleTitle || input.title || 'News+ Story',
                 description: input.articleSummary || '',
-                thumbnailImage: input.articleThumbnail,
               }
             : undefined,
-      });
+        });
+      }
 
       return {
         platformPostId: result.platformPostId,

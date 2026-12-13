@@ -27,9 +27,9 @@ function getAiClient(overrideApiKey?: string): GoogleGenAI {
 function getPlatformPromptGuidelines(platform: SocialPlatform): string {
   switch (platform) {
     case 'linkedin':
-      return 'LinkedIn: executive analytical commentary (600–1,400 chars), crisp factual hook, short readable paragraphs, and 4–10 highly relevant professional hashtags (never exceed 10; avoid generic or repetitive tags). Include the full canonical News+ URL if provided. Keep the headline compelling but accurate; do not use clickbait.';
+      return 'LinkedIn: structured newsroom post (550–1,350 chars) containing: (1) an engaging, factual headline; (2) a concise fact-based summary with clear source attribution; (3) important background context; (4) a brief "Why it matters" takeaway; (5) 3–6 relevant hashtags (never more than 6); and (6) the canonical News+ URL. Distinguish allegations or opinions from verified facts, never fabricate quotes or claims, and never label older stories as Breaking News.';
     case 'facebook':
-      return 'Facebook Page: conversational newsroom summary (200–650 chars) inviting thoughtful discussion, 2–3 hashtags, include the article URL cleanly.';
+      return 'Facebook Page: conversational newsroom summary (200–650 chars) inviting thoughtful discussion, 2–4 hashtags, include the article URL cleanly.';
     case 'instagram':
       return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250–900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6–10 relevant hashtags.';
     case 'youtube':
@@ -87,27 +87,32 @@ export async function generatePlatformDraftFromArticle(input: {
   category?: string;
   region?: string;
   publisherName?: string;
+  publishedAt?: string | null;
   tone?: string;
 }): Promise<{ title: string; content: string; hashtags: string[] }> {
   const ai = getAiClient();
   const spec = getPlatformSpec(input.platform);
+  const maxTags = input.platform === 'linkedin' ? Math.min(spec.maxHashtags, 6) : spec.maxHashtags;
   const prompt = [
     `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
     `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
-    `Tone: ${input.tone || 'editorial executive insight'}.`,
+    `Tone: ${input.tone || 'editorial newsroom insight'}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || 'No summary provided.'}`,
     `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
+    input.publishedAt ? `Published At: ${input.publishedAt}` : '',
     `Canonical News+ Link: ${input.articleUrl}`,
-    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars.`,
-  ].join('\n');
+    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars. Max hashtags: ${maxTags}.`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction:
-        'You are a senior multi-platform digital editorial strategist for News+ (Rebero Incorporated Tech Ltd). Write factual, high-signal platform-native social copy without hype or hallucinated claims.',
+        'You are a senior multi-platform newsroom editor for News+ (Rebero Incorporated Tech Ltd). Write factual, well-attributed social copy with context and clear why-it-matters insight. Never invent quotes, fabricate claims, exaggerate unverified allegations as proven facts, or present older stories as breaking news.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -123,7 +128,7 @@ export async function generatePlatformDraftFromArticle(input: {
           hashtags: {
             type: Type.ARRAY,
             items: { type: Type.STRING },
-            description: 'Relevant hashtags without spaces.',
+            description: '3 to 6 relevant hashtags without spaces.',
           },
         },
         required: ['title', 'content', 'hashtags'],
@@ -142,7 +147,7 @@ export async function generatePlatformDraftFromArticle(input: {
   return {
     title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
     content: parsed.content.trim(),
-    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, spec.maxHashtags),
+    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, maxTags),
   };
 }
 
@@ -153,6 +158,7 @@ export async function generateLinkedInDraftFromArticle(input: {
   category?: string;
   region?: string;
   publisherName?: string;
+  publishedAt?: string | null;
   tone?: string;
 }): Promise<{ title: string; content: string; hashtags: string[] }> {
   const res = await generatePlatformDraftFromArticle({ ...input, platform: 'linkedin' });
@@ -167,6 +173,7 @@ export async function generateMultiPlatformArticleDrafts(input: {
   category?: string;
   region?: string;
   publisherName?: string;
+  publishedAt?: string | null;
   tone?: string;
 }): Promise<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> {
   const ai = getAiClient();
@@ -177,21 +184,24 @@ export async function generateMultiPlatformArticleDrafts(input: {
 
   const prompt = [
     `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(', ')}.`,
-    `Tone: ${input.tone || 'editorial insight'}.`,
+    `Tone: ${input.tone || 'editorial newsroom insight'}.`,
     `Headline: ${input.title}`,
     `Summary: ${input.summary || 'No summary provided.'}`,
     `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
+    input.publishedAt ? `Published At: ${input.publishedAt}` : '',
     `Canonical News+ Link: ${input.articleUrl}`,
     `Per-Platform Formatting Rules:`,
     platformRules,
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL_NAME,
     contents: prompt,
     config: {
       systemInstruction:
-        'You are an editorial social distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, length, and link placement specifically for each social platform. Never invent facts.',
+        'You are an editorial newsroom distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, attribution, context, why-it-matters takeaway, length, and link placement specifically for each social platform. Never invent facts or quotes.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
