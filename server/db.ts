@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync as NodeSqliteDatabaseSync } from 'node:sqlite';
 import { Pool } from 'pg';
-import { getConfiguredSqlitePath, setActiveSqlitePath } from './runtimeConfig.ts';
+import type { DatabaseStorageStats, DatabaseTableStat } from '../shared/types.ts';
+import { getActiveSqlitePath, getConfiguredSqlitePath, setActiveSqlitePath } from './runtimeConfig.ts';
 
 export type DbDialect = 'postgres' | 'sqlite';
 
@@ -218,10 +219,16 @@ export class PostgresDbClient implements DbClient {
   private pool: Pool;
 
   constructor(connectionString: string, poolOverride?: Pool) {
+    const rawMax = Number(process.env['PG_POOL_MAX'] || 10);
+    const poolMax = Number.isFinite(rawMax) ? Math.min(Math.max(Math.round(rawMax), 2), 30) : 10;
     this.pool =
       poolOverride ??
       new Pool({
         connectionString,
+        max: poolMax,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 10_000,
+        maxUses: 7500,
         ssl:
           process.env['PGSSL'] === 'disable'
             ? false
@@ -514,5 +521,170 @@ export async function closeDb(): Promise<void> {
   }
   globalDb.__newsplusDbInit = undefined;
   setActiveSqlitePath(undefined);
+}
+
+const CORE_MONITORED_TABLES = [
+  'news_articles',
+  'posts',
+  'publishing_history',
+  'auto_publish_slots',
+  'audit_logs',
+  'sessions',
+  'oauth_states',
+  'social_accounts',
+  'housekeeping_runs',
+] as const;
+
+export async function getDatabaseStorageStats(db: DbClient): Promise<DatabaseStorageStats> {
+  const tableStats: DatabaseTableStat[] = [];
+  const pgSizes = new Map<string, number>();
+  let databaseBytes: number | null = null;
+
+  if (db.dialect === 'postgres') {
+    try {
+      const dbSizeRow = await db.get<{ bytes: string | number }>(
+        `SELECT pg_database_size(current_database()) AS bytes`,
+      );
+      if (dbSizeRow?.bytes !== undefined) {
+        databaseBytes = Number(dbSizeRow.bytes);
+      }
+      const relRows = await db.query<{ relname: string; total_bytes: string | number }>(
+        `SELECT relname, pg_total_relation_size(relid) AS total_bytes
+         FROM pg_catalog.pg_statio_user_tables`,
+      );
+      for (const r of relRows) {
+        pgSizes.set(String(r.relname), Number(r.total_bytes || 0));
+      }
+    } catch {
+      // Non-fatal: continue with row count telemetry
+    }
+  } else {
+    try {
+      const activePath = getActiveSqlitePath();
+      if (activePath && fs.existsSync(activePath)) {
+        let total = fs.statSync(activePath).size;
+        const walPath = `${activePath}-wal`;
+        if (fs.existsSync(walPath)) {
+          total += fs.statSync(walPath).size;
+        }
+        databaseBytes = total;
+      } else {
+        const pc = await db.get<{ page_count: number }>('PRAGMA page_count');
+        const ps = await db.get<{ page_size: number }>('PRAGMA page_size');
+        if (pc?.page_count && ps?.page_size) {
+          databaseBytes = Number(pc.page_count) * Number(ps.page_size);
+        }
+      }
+    } catch {
+      // Ignore SQLite file size lookup issues
+    }
+  }
+
+  for (const table of CORE_MONITORED_TABLES) {
+    try {
+      const row = await db.get<{ cnt: number | string }>(`SELECT COUNT(*) AS cnt FROM ${table}`);
+      tableStats.push({
+        table,
+        rows: Number(row?.cnt ?? 0),
+        totalBytes: db.dialect === 'postgres' ? (pgSizes.get(table) ?? null) : null,
+      });
+    } catch {
+      tableStats.push({ table, rows: 0, totalBytes: null });
+    }
+  }
+
+  let activePostsCount = 0;
+  let archivedPostsCount = 0;
+  let activeArticlesCount = 0;
+  let archivedArticlesCount = 0;
+
+  try {
+    const postBreakdown = await db.get<{ active_cnt: number | string; archived_cnt: number | string }>(
+      `SELECT
+         SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS active_cnt,
+         SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived_cnt
+       FROM posts`,
+    );
+    activePostsCount = Number(postBreakdown?.active_cnt ?? 0);
+    archivedPostsCount = Number(postBreakdown?.archived_cnt ?? 0);
+  } catch {
+    // Column archived_at may not exist prior to migration 010
+  }
+
+  try {
+    const articleBreakdown = await db.get<{
+      active_cnt: number | string;
+      archived_cnt: number | string;
+    }>(
+      `SELECT
+         SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END) AS active_cnt,
+         SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived_cnt
+       FROM news_articles`,
+    );
+    activeArticlesCount = Number(articleBreakdown?.active_cnt ?? 0);
+    archivedArticlesCount = Number(articleBreakdown?.archived_cnt ?? 0);
+  } catch {
+    // Column archived_at may not exist prior to migration 010
+  }
+
+  return {
+    dialect: db.dialect,
+    databaseBytes,
+    activePostsCount,
+    archivedPostsCount,
+    activeArticlesCount,
+    archivedArticlesCount,
+    tables: tableStats,
+  };
+}
+
+export async function runSafeDbMaintenance(
+  db: DbClient,
+): Promise<{ executed: boolean; detail: string }> {
+  if (db.dialect === 'postgres') {
+    const maintained: string[] = [];
+    const tables = [
+      'posts',
+      'news_articles',
+      'publishing_history',
+      'auto_publish_slots',
+      'sessions',
+      'oauth_states',
+    ];
+    for (const table of tables) {
+      try {
+        await db.exec(`VACUUM (ANALYZE) ${table};`);
+        maintained.push(table);
+      } catch {
+        // Fallback to ANALYZE if VACUUM cannot run inside restricted privileges/tx
+        try {
+          await db.exec(`ANALYZE ${table};`);
+          maintained.push(`${table}(analyze)`);
+        } catch {
+          // Ignore non-fatal maintenance issue
+        }
+      }
+    }
+    return {
+      executed: maintained.length > 0,
+      detail:
+        maintained.length > 0
+          ? `PostgreSQL VACUUM (ANALYZE) completed on: ${maintained.join(', ')}`
+          : 'PostgreSQL maintenance skipped (insufficient privileges or busy lock).',
+    };
+  }
+
+  try {
+    await db.exec('PRAGMA wal_checkpoint(TRUNCATE); ANALYZE; PRAGMA optimize;');
+    return {
+      executed: true,
+      detail: 'SQLite WAL checkpoint, ANALYZE, and PRAGMA optimize completed.',
+    };
+  } catch (err) {
+    return {
+      executed: false,
+      detail: err instanceof Error ? err.message : 'SQLite maintenance skipped.',
+    };
+  }
 }
 

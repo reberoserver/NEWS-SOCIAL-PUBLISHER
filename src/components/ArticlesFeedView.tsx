@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { ExternalLink, Newspaper, RefreshCw, Send, Sparkles } from 'lucide-react';
+import { ExternalLink, Newspaper, RefreshCw, Send } from 'lucide-react';
 import { ALL_SOCIAL_PLATFORMS, getPlatformSpec } from '../../shared/platforms';
 import type {
   NewsArticleItem,
@@ -104,7 +104,7 @@ export function ArticlesFeedView({
     }
   };
 
-  const handleDistribute = async (articleId: string, useAi: boolean) => {
+  const handleDistribute = async (articleId: string) => {
     if (targetPlatforms.length === 0 && selectedAccountIds.length === 0) {
       setBanner({ type: 'error', message: 'Select at least one target account or platform first.' });
       return;
@@ -125,7 +125,7 @@ export function ArticlesFeedView({
         body: JSON.stringify({
           platforms: targetPlatforms,
           accountIds: selectedAccountIds,
-          useAi,
+          useAi: false,
         }),
       });
       await onRefreshAll();
@@ -409,22 +409,13 @@ export function ArticlesFeedView({
                       <button
                         type="button"
                         disabled={draftingId === article.id}
-                        onClick={() => handleDistribute(article.id, true)}
+                        onClick={() => handleDistribute(article.id)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md cursor-pointer"
                       >
-                        <Sparkles className="w-3 h-3" />
-                        {targetPlatforms.length > 1
-                          ? `AI Distribute (${targetPlatforms.length})`
-                          : 'AI Draft'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={draftingId === article.id}
-                        onClick={() => handleDistribute(article.id, false)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 rounded-md cursor-pointer"
-                      >
                         <Send className="w-3 h-3" />
-                        Quick
+                        {targetPlatforms.length > 1 || selectedAccountIds.length > 1
+                          ? `Create Drafts (${Math.max(targetPlatforms.length, selectedAccountIds.length)})`
+                          : 'Create Draft'}
                       </button>
                       {article.linkedPosts.length === 0 && (
                         <button

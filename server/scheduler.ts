@@ -45,7 +45,6 @@ import {
 import { buildNewsroomFallbackCopy, syncNewsPlusArticles } from './newsplus.ts';
 import { normalizeHashtags, validatePostForPlatform } from './rules.ts';
 import {
-  getEffectiveGeminiApiKey,
   isTikTokAppAudited,
   isYouTubeAppAudited,
 } from './runtimeConfig.ts';
@@ -798,7 +797,7 @@ async function planForSingleDate(params: {
   recentCooldownPosts: RecentDedupPostRef[];
   postedArticleAccounts: Set<string>;
   usedNormalizedUrlsInRun: Set<string>;
-  usedTitlesInRun: string[];
+  usedTitlesInRun: Array<{ title: string; summary?: string }>;
   baselineWindowTotal: number;
   baselineWindowRwanda: number;
   baselineCategoryCounts: Record<EditorialCategory, number>;
@@ -1035,7 +1034,7 @@ async function planForSingleDate(params: {
     if (normUrl) usedNormalizedUrlsInRun.add(normUrl);
     const normAltUrl = normalizeUrlForDedup(chosenArticle.article_url);
     if (normAltUrl) usedNormalizedUrlsInRun.add(normAltUrl);
-    usedTitlesInRun.push(chosenArticle.title);
+    usedTitlesInRun.push({ title: chosenArticle.title, summary: chosenArticle.summary });
 
     occupiedSlotIndexes.add(slotIndex);
     plannedSlots += 1;
@@ -1043,26 +1042,24 @@ async function planForSingleDate(params: {
     if (chosenIsRwanda) windowRwanda += 1;
     categoryCounts[chosenCategory] += 1;
 
-    // Optional AI generation across eligible platforms for this slot (with deterministic newsroom fallback)
+    // Deterministic newsroom copy across eligible platforms for this slot
     const distinctPlatforms = Array.from(new Set(eligibleTargets.map((t) => t.platform)));
-    let aiCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
-    if (config.useAi && getEffectiveGeminiApiKey()) {
-      try {
-        aiCopies = await generateMultiPlatformArticleDrafts({
-          platforms: distinctPlatforms,
-          title: chosenArticle.title,
-          summary: chosenArticle.summary,
-          articleUrl: chosenArticle.article_url,
-          category: chosenArticle.category,
-          region: chosenArticle.region,
-          publisherName: chosenArticle.publisher_name,
-          publishedAt: chosenArticle.published_at,
-          tone: config.tone,
-        });
-      } catch {
-        aiCopies = {};
-      }
-    }
+    const deterministicCopies: Partial<
+      Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>
+    > =
+      config.tone && config.tone !== 'editorial'
+        ? await generateMultiPlatformArticleDrafts({
+            platforms: distinctPlatforms,
+            title: chosenArticle.title,
+            summary: chosenArticle.summary,
+            articleUrl: chosenArticle.article_url,
+            category: chosenArticle.category,
+            region: chosenArticle.region,
+            publisherName: chosenArticle.publisher_name,
+            publishedAt: chosenArticle.published_at,
+            tone: config.tone,
+          })
+        : {};
 
     const distributionGroupId = crypto.randomUUID();
     const factuality = evaluateEditorialFactuality(chosenArticle, chosenCategory);
@@ -1084,7 +1081,7 @@ async function planForSingleDate(params: {
 
     for (const target of eligibleTargets) {
       const copy =
-        aiCopies[target.platform] ??
+        deterministicCopies[target.platform] ??
         buildNewsroomFallbackCopy(
           {
             ...chosenArticle,
@@ -1163,7 +1160,7 @@ async function planForSingleDate(params: {
             target.account.id,
             target.platform,
             postStatus,
-            Boolean(aiCopies[target.platform]),
+            false,
             !isAutoApproved,
             isAutoApproved ? approvalByPolicy : null,
             isAutoApproved ? nowIso : null,
@@ -1360,7 +1357,7 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
 
   // Sync News+ feed if requested or when few eligible articles are currently stored
   const countArticlesRow = await db.get<{ cnt: number }>(
-    `SELECT COUNT(*) as cnt FROM news_articles WHERE status <> 'ignored'`,
+    `SELECT COUNT(*) as cnt FROM news_articles WHERE status <> 'ignored' AND archived_at IS NULL`,
   );
   if (options.forceSyncNews || Number(countArticlesRow?.cnt ?? 0) < Math.min(30, slotTimes.length)) {
     try {
@@ -1375,7 +1372,7 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
             category, region, publisher_name, published_at, fetched_at,
             editorial_category, is_rwanda, rwanda_confidence, normalized_url, normalized_title
      FROM news_articles
-     WHERE status <> 'ignored'
+     WHERE status <> 'ignored' AND archived_at IS NULL
      ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
      LIMIT 300`,
   );
@@ -1391,18 +1388,46 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
     article_url: string;
     article_title: string;
     title: string;
+    article_summary: string;
     editorial_category: string | null;
     is_rwanda: number | boolean | null;
     created_at: string;
     published_at: string | null;
   }>(
-    `SELECT article_id, account_id, platform, article_url, article_title, title,
+    `SELECT article_id, account_id, platform, article_url, article_title, title, article_summary,
             editorial_category, is_rwanda, created_at, published_at
      FROM posts
-     WHERE status <> 'cancelled'`,
+     WHERE status <> 'cancelled'
+       AND archived_at IS NULL
+       AND (
+         created_at >= ?
+         OR published_at >= ?
+         OR status IN ('draft', 'pending_approval', 'approved', 'scheduled', 'publishing')
+       )
+     ORDER BY COALESCE(published_at, created_at) DESC
+     LIMIT 1000`,
+    [cooldownCutoffIso, cooldownCutoffIso],
   );
 
   const postedArticleAccounts = new Set<string>();
+  const candidateIds = articles.map((a) => a.id).filter(Boolean);
+  if (candidateIds.length > 0) {
+    const idPlaceholders = candidateIds.map(() => '?').join(',');
+    const existingPairs = await db.query<{ article_id: string | null; account_id: string | null }>(
+      `SELECT DISTINCT article_id, account_id
+       FROM posts
+       WHERE status <> 'cancelled'
+         AND article_id IN (${idPlaceholders})
+         AND account_id IS NOT NULL`,
+      candidateIds,
+    );
+    for (const pair of existingPairs) {
+      if (pair.article_id && pair.account_id) {
+        postedArticleAccounts.add(`${pair.article_id}:${pair.account_id}`);
+      }
+    }
+  }
+
   const recentCooldownPosts: RecentDedupPostRef[] = [];
 
   for (const r of existingPostsRows) {
@@ -1417,6 +1442,7 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
         article_url: r.article_url || '',
         article_title: r.article_title || '',
         title: r.title || '',
+        article_summary: r.article_summary || '',
         editorial_category: r.editorial_category,
         is_rwanda: r.is_rwanda,
       });
@@ -1438,7 +1464,7 @@ export async function planDailyAutoPublish(options: PlanDailyOptions = {}): Prom
   const actorId = options.actor?.id || 'system-worker';
   const actorEmail = options.actor?.email || 'scheduler@newsplus.ink';
   const usedNormalizedUrlsInRun = new Set<string>();
-  const usedTitlesInRun: string[] = [];
+  const usedTitlesInRun: Array<{ title: string; summary?: string }> = [];
 
   const primaryResult = await planForSingleDate({
     db,

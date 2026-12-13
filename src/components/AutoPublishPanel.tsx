@@ -119,7 +119,6 @@ export function AutoPublishPanel({
   const [newTimeInput, setNewTimeInput] = useState('21:00');
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const [approvalMode, setApprovalMode] = useState<AutoApprovalMode>('automatic');
-  const [useAi, setUseAi] = useState(false);
   const [rwandaMinimumShare, setRwandaMinimumShare] = useState(30);
   const [editorialWeights, setEditorialWeights] = useState<EditorialWeights>({ ...DEFAULT_WEIGHTS });
   const [duplicateCooldownHours, setDuplicateCooldownHours] = useState(72);
@@ -139,7 +138,6 @@ export function AutoPublishPanel({
     setScheduleTimes(autoPublish.config.scheduleTimes);
     setSelectedAccountIds(autoPublish.config.selectedAccountIds);
     setApprovalMode(autoPublish.config.approvalMode);
-    setUseAi(autoPublish.config.useAi);
     setRwandaMinimumShare(autoPublish.config.rwandaMinimumShare);
     setEditorialWeights(autoPublish.config.editorialWeights ?? { ...DEFAULT_WEIGHTS });
     setDuplicateCooldownHours(autoPublish.config.duplicateCooldownHours);
@@ -304,7 +302,7 @@ export function AutoPublishPanel({
           scheduleTimes,
           selectedAccountIds,
           approvalMode,
-          useAi,
+          useAi: false,
           rwandaMinimumShare,
           editorialWeights,
           duplicateCooldownHours,
@@ -1086,14 +1084,9 @@ export function AutoPublishPanel({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10">
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={useAi}
-                onChange={(e) => setUseAi(e.target.checked)}
-              />
-              Use Gemini AI when generating autonomous newsroom copy (with deterministic fallback)
-            </label>
+            <span className="text-xs text-slate-400">
+              Deterministic newsroom formatting uses verified article headlines, summaries, and category tags.
+            </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"

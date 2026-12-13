@@ -12,12 +12,11 @@
     "preview": "vite preview",
     "migrate": "node dist-server/server/migrate.js",
     "worker:once": "node dist-server/server/worker.js --once",
-    "test": "tsx --test src/utils/timezone.test.ts server/db.test.ts server/rules.test.ts server/integration.test.ts server/scheduler.test.ts server/editorial.test.ts server/platforms/linkedin.test.ts",
+    "test": "tsx --test src/utils/timezone.test.ts server/db.test.ts server/rules.test.ts server/integration.test.ts server/scheduler.test.ts server/editorial.test.ts server/platforms/linkedin.test.ts server/housekeeping.test.ts",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@google/genai": "^3.9.0",
     "cookie-parser": "^1.4.7",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

@@ -229,8 +229,14 @@ var SqliteDbClient = class _SqliteDbClient {
 var PostgresDbClient = class {
   constructor(connectionString, poolOverride) {
     this.dialect = "postgres";
+    const rawMax = Number(process.env["PG_POOL_MAX"] || 10);
+    const poolMax = Number.isFinite(rawMax) ? Math.min(Math.max(Math.round(rawMax), 2), 30) : 10;
     this.pool = poolOverride ?? new Pool({
       connectionString,
+      max: poolMax,
+      idleTimeoutMillis: 3e4,
+      connectionTimeoutMillis: 1e4,
+      maxUses: 7500,
       ssl: process.env["PGSSL"] === "disable" ? false : process.env["NODE_ENV"] === "production" ? { rejectUnauthorized: false } : false
     });
   }

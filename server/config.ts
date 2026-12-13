@@ -7,7 +7,6 @@ import {
   getEffectiveAdminEmail,
   getEffectiveAdminPasscodeStatus,
   getEffectiveAppUrl,
-  getEffectiveGeminiApiKey,
   getEffectiveGoogleCredentials,
   getEffectiveLinkedInCredentials,
   getEffectiveMetaCredentials,
@@ -32,10 +31,6 @@ function isValidHttpUrl(raw: string | undefined): boolean {
 export function getEnvironmentStatus(): EnvironmentStatusReport {
   const isProd = process.env['NODE_ENV'] === 'production';
   const warnings: string[] = [];
-
-  const geminiResolved = resolveSettingValue('GEMINI_API_KEY', ['MY_GEMINI_API_KEY']);
-  const geminiKey = getEffectiveGeminiApiKey();
-  const geminiConfigured = Boolean(geminiKey);
 
   const appUrlResolved = resolveSettingValue('APP_URL', ['MY_APP_URL']);
   const appUrlConfigured = Boolean(appUrlResolved.value);
@@ -321,16 +316,6 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
           : 'Dev ephemeral fallback active',
     },
     {
-      key: 'GEMINI_API_KEY',
-      requiredFor: 'AI Content Studio & multi-platform drafting',
-      configured: geminiConfigured,
-      valid: true,
-      source: geminiResolved.source,
-      note: geminiConfigured
-        ? `Configured (${geminiResolved.source})`
-        : 'Unconfigured (manual studio remains available)',
-    },
-    {
       key: 'NEWSPLUS_API_BASE',
       requiredFor: 'News+ article feed sync',
       configured: true,
@@ -373,7 +358,6 @@ export function getEnvironmentStatus(): EnvironmentStatusReport {
     tiktokConfigured,
     youtubeAppAudited,
     tiktokAppAudited,
-    geminiConfigured,
     appUrl: effectiveAppUrl,
     linkedinApiVersion: liVersion,
     metaGraphApiVersion,

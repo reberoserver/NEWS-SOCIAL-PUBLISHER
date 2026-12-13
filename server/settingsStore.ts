@@ -13,7 +13,6 @@ import type {
   SqliteInspectionResult,
 } from '../shared/types.ts';
 import { getPlatformSpec } from '../shared/platforms.ts';
-import { GEMINI_MODEL_NAME, pingGeminiConnection } from './ai.ts';
 import { getEnvironmentStatus } from './config.ts';
 import { getDb } from './db.ts';
 import {
@@ -34,7 +33,6 @@ import {
   getEffectiveAdminPasscodeStatus,
   getEffectiveAppUrl,
   getEffectiveEncryptionKeyBuffer,
-  getEffectiveGeminiApiKey,
   getEffectiveGoogleCredentials,
   getEffectiveLinkedInCredentials,
   getEffectiveMetaCredentials,
@@ -79,7 +77,6 @@ const ENCRYPTED_DB_SECRET_KEYS = new Set<AdminSettingKey>([
   'FACEBOOK_APP_SECRET',
   'GOOGLE_CLIENT_SECRET',
   'TIKTOK_CLIENT_SECRET',
-  'GEMINI_API_KEY',
   'SESSION_SECRET',
 ]);
 
@@ -280,19 +277,6 @@ export const ADMIN_SETTINGS_CATALOG: SettingCatalogMeta[] = [
     canReset: false,
     requiresRestartOnChange: false,
     requiresConfirmation: true,
-  },
-  {
-    key: 'GEMINI_API_KEY',
-    label: 'Gemini API Key (GEMINI_API_KEY)',
-    description:
-      'Server-side Google Gemini API key powering AI Content Studio drafting, rewriting, and hashtag generation.',
-    group: 'services',
-    isSecret: true,
-    canGenerate: false,
-    canReset: true,
-    requiresRestartOnChange: false,
-    requiresConfirmation: false,
-    placeholders: ['MY_GEMINI_API_KEY'],
   },
   {
     key: 'NEWSPLUS_API_BASE',
@@ -710,11 +694,6 @@ export async function getAdminSettingsSummaries(): Promise<AdminSettingSummary[]
         : normalized === 'true'
           ? 'Compliance audit marked approved — public publishing permitted subject to provider scopes.'
           : 'Unaudited (false) — public publishing disabled; enforced private/SELF_ONLY.';
-    } else if (meta.key === 'GEMINI_API_KEY') {
-      status = configured ? 'ready' : 'missing';
-      validationMessage = configured
-        ? `Server key configured (${resolved.source}). Run Test Connection to verify Gemini API reachability.`
-        : 'Not configured — manual post editing remains active.';
     } else {
       status = configured ? 'ready' : 'missing';
       validationMessage = configured
@@ -828,7 +807,7 @@ export async function rotateTokenEncryptionKey(
   }
 
   const secretRows = await db.query<{ key: string; value: string }>(
-    `SELECT key, value FROM system_settings WHERE is_secret = ? AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'GEMINI_API_KEY', 'SESSION_SECRET')`,
+    `SELECT key, value FROM system_settings WHERE is_secret = ? AND key IN ('LINKEDIN_CLIENT_SECRET', 'FACEBOOK_APP_SECRET', 'GOOGLE_CLIENT_SECRET', 'TIKTOK_CLIENT_SECRET', 'SESSION_SECRET')`,
     [true],
   );
 
@@ -1648,99 +1627,6 @@ export async function testLinkedInConnection(
   return testPlatformConnection('linkedin', actor, ipAddress);
 }
 
-export async function testGeminiConnection(
-  actor: { id: string; email: string },
-  overrideApiKey?: string,
-  ipAddress = '',
-): Promise<ServiceConnectionDiagnostic> {
-  const effectiveKey = overrideApiKey !== undefined ? overrideApiKey.trim() : getEffectiveGeminiApiKey();
-  const isTestingUnsaved = overrideApiKey !== undefined && overrideApiKey.trim().length > 0;
-  const now = new Date().toISOString();
-
-  if (!effectiveKey || effectiveKey === 'MY_GEMINI_API_KEY') {
-    const diag: ServiceConnectionDiagnostic = {
-      service: 'gemini',
-      label: 'Google Gemini AI Studio',
-      status: 'missing',
-      statusLabel: statusToLabel('missing'),
-      configSaved: false,
-      configValid: false,
-      serviceReachable: null,
-      accountConnected: null,
-      message: 'GEMINI_API_KEY is not configured yet.',
-      latencyMs: null,
-      checkedAt: now,
-      checkedBy: actor.email,
-      details: { model: GEMINI_MODEL_NAME },
-    };
-    if (!isTestingUnsaved) await saveServiceDiagnostic(diag);
-    return diag;
-  }
-
-  try {
-    const result = await pingGeminiConnection(effectiveKey);
-    const diag: ServiceConnectionDiagnostic = {
-      service: 'gemini',
-      label: 'Google Gemini AI Studio',
-      status: 'connected',
-      statusLabel: statusToLabel('connected'),
-      configSaved: !isTestingUnsaved || Boolean(getEffectiveGeminiApiKey()),
-      configValid: true,
-      serviceReachable: true,
-      accountConnected: null,
-      message: `Gemini reachable (${result.model}) in ${result.latencyMs}ms.`,
-      latencyMs: result.latencyMs,
-      checkedAt: now,
-      checkedBy: actor.email,
-      details: { model: result.model },
-    };
-    if (!isTestingUnsaved) {
-      await saveServiceDiagnostic(diag);
-    }
-    await recordAuditLog({
-      actorId: actor.id,
-      actorEmail: actor.email,
-      action: 'admin.test_gemini',
-      resourceType: 'service',
-      resourceId: 'gemini',
-      details: `Reachable (${result.model}, ${result.latencyMs}ms)`,
-      ipAddress,
-    });
-    return diag;
-  } catch (err) {
-    const rawErrMsg = err instanceof Error ? err.message : 'Gemini API test failed';
-    const errMsg = effectiveKey ? rawErrMsg.split(effectiveKey).join('[REDACTED]') : rawErrMsg;
-    const diag: ServiceConnectionDiagnostic = {
-      service: 'gemini',
-      label: 'Google Gemini AI Studio',
-      status: 'connection_failed',
-      statusLabel: statusToLabel('connection_failed'),
-      configSaved: !isTestingUnsaved || Boolean(getEffectiveGeminiApiKey()),
-      configValid: false,
-      serviceReachable: false,
-      accountConnected: null,
-      message: `Gemini API check failed: ${errMsg}`,
-      latencyMs: null,
-      checkedAt: now,
-      checkedBy: actor.email,
-      details: { model: GEMINI_MODEL_NAME },
-    };
-    if (!isTestingUnsaved) {
-      await saveServiceDiagnostic(diag);
-    }
-    await recordAuditLog({
-      actorId: actor.id,
-      actorEmail: actor.email,
-      action: 'admin.test_gemini_failed',
-      resourceType: 'service',
-      resourceId: 'gemini',
-      details: errMsg.slice(0, 200),
-      ipAddress,
-    });
-    return diag;
-  }
-}
-
 export async function testNewsPlusConnection(
   actor: { id: string; email: string },
   overrideBaseUrl?: string,
@@ -2001,23 +1887,6 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
     { appAudited: isTikTokAppAudited() },
   );
 
-  const geminiKey = getEffectiveGeminiApiKey();
-  const storedGemini = diagMap.get('gemini');
-  let geminiStatus: SettingHealthStatus = 'missing';
-  let geminiMessage = 'Add GEMINI_API_KEY to enable AI Content Studio.';
-  if (geminiKey) {
-    if (storedGemini?.service_reachable === 1 || storedGemini?.service_reachable === true) {
-      geminiStatus = 'connected';
-      geminiMessage = storedGemini.message;
-    } else if (storedGemini?.service_reachable === 0 || storedGemini?.service_reachable === false) {
-      geminiStatus = 'connection_failed';
-      geminiMessage = storedGemini.message;
-    } else {
-      geminiStatus = 'ready';
-      geminiMessage = 'API key saved. Run Test Connection to verify reachability.';
-    }
-  }
-
   const newsBase = getEffectiveNewsPlusBaseUrl();
   let newsValid = false;
   let newsErr = '';
@@ -2055,24 +1924,6 @@ export async function getAdminSettingsPayload(): Promise<AdminSettingsResponse> 
     instagramDiag,
     youtubeDiag,
     tiktokDiag,
-    {
-      service: 'gemini',
-      label: 'Google Gemini AI Studio',
-      status: geminiStatus,
-      statusLabel: statusToLabel(geminiStatus),
-      configSaved: Boolean(geminiKey),
-      configValid: Boolean(geminiKey),
-      serviceReachable:
-        storedGemini?.service_reachable === null || storedGemini?.service_reachable === undefined
-          ? null
-          : Boolean(storedGemini.service_reachable),
-      accountConnected: null,
-      message: geminiMessage,
-      latencyMs: storedGemini?.latency_ms ?? null,
-      checkedAt: storedGemini?.checked_at ?? null,
-      checkedBy: storedGemini?.checked_by ?? '',
-      details: { model: GEMINI_MODEL_NAME },
-    },
     {
       service: 'newsplus',
       label: 'News+ Editorial API',

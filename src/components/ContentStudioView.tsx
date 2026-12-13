@@ -9,7 +9,6 @@ import {
   Link2,
   Plus,
   Send,
-  Sparkles,
   Trash2,
   Wand2,
   X,
@@ -302,10 +301,10 @@ export function ContentStudioView({
 
   const handleAiGenerate = async () => {
     if (!aiTopic.trim()) {
-      setFeedback({ type: 'error', message: 'Enter a topic or brief for AI generation.' });
+      setFeedback({ type: 'error', message: 'Enter a topic or editorial brief.' });
       return;
     }
-    setBusy('Generating with Gemini...');
+    setBusy('Generating editorial draft...');
     setFeedback(null);
     try {
       if (aiMultiPlatforms.length > 0 && !selectedPost) {
@@ -346,7 +345,7 @@ export function ContentStudioView({
               articleUrl,
               accountId: acc?.id || null,
               distributionGroupId: groupId,
-              aiGenerated: true,
+              aiGenerated: false,
             }),
           });
           if (targetPlatform === platform) primaryPostId = created.post.id;
@@ -357,7 +356,7 @@ export function ContentStudioView({
         setAiMultiPlatforms([]);
         setFeedback({
           type: 'success',
-          message: `Created ${targets.length} platform-tailored AI drafts (${targets.map((p) => getPlatformSpec(p).shortLabel).join(', ')}).`,
+          message: `Created ${targets.length} platform-tailored editorial drafts (${targets.map((p) => getPlatformSpec(p).shortLabel).join(', ')}).`,
         });
       } else {
         const res = await apiFetch<{ title?: string; content: string; hashtags: string[] }>(
@@ -378,15 +377,15 @@ export function ContentStudioView({
         }
         setContent(res.content);
         setHashtags(res.hashtags);
-        setAiGenerated(true);
+        setAiGenerated(false);
         setShowAiBrief(false);
         setFeedback({
           type: 'success',
-          message: `AI draft generated for ${getPlatformSpec(platform).label}. Review carefully before publishing.`,
+          message: `Editorial draft generated for ${getPlatformSpec(platform).label}. Review carefully before publishing.`,
         });
       }
     } catch (err) {
-      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'AI error' });
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Draft generation error' });
     } finally {
       setBusy(null);
     }
@@ -394,10 +393,10 @@ export function ContentStudioView({
 
   const handleAiTransform = async (mode: 'rewrite' | 'shorten' | 'improve' | 'hashtags') => {
     if (!content.trim()) {
-      setFeedback({ type: 'error', message: 'Write or paste post text before using AI tools.' });
+      setFeedback({ type: 'error', message: 'Write or paste post text before using formatting tools.' });
       return;
     }
-    setBusy(`Running AI ${mode}...`);
+    setBusy('Formatting editorial copy...');
     setFeedback(null);
     try {
       const res = await apiFetch<{ content: string; hashtags: string[] }>('/api/ai/transform', {
@@ -410,10 +409,10 @@ export function ContentStudioView({
       if (res.hashtags.length > 0) {
         setHashtags((prev) => Array.from(new Set([...prev, ...res.hashtags])));
       }
-      setAiGenerated(true);
-      setFeedback({ type: 'success', message: `AI ${mode} applied.` });
+      setAiGenerated(false);
+      setFeedback({ type: 'success', message: `Editorial ${mode} applied.` });
     } catch (err) {
-      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'AI transform failed' });
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Formatting transform failed' });
     } finally {
       setBusy(null);
     }
@@ -743,8 +742,8 @@ export function ContentStudioView({
               onClick={() => setShowAiBrief((v) => !v)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              AI Generator
+              <Wand2 className="w-3.5 h-3.5" />
+              Editorial Brief
             </button>
           )}
         </div>
@@ -861,7 +860,7 @@ export function ContentStudioView({
             )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <select
-                aria-label="AI Tone"
+                aria-label="Editorial Tone"
                 value={aiTone}
                 onChange={(e) => setAiTone(e.target.value)}
                 className="px-2.5 py-1.5 text-xs bg-[#111827] border border-white/10 rounded-md text-slate-200"
@@ -1409,9 +1408,7 @@ export function ContentStudioView({
 
           {mustApproveBeforePublish && !isApproved && (
             <div className="mt-4 p-3 rounded-lg bg-amber-950/30 border border-amber-500/25 text-xs text-amber-300">
-              {aiGenerated
-                ? 'Approval policy active: AI-generated content requires Admin approval before publishing or scheduling.'
-                : 'Approval policy active: Admin approval is required before publication.'}
+              Approval policy active: Admin approval is required before publication.
             </div>
           )}
 

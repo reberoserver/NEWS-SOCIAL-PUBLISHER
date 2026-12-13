@@ -9,8 +9,13 @@ import {
   getEffectiveSessionSecret,
 } from './runtimeConfig.ts';
 
+import type { RateLimiterStatsSnapshot } from '../shared/types.ts';
+
+export const MAX_RATE_BUCKETS = 2000;
+
 const globalSec = globalThis as typeof globalThis & {
   __rateBuckets?: Map<string, { count: number; resetAt: number }>;
+  __rateStats?: { expiredPruned: number; evictions: number };
 };
 
 export function getSessionSecret(): string {
@@ -92,6 +97,23 @@ export function isAllowedRequestOrigin(req: Request): boolean {
   return false;
 }
 
+export function pruneRateLimitBuckets(now = Date.now()): void {
+  const buckets = (globalSec.__rateBuckets ??= new Map());
+  const stats = (globalSec.__rateStats ??= { expiredPruned: 0, evictions: 0 });
+  for (const [k, v] of buckets.entries()) {
+    if (v.resetAt <= now) {
+      buckets.delete(k);
+      stats.expiredPruned += 1;
+    }
+  }
+  while (buckets.size >= MAX_RATE_BUCKETS) {
+    const oldestKey = buckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    buckets.delete(oldestKey);
+    stats.evictions += 1;
+  }
+}
+
 export function checkRateLimit(
   bucketKey: string,
   maxRequests: number,
@@ -99,13 +121,14 @@ export function checkRateLimit(
 ): { allowed: boolean; retryAfterSec: number } {
   const buckets = (globalSec.__rateBuckets ??= new Map());
   const now = Date.now();
-  if (buckets.size > 5000) {
-    for (const [k, v] of buckets.entries()) {
-      if (v.resetAt <= now) buckets.delete(k);
-    }
-  }
   const current = buckets.get(bucketKey);
   if (!current || current.resetAt <= now) {
+    if (current) {
+      buckets.delete(bucketKey);
+    }
+    if (buckets.size >= MAX_RATE_BUCKETS) {
+      pruneRateLimitBuckets(now);
+    }
     buckets.set(bucketKey, { count: 1, resetAt: now + windowMs });
     return { allowed: true, retryAfterSec: 0 };
   }
@@ -116,7 +139,27 @@ export function checkRateLimit(
     };
   }
   current.count += 1;
+  buckets.delete(bucketKey);
+  buckets.set(bucketKey, current);
   return { allowed: true, retryAfterSec: 0 };
+}
+
+export function getRateLimiterStats(): RateLimiterStatsSnapshot {
+  const buckets = (globalSec.__rateBuckets ??= new Map());
+  const stats = (globalSec.__rateStats ??= { expiredPruned: 0, evictions: 0 });
+  const now = Date.now();
+  for (const [k, v] of buckets.entries()) {
+    if (v.resetAt <= now) {
+      buckets.delete(k);
+      stats.expiredPruned += 1;
+    }
+  }
+  return {
+    activeBuckets: buckets.size,
+    maxBuckets: MAX_RATE_BUCKETS,
+    expiredPruned: stats.expiredPruned,
+    evictions: stats.evictions,
+  };
 }
 
 function isPrivateOrLoopbackIp(hostname: string): boolean {

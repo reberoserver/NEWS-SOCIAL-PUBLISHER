@@ -1,85 +1,154 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { getPlatformSpec } from '../shared/platforms.ts';
+import type { EditorialCategory, SocialPlatform } from '../shared/types.ts';
+import {
+  EDITORIAL_CATEGORY_LABELS,
+  classifyEditorialCategory,
+  classifyRwandaRelevance,
+} from './editorial.ts';
 import { normalizeHashtags } from './rules.ts';
-import type { SocialPlatform } from '../shared/types.ts';
-import { getEffectiveGeminiApiKey } from './runtimeConfig.ts';
 
-export const GEMINI_MODEL_NAME = 'gemini-4-hydrogen';
+const TOPIC_STOPWORDS = new Set([
+  'about', 'after', 'again', 'against', 'all', 'also', 'amid', 'among', 'and', 'another', 'are',
+  'around', 'because', 'been', 'before', 'being', 'between', 'both', 'brief', 'could', 'daily',
+  'during', 'each', 'first', 'from', 'full', 'have', 'here', 'into', 'just', 'like', 'make',
+  'many', 'more', 'most', 'much', 'must', 'news', 'next', 'only', 'other', 'our', 'over', 'people',
+  'read', 'report', 'reported', 'said', 'says', 'should', 'some', 'story', 'such', 'than', 'that',
+  'their', 'them', 'then', 'there', 'these', 'they', 'this', 'those', 'through', 'today', 'under',
+  'update', 'using', 'very', 'want', 'were', 'what', 'when', 'where', 'which', 'while', 'will',
+  'with', 'would', 'your',
+]);
 
-function getAiClient(overrideApiKey?: string): GoogleGenAI {
-  const apiKey = (overrideApiKey !== undefined ? overrideApiKey : getEffectiveGeminiApiKey()).trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Add your Gemini API key in Admin Settings or Secrets to use AI Content Studio.',
-    );
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      timeout: 15000,
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
+const CATEGORY_HASHTAGS: Record<EditorialCategory, string[]> = {
+  sports: ['Sports', 'AfricaSports'],
+  entertainment: ['Entertainment', 'Culture'],
+  politics: ['Politics', 'Governance'],
+  business_tech: ['Business', 'Innovation'],
+  other: ['NewsPlus', 'Headlines'],
+};
+
+const TONE_LEAD_IN: Record<string, Record<SocialPlatform, string>> = {
+  executive: {
+    linkedin: 'Executive Brief:',
+    facebook: 'Key Briefing:',
+    instagram: 'Executive Snapshot',
+    youtube: 'Executive News Brief',
+    tiktok: 'Briefing',
+  },
+  breaking: {
+    linkedin: 'Developing Dispatch:',
+    facebook: 'Breaking Update:',
+    instagram: 'Developing Update',
+    youtube: 'Breaking Report',
+    tiktok: 'Breaking',
+  },
+  analytical: {
+    linkedin: 'Editorial Analysis:',
+    facebook: 'Closer Look:',
+    instagram: 'Editorial Insight',
+    youtube: 'Analytical Report',
+    tiktok: 'Explainer',
+  },
+  editorial: {
+    linkedin: '',
+    facebook: '',
+    instagram: '',
+    youtube: '',
+    tiktok: '',
+  },
+};
+
+function resolveToneKey(rawTone?: string): keyof typeof TONE_LEAD_IN {
+  const t = (rawTone || '').toLowerCase();
+  if (t.includes('break')) return 'breaking';
+  if (t.includes('exec') || t.includes('policy')) return 'executive';
+  if (t.includes('analy') || t.includes('thought')) return 'analytical';
+  return 'editorial';
+}
+
+function cleanText(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+function splitSentences(text: string): string[] {
+  return text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function extractDeterministicHashtags(params: {
+  title?: string;
+  content?: string;
+  category?: string;
+  region?: string;
+  maxTags?: number;
+}): string[] {
+  const maxTags = Math.min(Math.max(params.maxTags ?? 5, 1), 8);
+  const editorialCat = classifyEditorialCategory({
+    title: params.title,
+    summary: params.content,
+    category: params.category,
   });
-}
-
-function getPlatformPromptGuidelines(platform: SocialPlatform): string {
-  switch (platform) {
-    case 'linkedin':
-      return 'LinkedIn: structured newsroom post (550–1,350 chars) containing: (1) an engaging, factual headline; (2) a concise fact-based summary with clear source attribution; (3) important background context; (4) a brief "Why it matters" takeaway; (5) 3–6 relevant hashtags (never more than 6); and (6) the canonical News+ URL. Distinguish allegations or opinions from verified facts, never fabricate quotes or claims, and never label older stories as Breaking News.';
-    case 'facebook':
-      return 'Facebook Page: conversational newsroom summary (200–650 chars) inviting thoughtful discussion, 2–4 hashtags, include the article URL cleanly.';
-    case 'instagram':
-      return 'Instagram Feed/Reels: punchy visual-first storytelling caption (250–900 chars), line-broken takeaways, DO NOT paste raw ugly URLs inside body (mention "Full story on News+"), 6–10 relevant hashtags.';
-    case 'youtube':
-      return 'YouTube Video/Shorts: catchy factual Video Title (<= 90 chars), informative video description (300–1,200 chars) with key points, News+ URL reference, and 4–6 hashtags.';
-    case 'tiktok':
-      return 'TikTok Short Video/Photo Carousel: high-retention spoken/visual hook in first sentence, short punchy caption under 350 chars, 4–6 discovery hashtags, video title under 80 chars.';
-  }
-}
-
-export async function pingGeminiConnection(overrideApiKey?: string): Promise<{
-  model: string;
-  reply: string;
-  latencyMs: number;
-}> {
-  const ai = getAiClient(overrideApiKey);
-  const start = Date.now();
-  const timeoutMs = 12000;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const response = await Promise.race([
-    ai.models.generateContent({
-      model: GEMINI_MODEL_NAME,
-      contents: 'Reply with OK',
-      config: {
-        systemInstruction: 'Reply with exactly OK.',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    }),
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        reject(new Error(`Gemini API request timed out after ${timeoutMs / 1000}s.`));
-      }, timeoutMs);
-    }),
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
+  const rwanda = classifyRwandaRelevance({
+    title: params.title,
+    summary: params.content,
+    category: params.category,
+    region: params.region,
   });
 
-  const latencyMs = Date.now() - start;
-  const reply = (response.text ?? '').trim();
-  if (!reply) {
-    throw new Error('Gemini API responded without text content.');
+  const tags: string[] = ['NewsPlus'];
+  if (rwanda.isRwanda) {
+    tags.push('Rwanda', 'Kigali');
   }
-  return {
-    model: GEMINI_MODEL_NAME,
-    reply,
-    latencyMs,
-  };
+  for (const catTag of CATEGORY_HASHTAGS[editorialCat]) {
+    tags.push(catTag);
+  }
+
+  // Extract capitalized keywords or long topic words deterministically
+  const sourceText = `${params.title || ''} ${params.content || ''}`;
+  const words = sourceText
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 4 && !TOPIC_STOPWORDS.has(w.toLowerCase()));
+
+  for (const word of words) {
+    if (normalizeHashtags(tags).length >= maxTags) break;
+    const formatted = word.charAt(0).toUpperCase() + word.slice(1);
+    tags.push(formatted);
+  }
+
+  return normalizeHashtags(tags).slice(0, maxTags);
 }
 
-export async function generatePlatformDraftFromArticle(input: {
+function buildWhyItMatters(category: EditorialCategory, isRwanda: boolean): string {
+  if (category === 'sports') {
+    return isRwanda
+      ? 'Why it matters: Highlights competitive momentum, fan engagement, and talent development across Rwandan sports.'
+      : 'Why it matters: Major fixtures and tournament milestones continue to draw strong regional interest.';
+  }
+  if (category === 'entertainment') {
+    return isRwanda
+      ? 'Why it matters: Spotlights Rwanda’s expanding creative sector, artists, and cultural events.'
+      : 'Why it matters: Reflects leading developments across regional and global arts and culture.';
+  }
+  if (category === 'politics') {
+    return isRwanda
+      ? 'Why it matters: Tracks policy execution, public institutions, and regional diplomacy involving Rwanda.'
+      : 'Why it matters: Policy decisions and diplomatic talks directly shape regional governance and stability.';
+  }
+  if (category === 'business_tech') {
+    return isRwanda
+      ? 'Why it matters: Signals investment, digital innovation, and private-sector growth across Rwanda.'
+      : 'Why it matters: Market and technology shifts carry direct implications for founders, trade, and capital.';
+  }
+  return isRwanda
+    ? 'Why it matters: Verified public-interest reporting from across Rwanda.'
+    : 'Why it matters: Concise reporting curated by the News+ editorial desk.';
+}
+
+export async function generatePlatformDraftFromArticle(params: {
   platform: SocialPlatform;
   title: string;
   summary: string;
@@ -90,82 +159,108 @@ export async function generatePlatformDraftFromArticle(input: {
   publishedAt?: string | null;
   tone?: string;
 }): Promise<{ title: string; content: string; hashtags: string[] }> {
-  const ai = getAiClient();
-  const spec = getPlatformSpec(input.platform);
-  const maxTags = input.platform === 'linkedin' ? Math.min(spec.maxHashtags, 6) : spec.maxHashtags;
-  const prompt = [
-    `Write a native ${spec.label} post for Julius Musoni / News+ based on this news article.`,
-    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
-    `Tone: ${input.tone || 'editorial newsroom insight'}.`,
-    `Headline: ${input.title}`,
-    `Summary: ${input.summary || 'No summary provided.'}`,
-    `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
-    input.publishedAt ? `Published At: ${input.publishedAt}` : '',
-    `Canonical News+ Link: ${input.articleUrl}`,
-    `Max caption length: ${spec.maxCaptionLength} chars. Max title length: ${spec.maxTitleLength} chars. Max hashtags: ${maxTags}.`,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are a senior multi-platform newsroom editor for News+ (Rebero Incorporated Tech Ltd). Write factual, well-attributed social copy with context and clear why-it-matters insight. Never invent quotes, fabricate claims, exaggerate unverified allegations as proven facts, or present older stories as breaking news.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: {
-            type: Type.STRING,
-            description: 'Short headline or video title suitable for this platform.',
-          },
-          content: {
-            type: Type.STRING,
-            description: 'Platform-formatted post body / caption.',
-          },
-          hashtags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '3 to 6 relevant hashtags without spaces.',
-          },
-        },
-        required: ['title', 'content', 'hashtags'],
-      },
-    },
+  const spec = getPlatformSpec(params.platform);
+  const title = cleanText(params.title || 'News+ Update');
+  const summary = cleanText(params.summary || '');
+  const publisher = cleanText(params.publisherName || 'News+');
+  const toneKey = resolveToneKey(params.tone);
+  const lead = TONE_LEAD_IN[toneKey][params.platform];
+  const editorialCat = classifyEditorialCategory({
+    title,
+    summary,
+    category: params.category,
+  });
+  const rwanda = classifyRwandaRelevance({
+    title,
+    summary,
+    category: params.category,
+    region: params.region,
+    publisherName: publisher,
+    articleUrl: params.articleUrl,
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    title?: string;
-    content?: string;
-    hashtags?: string[];
-  };
-  if (!parsed.content) {
-    throw new Error(`Gemini returned an empty ${spec.label} draft.`);
+  const hashtags = extractDeterministicHashtags({
+    title,
+    content: summary,
+    category: params.category,
+    region: params.region,
+    maxTags: params.platform === 'instagram' ? 7 : 5,
+  });
+
+  const dateLabel = params.publishedAt
+    ? new Date(params.publishedAt).toISOString().slice(0, 10)
+    : '';
+  const headlineLine = lead ? `${lead} ${title}` : title;
+  const trimmedTitle = headlineLine.slice(0, spec.maxTitleLength);
+
+  if (params.platform === 'instagram') {
+    const bodyParts = [
+      headlineLine,
+      summary || `Verified coverage reported by ${publisher}.`,
+      `Reported via ${publisher}. Full coverage on News+ (newsplus.ink).`,
+    ];
+    return {
+      title: trimmedTitle,
+      content: bodyParts.filter(Boolean).join('\n\n').slice(0, spec.maxCaptionLength),
+      hashtags,
+    };
   }
+
+  if (params.platform === 'tiktok') {
+    const hook = summary ? `${headlineLine}\n\n${summary}` : headlineLine;
+    return {
+      title: trimmedTitle,
+      content: `${hook}\n\nFollow for verified updates from News+.`.slice(0, spec.maxCaptionLength),
+      hashtags,
+    };
+  }
+
+  if (params.platform === 'youtube') {
+    const parts = [
+      headlineLine,
+      summary || `Verified report via ${publisher}.`,
+      params.articleUrl ? `Read full story on News+: ${params.articleUrl}` : '',
+    ].filter(Boolean);
+    return {
+      title: trimmedTitle,
+      content: parts.join('\n\n').slice(0, spec.maxCaptionLength),
+      hashtags,
+    };
+  }
+
+  if (params.platform === 'facebook') {
+    const parts = [
+      headlineLine,
+      summary || `Latest coverage from ${publisher}.`,
+      params.articleUrl ? `Read full coverage on News+: ${params.articleUrl}` : '',
+    ].filter(Boolean);
+    return {
+      title: trimmedTitle,
+      content: parts.join('\n\n').slice(0, spec.maxCaptionLength),
+      hashtags,
+    };
+  }
+
+  // LinkedIn editorial format: clear headline, factual summary, source attribution, context, canonical URL
+  const catLabel = EDITORIAL_CATEGORY_LABELS[editorialCat];
+  const attributionLine = `Source context: Reported by ${publisher}${dateLabel ? ` (${dateLabel})` : ''} · ${catLabel}${rwanda.isRwanda ? ' · Rwanda' : params.region ? ` · ${params.region}` : ''}.`;
+  const whyLine = buildWhyItMatters(editorialCat, rwanda.isRwanda);
+  const parts = [
+    headlineLine,
+    summary || `Verified coverage from ${publisher} now available on News+.`,
+    attributionLine,
+    whyLine,
+    params.articleUrl ? `Read the full report on News+: ${params.articleUrl}` : '',
+  ].filter(Boolean);
+
   return {
-    title: (parsed.title || input.title).trim().slice(0, spec.maxTitleLength),
-    content: parsed.content.trim(),
-    hashtags: normalizeHashtags(Array.isArray(parsed.hashtags) ? parsed.hashtags : []).slice(0, maxTags),
+    title: trimmedTitle,
+    content: parts.join('\n\n').slice(0, spec.maxCaptionLength),
+    hashtags,
   };
 }
 
-export async function generateLinkedInDraftFromArticle(input: {
-  title: string;
-  summary: string;
-  articleUrl: string;
-  category?: string;
-  region?: string;
-  publisherName?: string;
-  publishedAt?: string | null;
-  tone?: string;
-}): Promise<{ title: string; content: string; hashtags: string[] }> {
-  const res = await generatePlatformDraftFromArticle({ ...input, platform: 'linkedin' });
-  return { title: res.title, content: res.content, hashtags: res.hashtags };
-}
-
-export async function generateMultiPlatformArticleDrafts(input: {
+export async function generateMultiPlatformArticleDrafts(params: {
   platforms: SocialPlatform[];
   title: string;
   summary: string;
@@ -176,194 +271,130 @@ export async function generateMultiPlatformArticleDrafts(input: {
   publishedAt?: string | null;
   tone?: string;
 }): Promise<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> {
-  const ai = getAiClient();
-  const uniquePlatforms = Array.from(new Set(input.platforms));
-  const platformRules = uniquePlatforms
-    .map((p) => `- ${p}: ${getPlatformPromptGuidelines(p)}`)
-    .join('\n');
-
-  const prompt = [
-    `Adapt this News+ story into distinct, native social posts for the following target platforms: ${uniquePlatforms.join(', ')}.`,
-    `Tone: ${input.tone || 'editorial newsroom insight'}.`,
-    `Headline: ${input.title}`,
-    `Summary: ${input.summary || 'No summary provided.'}`,
-    `Category: ${input.category || 'News'} | Region: ${input.region || 'Global'} | Source: ${input.publisherName || 'News+'}`,
-    input.publishedAt ? `Published At: ${input.publishedAt}` : '',
-    `Canonical News+ Link: ${input.articleUrl}`,
-    `Per-Platform Formatting Rules:`,
-    platformRules,
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are an editorial newsroom distribution director for News+ (Rebero Incorporated Tech Ltd). Tailor tone, attribution, context, why-it-matters takeaway, length, and link placement specifically for each social platform. Never invent facts or quotes.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          drafts: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                platform: { type: Type.STRING },
-                title: { type: Type.STRING },
-                content: { type: Type.STRING },
-                hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-              required: ['platform', 'title', 'content', 'hashtags'],
-            },
-          },
-        },
-        required: ['drafts'],
-      },
-    },
-  });
-
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    drafts?: Array<{
-      platform?: string;
-      title?: string;
-      content?: string;
-      hashtags?: string[];
-    }>;
-  };
-
-  const out = {} as Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>;
-  for (const item of parsed.drafts || []) {
-    const p = item.platform as SocialPlatform;
-    if (uniquePlatforms.includes(p) && item.content) {
-      const spec = getPlatformSpec(p);
-      out[p] = {
-        title: (item.title || input.title).trim().slice(0, spec.maxTitleLength),
-        content: item.content.trim(),
-        hashtags: normalizeHashtags(Array.isArray(item.hashtags) ? item.hashtags : []).slice(0, spec.maxHashtags),
-      };
-    }
+  const result = {} as Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>;
+  for (const platform of params.platforms) {
+    result[platform] = await generatePlatformDraftFromArticle({
+      platform,
+      title: params.title,
+      summary: params.summary,
+      articleUrl: params.articleUrl,
+      category: params.category,
+      region: params.region,
+      publisherName: params.publisherName,
+      publishedAt: params.publishedAt,
+      tone: params.tone,
+    });
   }
-
-  for (const p of uniquePlatforms) {
-    if (!out[p]) {
-      out[p] = await generatePlatformDraftFromArticle({ ...input, platform: p });
-    }
-  }
-  return out;
+  return result;
 }
 
-export async function generatePlatformTopicPost(input: {
+export async function generatePlatformTopicPost(params: {
   topic: string;
   platform: SocialPlatform;
   tone?: string;
   audience?: string;
   includeUrl?: string;
 }): Promise<{ title: string; content: string; hashtags: string[] }> {
-  const ai = getAiClient();
-  const spec = getPlatformSpec(input.platform);
-  const prompt = [
-    `Create a ${spec.label} post on the following topic:`,
-    `Platform Guidelines: ${getPlatformPromptGuidelines(input.platform)}`,
-    `Topic / Brief: ${input.topic}`,
-    `Tone: ${input.tone || 'Executive & analytical'}`,
-    `Target Audience: ${input.audience || 'Media leaders, founders, and East African professionals'}`,
-    input.includeUrl ? `Reference Link: ${input.includeUrl}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const spec = getPlatformSpec(params.platform);
+  const topic = cleanText(params.topic);
+  const sentences = splitSentences(topic);
+  const headline =
+    sentences[0] && sentences[0].length <= 120
+      ? sentences[0]
+      : topic.slice(0, 110).trim();
+  const body =
+    sentences.length > 1
+      ? sentences.slice(1).join(' ')
+      : topic;
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: prompt,
-    config: {
-      systemInstruction: `You are a senior ${spec.label} editorial strategist for Rebero Incorporated Tech Ltd. Produce authentic, high-signal copy under ${spec.maxCaptionLength} characters.`,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          content: { type: Type.STRING },
-          hashtags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-        },
-        required: ['title', 'content', 'hashtags'],
-      },
-    },
+  const audienceNote = params.audience?.trim()
+    ? `Key perspective for ${params.audience.trim()}.`
+    : '';
+
+  const draft = await generatePlatformDraftFromArticle({
+    platform: params.platform,
+    title: headline,
+    summary: [body, audienceNote].filter(Boolean).join(' '),
+    articleUrl: params.includeUrl || '',
+    publisherName: 'News+',
+    tone: params.tone || 'editorial',
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    title?: string;
-    content?: string;
-    hashtags?: string[];
-  };
-  if (!parsed.content) {
-    throw new Error('Gemini returned an empty post.');
-  }
   return {
-    title: (parsed.title || input.topic.slice(0, spec.maxTitleLength)).trim(),
-    content: parsed.content.trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
+    title: draft.title.slice(0, spec.maxTitleLength),
+    content: draft.content.slice(0, spec.maxCaptionLength),
+    hashtags: draft.hashtags,
   };
 }
 
-export async function generateTopicLinkedInPost(input: {
-  topic: string;
-  tone?: string;
-  audience?: string;
-  includeUrl?: string;
-}): Promise<{ content: string; hashtags: string[] }> {
-  const res = await generatePlatformTopicPost({ ...input, platform: 'linkedin' });
-  return { content: res.content, hashtags: res.hashtags };
-}
-
-export async function transformPostContent(input: {
+export async function transformPostContent(params: {
   content: string;
   mode: 'rewrite' | 'shorten' | 'improve' | 'hashtags';
-  tone?: string;
   platform?: SocialPlatform;
+  tone?: string;
 }): Promise<{ content: string; hashtags: string[] }> {
-  const ai = getAiClient();
-  const platform = input.platform || 'linkedin';
+  const platform: SocialPlatform = params.platform ?? 'linkedin';
   const spec = getPlatformSpec(platform);
-  const instructionMap: Record<typeof input.mode, string> = {
-    rewrite: `Rewrite this ${spec.label} post with fresh phrasing tailored to ${spec.label} while preserving all facts and URLs. Tone: ${input.tone || 'editorial'}.`,
-    shorten: `Condense this ${spec.label} post cleanly (well within ${Math.min(650, spec.maxCaptionLength)} chars) while keeping the core insight and any URLs intact.`,
-    improve: `Improve clarity, opening hook strength, and ${spec.label} readability without inventing facts.`,
-    hashtags: `Keep the post text unchanged and generate ${spec.recommendedHashtags} high-signal, relevant ${spec.label} hashtags.`,
-  };
-
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL_NAME,
-    contents: `${instructionMap[input.mode]}\n\nPlatform Rules: ${getPlatformPromptGuidelines(platform)}\n\nOriginal Post:\n${input.content}`,
-    config: {
-      systemInstruction:
-        `You are a precise ${spec.label} copy editor. Preserve all URLs and factual claims. Return valid JSON only.`,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          content: { type: Type.STRING },
-          hashtags: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-        },
-        required: ['content', 'hashtags'],
-      },
-    },
+  const original = params.content.trim();
+  const hashtags = extractDeterministicHashtags({
+    content: original,
+    maxTags: spec.recommendedHashtags || 5,
   });
 
-  const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-    content?: string;
-    hashtags?: string[];
-  };
+  if (params.mode === 'hashtags') {
+    return { content: original, hashtags };
+  }
+
+  // Extract any canonical URL to preserve link fidelity
+  const urlMatch = original.match(/https?:\/\/\S+/i);
+  const preservedUrl = urlMatch ? urlMatch[0] : '';
+  const bodyWithoutUrl = preservedUrl
+    ? original.replace(preservedUrl, '').replace(/\s+\n/g, '\n').trim()
+    : original;
+
+  const lines = bodyWithoutUrl
+    .split(/\n+/)
+    .map((l) => cleanText(l))
+    .filter(Boolean);
+  const sentences = splitSentences(lines.join(' '));
+
+  let transformed = bodyWithoutUrl;
+
+  if (params.mode === 'shorten') {
+    const conciseSentences = sentences.slice(0, 2).join(' ');
+    const targetMax = Math.min(spec.maxCaptionLength - 60, 420);
+    transformed = conciseSentences.slice(0, targetMax).trim();
+    if (preservedUrl && platform !== 'instagram') {
+      transformed = `${transformed}\n\nRead more: ${preservedUrl}`;
+    }
+  } else if (params.mode === 'rewrite') {
+    const toneKey = resolveToneKey(params.tone);
+    const lead = TONE_LEAD_IN[toneKey][platform] || 'News+ Update:';
+    const headline = lines[0] || sentences[0] || '';
+    const detail = lines.slice(1).join('\n\n') || sentences.slice(1).join(' ');
+    const cleanedHeadline = headline.replace(/^(Executive Brief:|Key Briefing:|Developing Dispatch:|Breaking Update:|Editorial Analysis:|News\+ Update:)\s*/i, '');
+    const parts = [
+      lead ? `${lead} ${cleanedHeadline}` : cleanedHeadline,
+      detail,
+      preservedUrl && platform !== 'instagram' ? `Full coverage: ${preservedUrl}` : '',
+    ].filter(Boolean);
+    transformed = parts.join('\n\n');
+  } else {
+    // 'improve': normalize spacing, strip redundant whitespace, preserve structure & canonical attribution
+    const dedupedLines: string[] = [];
+    for (const line of lines) {
+      if (!dedupedLines.some((prev) => prev.toLowerCase() === line.toLowerCase())) {
+        dedupedLines.push(line);
+      }
+    }
+    transformed = dedupedLines.join('\n\n');
+    if (preservedUrl && platform !== 'instagram' && !transformed.includes(preservedUrl)) {
+      transformed = `${transformed}\n\nRead full coverage on News+: ${preservedUrl}`;
+    }
+  }
+
   return {
-    content: (parsed.content || input.content).trim(),
-    hashtags: Array.isArray(parsed.hashtags) ? parsed.hashtags : [],
+    content: transformed.slice(0, spec.maxCaptionLength),
+    hashtags,
   };
 }

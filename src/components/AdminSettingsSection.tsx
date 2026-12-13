@@ -9,12 +9,12 @@ import {
   KeyRound,
   Linkedin,
   Lock,
+  Newspaper,
   Pencil,
   RefreshCw,
   RotateCcw,
   Save,
   Server,
-  Sparkles,
   UserCog,
   X,
   XCircle,
@@ -84,9 +84,9 @@ const GROUP_META: Array<{
   },
   {
     id: 'services',
-    title: 'AI & News+ Service Integrations',
-    subtitle: 'Server-side Gemini editorial AI key and News+ article sync API endpoint.',
-    icon: Sparkles,
+    title: 'News+ & External Service Integrations',
+    subtitle: 'News+ article sync endpoint configuration and live connectivity diagnostics.',
+    icon: Newspaper,
   },
   {
     id: 'admin_access',
@@ -165,7 +165,6 @@ const SAFE_BATCH_KEYS = new Set<AdminSettingKey>([
   'GOOGLE_CLIENT_SECRET',
   'TIKTOK_CLIENT_KEY',
   'TIKTOK_CLIENT_SECRET',
-  'GEMINI_API_KEY',
   'NEWSPLUS_API_BASE',
   'ADMIN_EMAIL',
 ]);
@@ -891,25 +890,6 @@ export function AdminSettingsSection({ onSettingsChanged }: AdminSettingsSection
                                 >
                                   <KeyRound className="w-3.5 h-3.5" />
                                   Generate &amp; Rotate
-                                </button>
-                              )}
-
-                              {item.key === 'GEMINI_API_KEY' && (
-                                <button
-                                  type="button"
-                                  disabled={testingService === 'gemini'}
-                                  onClick={() =>
-                                    void handleTestService(
-                                      'gemini',
-                                      draft.trim() ? { apiKey: draft.trim() } : undefined,
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-300 bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/25 rounded-md cursor-pointer disabled:opacity-50"
-                                >
-                                  <RefreshCw
-                                    className={`w-3.5 h-3.5 ${testingService === 'gemini' ? 'animate-spin' : ''}`}
-                                  />
-                                  {draft.trim() ? 'Test Entered Key' : 'Test Saved Key'}
                                 </button>
                               )}
 

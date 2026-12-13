@@ -132,6 +132,7 @@ test('migrations 001, 002 & 003 apply idempotently with expected tables and inde
       '007_auto_scheduler.sql',
       '008_hourly_default_schedule.sql',
       '009_autonomous_20min_newsroom.sql',
+      '010_phase2_housekeeping_and_optimization.sql',
     ],
   );
 
@@ -1490,7 +1491,7 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
 
     // 5. Save real Admin Settings & verify encryption at rest + masking in API response
     const liSecretPlain = 'li-client-secret-top-secret-98765';
-    const geminiKeyPlain = 'AIzaSyFakeTestGeminiSecretKeyValue12345';
+    const fbSecretPlain = 'fb-app-secret-top-secret-54321';
 
     assert.equal(
       (
@@ -1534,19 +1535,31 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     );
     assert.equal(
       (
-        await httpCall('/api/admin/settings/GEMINI_API_KEY', {
+        await httpCall('/api/admin/settings/FACEBOOK_APP_SECRET', {
           method: 'PUT',
           cookie: adminCookie,
-          body: { value: geminiKeyPlain },
+          body: { value: fbSecretPlain },
         })
       ).status,
       200,
+    );
+    // Removed GEMINI_API_KEY must be rejected cleanly
+    assert.equal(
+      (
+        await httpCall('/api/admin/settings/GEMINI_API_KEY', {
+          method: 'PUT',
+          cookie: adminCookie,
+          body: { value: 'AIzaSyRemoved' },
+        })
+      ).status,
+      400,
     );
 
     const settingsResp = await httpCall('/api/admin/settings', { cookie: adminCookie });
     assert.equal(settingsResp.status, 200);
     assert.equal(settingsResp.text.includes(liSecretPlain), false);
-    assert.equal(settingsResp.text.includes(geminiKeyPlain), false);
+    assert.equal(settingsResp.text.includes(fbSecretPlain), false);
+    assert.equal(settingsResp.text.includes('GEMINI_API_KEY'), false);
 
     // Verify encrypted DB values at rest
     const dbLiSecret = await db.get<{ value: string; is_secret: number }>(
@@ -1568,7 +1581,7 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     const verItem = settingsArray.find((s) => s['key'] === 'LINKEDIN_API_VERSION');
     assert.equal(verItem?.['value'], '202604');
     assert.equal(verItem?.['source'], 'admin');
-    assert.equal(decryptSecret((await (await getDb()).get<{ value: string }>(`SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`))!.value), geminiKeyPlain);
+    assert.equal(decryptSecret((await (await getDb()).get<{ value: string }>(`SELECT value FROM system_settings WHERE key = 'FACEBOOK_APP_SECRET'`))!.value), fbSecretPlain);
 
     // 7. KEK-wrapped TOKEN_ENCRYPTION_KEY & safe atomic DEK rotation
     const preRotAcc = await (await getDb()).get<{
@@ -1601,8 +1614,8 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     await getDb();
     await hydrateRuntimeConfigCache();
     const dbAfterRot = await getDb();
-    const reEncryptedGem = await dbAfterRot.get<{ value: string }>(
-      `SELECT value FROM system_settings WHERE key = 'GEMINI_API_KEY'`,
+    const reEncryptedFb = await dbAfterRot.get<{ value: string }>(
+      `SELECT value FROM system_settings WHERE key = 'FACEBOOK_APP_SECRET'`,
     );
     const reEncryptedLi = await dbAfterRot.get<{ value: string }>(
       `SELECT value FROM system_settings WHERE key = 'LINKEDIN_CLIENT_SECRET'`,
@@ -1611,7 +1624,7 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
       encrypted_access_token: string;
       encrypted_refresh_token: string;
     }>(`SELECT encrypted_access_token, encrypted_refresh_token FROM social_accounts WHERE platform = 'linkedin' LIMIT 1`);
-    assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
+    assert.equal(decryptSecret(reEncryptedFb!.value), fbSecretPlain);
     assert.equal(decryptSecret(reEncryptedLi!.value), liSecretPlain);
     assert.equal(decryptSecret(reEncryptedAcc!.encrypted_access_token), expectedAccessBeforeRotation);
     assert.equal(decryptSecret(reEncryptedAcc!.encrypted_refresh_token), expectedRefreshBeforeRotation);
@@ -1629,9 +1642,9 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     await assert.rejects(() =>
       rotateTokenEncryptionKey(undefined, true, { id: existingAdmin!.id, email: 'reberoedu@gmail.com' }),
     );
-    // Clean up corrupt row and ensure previous key still decrypts GEMINI_API_KEY intact
+    // Clean up corrupt row and ensure previous key still decrypts FACEBOOK_APP_SECRET intact
     await dbAfterRot.run('DELETE FROM social_accounts WHERE id = ?', [corruptAccId]);
-    assert.equal(decryptSecret(reEncryptedGem!.value), geminiKeyPlain);
+    assert.equal(decryptSecret(reEncryptedFb!.value), fbSecretPlain);
 
     // 8. SESSION_SECRET rotation invalidates previous session cookie
     const oldAdminCookie = adminCookie;
@@ -1811,20 +1824,13 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     assert.equal(liDiag['accountConnected'], true);
     assert.equal(liDiag['serviceReachable'], true);
 
-    // 13. Gemini connection test error handling with invalid/mocked failed key
-    globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      })) as typeof fetch;
-
-    const gemFailRes = await httpCall('/api/admin/test/gemini', {
+    // 13. Removed Gemini diagnostic endpoint returns 404
+    const gemRemovedRes = await httpCall('/api/admin/test/gemini', {
       method: 'POST',
       cookie: adminCookie,
       body: {},
     });
-    assert.equal(gemFailRes.status, 200);
-    assert.equal((gemFailRes.json?.['diagnostic'] as Record<string, unknown>)['status'], 'connection_failed');
+    assert.equal(gemRemovedRes.status, 404);
 
     // 14. Verify settings changes are audited and no plaintext secret appears in audit logs
     const auditRes = await httpCall('/api/audit-logs', { cookie: adminCookie });
@@ -1838,7 +1844,7 @@ test('Admin Settings API: RBAC, secret encryption/masking, KEK-wrapped DEK rotat
     assert.equal(auditActions.has('admin_setting.session_secret_rotated'), true);
     assert.equal(auditActions.has('admin_setting.passcode_updated'), true);
     assert.equal(auditRes.text.includes(liSecretPlain), false);
-    assert.equal(auditRes.text.includes(geminiKeyPlain), false);
+    assert.equal(auditRes.text.includes(fbSecretPlain), false);
     assert.equal(auditRes.text.includes(newPasscode), false);
     assert.equal(auditRes.text.includes(newDekHex), false);
   } finally {
@@ -2433,6 +2439,7 @@ test('migrations 005 & 006 upgrade pre-005 production-like DB and post-005 DB wh
         '007_auto_scheduler.sql',
         '008_hourly_default_schedule.sql',
         '009_autonomous_20min_newsroom.sql',
+        '010_phase2_housekeeping_and_optimization.sql',
       ],
     );
 

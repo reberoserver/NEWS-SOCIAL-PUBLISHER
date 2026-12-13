@@ -240,6 +240,89 @@ export function areHeadlinesSubstantiallyIdentical(titleA: string, titleB: strin
   return jaccard >= 0.72 || (minSize >= 4 && containment >= 0.85);
 }
 
+export function extractSummaryTokens(text: string): Set<string> {
+  const norm = (text || '')
+    .toLowerCase()
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/['’"`]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return new Set();
+  const tokens = norm
+    .split(' ')
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 4 && !STOPWORDS.has(t));
+  return new Set(tokens);
+}
+
+export function computeTokenJaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const tok of a) {
+    if (b.has(tok)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
+const DEVELOPING_UPDATE_RE =
+  /\b(update|updated|latest|live updates?|breaking update|developing story|new developments?)\b/i;
+
+export function isDevelopingStoryUpdate(
+  candidateTitle: string,
+  candidateSummary: string,
+  existingTitle: string,
+  existingSummary: string,
+): boolean {
+  if (!DEVELOPING_UPDATE_RE.test(candidateTitle) || DEVELOPING_UPDATE_RE.test(existingTitle)) {
+    return false;
+  }
+  const candSummaryTokens = extractSummaryTokens(candidateSummary);
+  const existSummaryTokens = extractSummaryTokens(existingSummary);
+  if (candSummaryTokens.size < 5) return false;
+  let novelTokens = 0;
+  for (const tok of candSummaryTokens) {
+    if (!existSummaryTokens.has(tok)) novelTokens += 1;
+  }
+  const summaryJaccard = computeTokenJaccard(candSummaryTokens, existSummaryTokens);
+  return novelTokens >= 4 && summaryJaccard < 0.55;
+}
+
+export function areStoriesSubstantiallySimilar(
+  candidate: { title: string; summary?: string },
+  existing: { title: string; summary?: string },
+): boolean {
+  const headlineMatch = areHeadlinesSubstantiallyIdentical(candidate.title, existing.title);
+  if (headlineMatch) {
+    if (
+      isDevelopingStoryUpdate(
+        candidate.title,
+        candidate.summary || '',
+        existing.title,
+        existing.summary || '',
+      )
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  const candHeadlineTokens = extractHeadlineTokens(candidate.title);
+  const existHeadlineTokens = extractHeadlineTokens(existing.title);
+  const headlineJaccard = computeTokenJaccard(candHeadlineTokens, existHeadlineTokens);
+
+  const candSummaryTokens = extractSummaryTokens(candidate.summary || '');
+  const existSummaryTokens = extractSummaryTokens(existing.summary || '');
+  if (candSummaryTokens.size >= 6 && existSummaryTokens.size >= 6) {
+    const summaryJaccard = computeTokenJaccard(candSummaryTokens, existSummaryTokens);
+    if (summaryJaccard >= 0.65 && headlineJaccard >= 0.4) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function extractDomainHost(rawUrl: string): string {
   if (!rawUrl) return '';
   try {
@@ -576,6 +659,7 @@ export interface RecentDedupPostRef {
   article_url: string;
   article_title: string;
   title: string;
+  article_summary?: string | null;
   editorial_category?: string | null;
   is_rwanda?: number | boolean | null;
 }
@@ -584,15 +668,16 @@ export function isArticleDuplicateInCooldown(
   candidate: EditorialCandidateArticle,
   recentPosts: RecentDedupPostRef[],
   usedNormalizedUrlsInRun: Set<string>,
-  usedTitlesInRun: string[],
+  usedTitlesInRun: Array<string | { title: string; summary?: string }>,
 ): boolean {
   const candArticleUrl = normalizeUrlForDedup(candidate.article_url);
   const candOrigUrl = normalizeUrlForDedup(candidate.original_url || '');
   if (candArticleUrl && usedNormalizedUrlsInRun.has(candArticleUrl)) return true;
   if (candOrigUrl && usedNormalizedUrlsInRun.has(candOrigUrl)) return true;
 
-  for (const usedTitle of usedTitlesInRun) {
-    if (areHeadlinesSubstantiallyIdentical(candidate.title, usedTitle)) {
+  for (const usedEntry of usedTitlesInRun) {
+    const existing = typeof usedEntry === 'string' ? { title: usedEntry } : usedEntry;
+    if (areStoriesSubstantiallySimilar({ title: candidate.title, summary: candidate.summary }, existing)) {
       return true;
     }
   }
@@ -602,10 +687,14 @@ export function isArticleDuplicateInCooldown(
     if (postUrl && (postUrl === candArticleUrl || (candOrigUrl && postUrl === candOrigUrl))) {
       return true;
     }
-    if (post.article_title && areHeadlinesSubstantiallyIdentical(candidate.title, post.article_title)) {
-      return true;
-    }
-    if (post.title && areHeadlinesSubstantiallyIdentical(candidate.title, post.title)) {
+    const existingTitle = post.article_title || post.title;
+    if (
+      existingTitle &&
+      areStoriesSubstantiallySimilar(
+        { title: candidate.title, summary: candidate.summary },
+        { title: existingTitle, summary: post.article_summary || '' },
+      )
+    ) {
       return true;
     }
   }

@@ -69,6 +69,9 @@ If health checks or smoke tests fail after an upgrade:
 
 **Production safety:** Never use production credentials or live OAuth tokens in local tests. Never deploy an unreviewed branch or a release whose artifact hash has not been recorded and verified.
 
-## Automatic publishing schedule
+## Autonomous 24/7 Publishing & Phase 2 Housekeeping
 
-The default daily schedule uses Africa/Kigali time and contains 13 hourly article slots from 08:00 through 20:00 inclusive. Each article slot can create one destination post for every selected, connected account that is eligible for that platform. The scheduler remains disabled by default and approval is required by default; an administrator must explicitly enable the scheduler, choose destination accounts, and select automatic approval to publish without manual approval. Existing administrator-customized schedules are preserved by migration 008.
+- **24/7 Autonomous Schedule:** Uses `Africa/Kigali` time with 72 slots per day (every 20 minutes across 24 hours), configurable target accounts, automatic approval audit trails, and >=30% rolling 24h Rwanda coverage enforcement.
+- **Deterministic Editorial Pipeline:** Headlines, summaries, and platform hashtags are generated locally from verified News+ source metadata and rule-based editorial templates with zero external AI SDK dependencies.
+- **Daily Housekeeping:** Runs once daily at `03:00` `Africa/Kigali` (and on demand via Admin System Health) using `daily_housekeeping` locks to archive aged/duplicate unapproved drafts toward ~100 active drafts, purge expired sessions/OAuth states, clean unused local uploads, and execute safe `VACUUM (ANALYZE)` / `ANALYZE` maintenance without deleting published posts, schedules, history, audit logs, or OAuth tokens.
+

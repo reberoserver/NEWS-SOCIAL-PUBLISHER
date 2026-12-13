@@ -1,10 +1,13 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import os from 'node:os';
+import type { WorkerTelemetrySnapshot } from '../shared/types.ts';
+import { appCache } from './cache.ts';
 import { closeDb, getDb } from './db.ts';
+import { runDailyHousekeepingIfDue } from './housekeeping.ts';
 import { createDraftFromNewsArticle, syncNewsPlusArticles } from './newsplus.ts';
 import { cleanupUnusedUploads, executePublishPost, loadAppSettings } from './publisher.ts';
-import { getEffectiveGeminiApiKey, isRuntimeCacheHydrated } from './runtimeConfig.ts';
+import { isRuntimeCacheHydrated } from './runtimeConfig.ts';
 import {
   acquireWorkerLock,
   getAutoPublishConfig,
@@ -19,7 +22,35 @@ const globalWorker = globalThis as typeof globalThis & {
   __workerTimer?: ReturnType<typeof setInterval>;
   __workerRunning?: boolean;
   __lastNewsSyncAt?: number;
+  __workerMetrics?: {
+    totalTicks: number;
+    lastTickAt: string | null;
+    lastTickDurationMs: number | null;
+    lastTickStatus: string;
+  };
 };
+
+export function getWorkerTelemetrySnapshot(): WorkerTelemetrySnapshot {
+  const mem = process.memoryUsage();
+  const metrics = globalWorker.__workerMetrics ?? {
+    totalTicks: 0,
+    lastTickAt: null,
+    lastTickDurationMs: null,
+    lastTickStatus: 'idle',
+  };
+  return {
+    pid: process.pid,
+    uptimeSec: Math.round(process.uptime()),
+    rssBytes: mem.rss,
+    heapUsedBytes: mem.heapUsed,
+    heapTotalBytes: mem.heapTotal,
+    externalBytes: mem.external,
+    totalTicks: metrics.totalTicks,
+    lastTickAt: metrics.lastTickAt,
+    lastTickDurationMs: metrics.lastTickDurationMs,
+    lastTickStatus: metrics.lastTickStatus,
+  };
+}
 
 export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolean } = {}): Promise<{
   processed: number;
@@ -32,6 +63,7 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
     return { processed: 0, succeeded: 0, failed: 0, recoveredLocks: 0, expiredCatchup: 0 };
   }
   globalWorker.__workerRunning = true;
+  const tickStartMs = Date.now();
   let processed = 0;
   let succeeded = 0;
   let failed = 0;
@@ -39,6 +71,7 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
   let expiredCatchup = 0;
   const ownerToken = `${os.hostname()}:${process.pid}:${crypto.randomUUID()}`;
   let acquiredDbLock = false;
+  let tickFinalStatus = 'idle';
 
   try {
     const db = await getDb();
@@ -263,7 +296,7 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
                   articleId: art.id,
                   actorId: 'system-worker',
                   actorEmail: 'automation@newsplus.ink',
-                  useAi: Boolean(getEffectiveGeminiApiKey()),
+                  useAi: false,
                 });
               }
             }
@@ -288,6 +321,7 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
           : succeeded > 0
             ? 'published'
             : 'idle';
+    tickFinalStatus = finalStatus;
 
     await db.run(
       `UPDATE auto_publish_config
@@ -295,7 +329,31 @@ export async function runWorkerTick(options: { now?: Date; skipNewsSync?: boolea
        WHERE id = 'default'`,
       [nowIso, finalStatus],
     );
+
+    // Run daily housekeeping if scheduled Kigali window is reached and not yet executed today
+    try {
+      await runDailyHousekeepingIfDue({ now });
+    } catch (hkErr) {
+      console.warn('Daily housekeeping check skipped:', hkErr instanceof Error ? hkErr.message : hkErr);
+    }
+
+    appCache.pruneExpired(nowMs);
+  } catch (err) {
+    tickFinalStatus = 'error';
+    throw err;
   } finally {
+    const prev = globalWorker.__workerMetrics ?? {
+      totalTicks: 0,
+      lastTickAt: null,
+      lastTickDurationMs: null,
+      lastTickStatus: 'idle',
+    };
+    globalWorker.__workerMetrics = {
+      totalTicks: prev.totalTicks + 1,
+      lastTickAt: new Date().toISOString(),
+      lastTickDurationMs: Math.max(1, Date.now() - tickStartMs),
+      lastTickStatus: tickFinalStatus,
+    };
     if (acquiredDbLock) {
       try {
         const db = await getDb();

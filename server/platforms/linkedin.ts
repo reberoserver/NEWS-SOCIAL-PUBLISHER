@@ -271,6 +271,10 @@ export const linkedinAdapter: PlatformAdapter = {
         if (!usingAutoArticleImage || isAuthErr) {
           throw publishErr;
         }
+        console.warn(
+          '[LinkedIn] Featured article image upload failed, falling back to article link card:',
+          publishErr instanceof Error ? publishErr.message : String(publishErr),
+        );
         // Auto-fetched article featured image failed LinkedIn upload; gracefully fall back to link/text post
         result = await publishToLinkedInPostsApi({
           accessToken: input.accessToken,

@@ -82,7 +82,6 @@ export type AdminSettingKey =
   | 'SQLITE_PATH'
   | 'SESSION_SECRET'
   | 'TOKEN_ENCRYPTION_KEY'
-  | 'GEMINI_API_KEY'
   | 'NEWSPLUS_API_BASE'
   | 'ADMIN_EMAIL'
   | 'ADMIN_PASSCODE';
@@ -126,7 +125,6 @@ export type DiagnosticServiceId =
   | 'instagram'
   | 'youtube'
   | 'tiktok'
-  | 'gemini'
   | 'newsplus'
   | 'database';
 
@@ -186,7 +184,6 @@ export interface EnvironmentStatusReport {
   tiktokConfigured: boolean;
   youtubeAppAudited: boolean;
   tiktokAppAudited: boolean;
-  geminiConfigured: boolean;
   appUrl: string;
   linkedinApiVersion: string;
   metaGraphApiVersion: string;
@@ -521,3 +518,123 @@ export interface AutoPublishStatusResponse {
   todaySlots: AutoPublishSlot[];
   recentHistory: PublishingHistoryItem[];
 }
+
+export interface CacheStatsSnapshot {
+  entries: number;
+  maxEntries: number;
+  defaultTtlMs: number;
+  hits: number;
+  misses: number;
+  hitRate: number;
+  expiredRemoved: number;
+  evictions: number;
+  estimatedBytes: number;
+  lastCleanupAt: string | null;
+}
+
+export interface RateLimiterStatsSnapshot {
+  activeBuckets: number;
+  maxBuckets: number;
+  expiredPruned: number;
+  evictions: number;
+}
+
+export interface DatabaseTableStat {
+  table: string;
+  rows: number;
+  totalBytes: number | null;
+}
+
+export interface DatabaseStorageStats {
+  dialect: 'postgres' | 'sqlite';
+  databaseBytes: number | null;
+  activePostsCount: number;
+  archivedPostsCount: number;
+  activeArticlesCount: number;
+  archivedArticlesCount: number;
+  tables: DatabaseTableStat[];
+}
+
+export interface WorkerTelemetrySnapshot {
+  pid: number;
+  uptimeSec: number;
+  rssBytes: number;
+  heapUsedBytes: number;
+  heapTotalBytes: number;
+  externalBytes: number;
+  totalTicks: number;
+  lastTickAt: string | null;
+  lastTickDurationMs: number | null;
+  lastTickStatus: string;
+}
+
+export interface HousekeepingConfig {
+  enabled: boolean;
+  paused: boolean;
+  runHourKigali: number;
+  runMinuteKigali: number;
+  draftRetentionDays: number;
+  failedRetentionDays: number;
+  articleRetentionDays: number;
+  targetActiveDrafts: number;
+  cleanUnusedUploads: boolean;
+  vacuumEnabled: boolean;
+  lastRunDate: string;
+  lastRunAt: string | null;
+  lastStatus: string;
+  lastSummary: Record<string, unknown>;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface HousekeepingRunRecord {
+  id: string;
+  triggerType: string;
+  status: string;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number;
+  expiredSessionsDeleted: number;
+  expiredOauthStatesDeleted: number;
+  staleLocksDeleted: number;
+  draftsArchived: number;
+  duplicateDraftsArchived: number;
+  failedDraftsArchived: number;
+  articlesArchived: number;
+  uploadsScanned: number;
+  uploadsDeleted: number;
+  bytesReclaimed: number;
+  dbMaintenanceDetail: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface ArchivedPostItem {
+  id: string;
+  title: string;
+  platform: SocialPlatform;
+  preArchiveStatus: string;
+  editorialCategory: EditorialCategory;
+  isRwanda: boolean;
+  articleTitle: string;
+  articleUrl: string;
+  archivedAt: string;
+  archiveReason: string;
+  archivedBy: string;
+  createdAt: string;
+}
+
+export interface SystemHealthResponse {
+  timestamp: string;
+  timezone: string;
+  database: DatabaseStorageStats;
+  worker: WorkerTelemetrySnapshot;
+  cache: CacheStatsSnapshot;
+  rateLimiter: RateLimiterStatsSnapshot;
+  housekeeping: {
+    config: HousekeepingConfig;
+    recentRuns: HousekeepingRunRecord[];
+    nextScheduledRunKigali: string;
+  };
+}
+

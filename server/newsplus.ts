@@ -463,7 +463,7 @@ export async function createDraftFromNewsArticle(params: {
   articleId: string;
   actorId: string;
   actorEmail: string;
-  useAi: boolean;
+  useAi?: boolean;
   tone?: string;
   accountId?: string | null;
   platform?: SocialPlatform;
@@ -530,8 +530,8 @@ export async function createDraftFromNewsArticle(params: {
     title = params.precomputedCopy.title || article.title;
     content = params.precomputedCopy.content;
     hashtags = normalizeHashtags(params.precomputedCopy.hashtags);
-  } else if (params.useAi) {
-    const aiDraft = await generatePlatformDraftFromArticle({
+  } else if (params.tone && params.tone !== 'editorial') {
+    const draft = await generatePlatformDraftFromArticle({
       platform,
       title: article.title,
       summary: article.summary,
@@ -540,11 +540,11 @@ export async function createDraftFromNewsArticle(params: {
       region: article.region,
       publisherName: article.publisher_name,
       publishedAt: article.published_at,
-      tone: params.tone || 'editorial',
+      tone: params.tone,
     });
-    title = aiDraft.title || article.title;
-    content = aiDraft.content;
-    hashtags = normalizeHashtags(aiDraft.hashtags);
+    title = draft.title || article.title;
+    content = draft.content;
+    hashtags = normalizeHashtags(draft.hashtags);
   } else {
     const fallback = buildNewsroomFallbackCopy(article, platform);
     title = fallback.title;
@@ -606,7 +606,7 @@ export async function createDraftFromNewsArticle(params: {
       article.image_url,
       targetAccountId,
       platform,
-      Boolean(params.useAi),
+      false,
       true,
       editorialCategory,
       isRwanda,
@@ -622,7 +622,7 @@ export async function createDraftFromNewsArticle(params: {
   await recordAuditLog({
     actorId: params.actorId,
     actorEmail: params.actorEmail,
-    action: params.useAi ? 'article.ai_draft_created' : 'article.draft_created',
+    action: 'article.draft_created',
     resourceType: 'post',
     resourceId: postId,
     details: `Article (${platform}${targetAccountId ? `:${targetAccountId}` : ''}): ${article.title}`,
@@ -637,7 +637,7 @@ export async function distributeNewsArticleToPlatforms(params: {
   accountIds?: string[];
   actorId: string;
   actorEmail: string;
-  useAi: boolean;
+  useAi?: boolean;
   tone?: string;
   accountIdsByPlatform?: Partial<Record<SocialPlatform, string>>;
 }): Promise<{
@@ -725,10 +725,10 @@ export async function distributeNewsArticleToPlatforms(params: {
     ),
   );
 
-  let aiCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
+  let generatedCopies: Partial<Record<SocialPlatform, { title: string; content: string; hashtags: string[] }>> = {};
 
-  if (params.useAi && platformsNeedingDraft.length > 0) {
-    aiCopies = await generateMultiPlatformArticleDrafts({
+  if (platformsNeedingDraft.length > 0 && params.tone && params.tone !== 'editorial') {
+    generatedCopies = await generateMultiPlatformArticleDrafts({
       platforms: platformsNeedingDraft,
       title: article.title,
       summary: article.summary,
@@ -736,7 +736,7 @@ export async function distributeNewsArticleToPlatforms(params: {
       category: article.category,
       region: article.region,
       publisherName: article.publisher_name,
-      tone: params.tone || 'editorial',
+      tone: params.tone,
     });
   }
 
@@ -753,12 +753,12 @@ export async function distributeNewsArticleToPlatforms(params: {
       articleId: article.id,
       actorId: params.actorId,
       actorEmail: params.actorEmail,
-      useAi: params.useAi,
+      useAi: false,
       tone: params.tone,
       accountId: target.accountId,
       platform: target.platform,
       distributionGroupId,
-      precomputedCopy: aiCopies[target.platform],
+      precomputedCopy: generatedCopies[target.platform],
     });
     results.push({
       platform: target.platform,

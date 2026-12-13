@@ -23,6 +23,7 @@ import type {
 import { apiFetch, isTrustedOAuthOrigin } from '../lib/api';
 import { formatKigaliDateTime } from '../utils/timezone';
 import { AdminSettingsSection } from './AdminSettingsSection';
+import { HousekeepingHealthPanel } from './HousekeepingHealthPanel';
 import { PlatformIcon } from './PlatformBadge';
 import { AccountStatusText } from './StatusText';
 
@@ -535,9 +536,9 @@ export function SettingsAccountsView({
                 className="mt-0.5"
               />
               <div>
-                <p className="font-medium text-white">Enforce review for AI-generated posts</p>
+                <p className="font-medium text-white">Enforce review for legacy &amp; automated drafts</p>
                 <p className="text-slate-400 mt-0.5">
-                  AI-generated drafts can never publish automatically without human sign-off.
+                  Requires manual Admin sign-off on any draft flagged for editorial review before publishing.
                 </p>
               </div>
             </label>
@@ -671,6 +672,9 @@ export function SettingsAccountsView({
           </div>
         </section>
       )}
+
+      {/* System Health, Cache & Automated Housekeeping */}
+      {isAdmin && <HousekeepingHealthPanel onDataChanged={onRefreshAll} />}
 
       {/* Editable Admin Settings & Service Connections */}
       {isAdmin && (

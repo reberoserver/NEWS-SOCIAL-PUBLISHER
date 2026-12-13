@@ -373,10 +373,6 @@ export function getEffectiveEncryptionKeyBuffer(): Buffer {
   return state.ephemeralEncKey;
 }
 
-export function getEffectiveGeminiApiKey(): string {
-  return resolveSettingValue('GEMINI_API_KEY', ['MY_GEMINI_API_KEY']).value;
-}
-
 export function getEffectiveNewsPlusBaseUrl(): string {
   const val = resolveSettingValue('NEWSPLUS_API_BASE', [], 'https://newsplus.ink').value;
   return (val || 'https://newsplus.ink').replace(/\/+$/, '');

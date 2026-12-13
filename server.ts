@@ -30,8 +30,19 @@ import {
   generatePlatformTopicPost,
   transformPostContent,
 } from './server/ai.ts';
+import { CACHE_KEYS, appCache } from './server/cache.ts';
 import { getEnvironmentStatus, logStartupConfigWarnings } from './server/config.ts';
 import { getDb } from './server/db.ts';
+import {
+  RestoreConflictError,
+  getSystemHealthReport,
+  listArchivedPosts,
+  pauseHousekeeping,
+  restoreArchivedPost,
+  resumeHousekeeping,
+  runHousekeepingNow,
+  updateHousekeepingConfig,
+} from './server/housekeeping.ts';
 import {
   LINKEDIN_OAUTH_SCOPES,
   buildLinkedInAuthorizeUrl,
@@ -99,7 +110,6 @@ import {
   inspectSqliteTargetPath,
   isValidAdminSettingKey,
   resetAdminSetting,
-  testGeminiConnection,
   testLinkedInConnection,
   testNewsPlusConnection,
   testPlatformConnection,
@@ -139,6 +149,28 @@ function getClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
   return req.ip || '';
+}
+
+function parsePaginationParams(
+  query: Request['query'],
+  defaultLimit = 100,
+  maxLimit = 200,
+): { limit: number; offset: number } {
+  const rawLimit = Number(query['limit']);
+  const rawOffset = Number(query['offset']);
+  const limit =
+    Number.isFinite(rawLimit) && rawLimit >= 1
+      ? Math.min(Math.round(rawLimit), maxLimit)
+      : defaultLimit;
+  const offset =
+    Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.min(Math.round(rawOffset), 50_000) : 0;
+  return { limit, offset };
+}
+
+function invalidateWorkspaceCaches(): void {
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.del(CACHE_KEYS.SYSTEM_HEALTH);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 }
 
 async function resolveSessionUser(req: Request): Promise<WorkspaceUser | null> {
@@ -1001,6 +1033,7 @@ export async function createApp(): Promise<express.Express> {
         details: `Disconnected ${account.display_name}`,
         ipAddress: getClientIp(req),
       });
+      invalidateWorkspaceCaches();
       res.json({ ok: true });
     },
   );
@@ -1009,9 +1042,14 @@ export async function createApp(): Promise<express.Express> {
   // Dashboard Summary
   // --------------------------------------------------------------------------
   app.get('/api/dashboard', requireAuth('view_workspace'), async (_req, res) => {
+    const cached = appCache.get<DashboardSummary>(CACHE_KEYS.DASHBOARD_SUMMARY);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
     const db = await getDb();
     const postCountsRows = await db.query<{ status: string; cnt: number }>(
-      'SELECT status, COUNT(*) as cnt FROM posts GROUP BY status',
+      'SELECT status, COUNT(*) as cnt FROM posts WHERE archived_at IS NULL GROUP BY status',
     );
     const countMap = new Map<string, number>();
     for (const r of postCountsRows) {
@@ -1019,7 +1057,7 @@ export async function createApp(): Promise<express.Express> {
     }
 
     const platformStatusRows = await db.query<{ platform: string; status: string; cnt: number }>(
-      'SELECT platform, status, COUNT(*) as cnt FROM posts GROUP BY platform, status',
+      'SELECT platform, status, COUNT(*) as cnt FROM posts WHERE archived_at IS NULL GROUP BY platform, status',
     );
 
     const accountsRows = await db.query<Record<string, unknown>>(
@@ -1074,7 +1112,9 @@ export async function createApp(): Promise<express.Express> {
       `SELECT COUNT(*) as cnt FROM publishing_history WHERE status = 'published' AND published_at >= ?`,
       [sevenDaysAgo],
     );
-    const articlesCountRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM news_articles');
+    const articlesCountRow = await db.get<{ cnt: number }>(
+      'SELECT COUNT(*) as cnt FROM news_articles WHERE archived_at IS NULL',
+    );
 
     const summary: DashboardSummary = {
       counts: {
@@ -1121,6 +1161,7 @@ export async function createApp(): Promise<express.Express> {
       },
     };
 
+    appCache.set(CACHE_KEYS.DASHBOARD_SUMMARY, summary, 15_000);
     res.json(summary);
   });
 
@@ -1133,7 +1174,14 @@ export async function createApp(): Promise<express.Express> {
       res.status(400).json({ error: 'Invalid date filter. Expected YYYY-MM-DD.' });
       return;
     }
+    const cacheKey = `${CACHE_KEYS.AUTO_PUBLISH_STATUS}:${rawDate || 'today'}`;
+    const cached = appCache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
     const status = await getAutoPublishDashboardStatus(rawDate || undefined);
+    appCache.set(cacheKey, status, 10_000);
     res.json(status);
   });
 
@@ -1190,6 +1238,7 @@ export async function createApp(): Promise<express.Express> {
         { id: req.authUser!.id, email: req.authUser!.email },
         getClientIp(req),
       );
+      invalidateWorkspaceCaches();
       const status = await getAutoPublishDashboardStatus();
       res.json({ config, status });
     } catch (err) {
@@ -1205,6 +1254,7 @@ export async function createApp(): Promise<express.Express> {
       { id: req.authUser!.id, email: req.authUser!.email },
       getClientIp(req),
     );
+    invalidateWorkspaceCaches();
     const status = await getAutoPublishDashboardStatus();
     res.json({ config, status });
   });
@@ -1215,6 +1265,7 @@ export async function createApp(): Promise<express.Express> {
       { id: req.authUser!.id, email: req.authUser!.email },
       getClientIp(req),
     );
+    invalidateWorkspaceCaches();
     const status = await getAutoPublishDashboardStatus();
     res.json({ config, status });
   });
@@ -1237,6 +1288,7 @@ export async function createApp(): Promise<express.Express> {
         includePastSlots: Boolean(req.body?.includePastSlots),
         actor: { id: req.authUser!.id, email: req.authUser!.email },
       });
+      invalidateWorkspaceCaches();
       const status = await getAutoPublishDashboardStatus(result.scheduleDate);
       res.json({ result, status });
     } catch (err) {
@@ -1251,6 +1303,7 @@ export async function createApp(): Promise<express.Express> {
       { id: req.authUser!.id, email: req.authUser!.email },
       getClientIp(req),
     );
+    invalidateWorkspaceCaches();
     const status = await getAutoPublishDashboardStatus();
     res.json({ config, status });
   });
@@ -1260,6 +1313,7 @@ export async function createApp(): Promise<express.Express> {
       { id: req.authUser!.id, email: req.authUser!.email },
       getClientIp(req),
     );
+    invalidateWorkspaceCaches();
     const status = await getAutoPublishDashboardStatus();
     res.json({ config, status });
   });
@@ -1267,25 +1321,41 @@ export async function createApp(): Promise<express.Express> {
   // --------------------------------------------------------------------------
   // News+ Article Automation & Multi-Platform Distribution
   // --------------------------------------------------------------------------
-  app.get('/api/articles', requireAuth('view_workspace'), async (_req, res) => {
+  app.get('/api/articles', requireAuth('view_workspace'), async (req, res) => {
     const db = await getDb();
+    const { limit, offset } = parsePaginationParams(req.query, 60, 200);
+    const totalRow = await db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM news_articles WHERE archived_at IS NULL`,
+    );
+    const total = Number(totalRow?.cnt ?? 0);
     const articleRows = await db.query<Record<string, unknown>>(
-      `SELECT * FROM news_articles ORDER BY published_at DESC, fetched_at DESC LIMIT 60`,
+      `SELECT * FROM news_articles
+       WHERE archived_at IS NULL
+       ORDER BY COALESCE(published_at, fetched_at) DESC, fetched_at DESC
+       LIMIT ? OFFSET ?`,
+      [limit, offset],
     );
-    const postLinks = await db.query<{
-      id: string;
-      article_id: string;
-      account_id: string | null;
-      account_name: string | null;
-      platform: string;
-      status: string;
-      platform_url: string;
-    }>(
-      `SELECT p.id, p.article_id, p.account_id, sa.display_name as account_name, p.platform, p.status, p.platform_url
-       FROM posts p
-       LEFT JOIN social_accounts sa ON sa.id = p.account_id
-       WHERE p.article_id IS NOT NULL AND p.status <> 'cancelled'`,
-    );
+
+    const articleIds = articleRows.map((r) => String(r['id'])).filter(Boolean);
+    const postLinks =
+      articleIds.length > 0
+        ? await db.query<{
+            id: string;
+            article_id: string;
+            account_id: string | null;
+            account_name: string | null;
+            platform: string;
+            status: string;
+            platform_url: string;
+          }>(
+            `SELECT p.id, p.article_id, p.account_id, sa.display_name as account_name, p.platform, p.status, p.platform_url
+             FROM posts p
+             LEFT JOIN social_accounts sa ON sa.id = p.account_id
+             WHERE p.article_id IN (${articleIds.map(() => '?').join(',')})
+               AND p.status <> 'cancelled'`,
+            articleIds,
+          )
+        : [];
 
     const linksByArticle = new Map<string, ArticleLinkedPostRef[]>();
     for (const row of postLinks) {
@@ -1337,6 +1407,10 @@ export async function createApp(): Promise<express.Express> {
           linkedPosts,
         };
       }),
+      total,
+      limit,
+      offset,
+      hasMore: offset + articleRows.length < total,
     });
   });
 
@@ -1357,6 +1431,7 @@ export async function createApp(): Promise<express.Express> {
         details: `Fetched ${result.fetched}, inserted ${result.inserted}, updated ${result.updated}`,
         ipAddress: getClientIp(req),
       });
+      invalidateWorkspaceCaches();
       res.json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to sync News+ articles';
@@ -1367,23 +1442,19 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/articles/:id/draft', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
     try {
       const articleId = String(req.params['id'] || '');
-      const useAi = Boolean(req.body?.useAi);
       const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
         ? req.body.platform
         : 'linkedin';
-      if (useAi && !canUserPerform(req.authUser!.role, 'use_ai')) {
-        res.status(403).json({ error: 'Not permitted to use AI generation.' });
-        return;
-      }
       const result = await createDraftFromNewsArticle({
         articleId,
         actorId: req.authUser!.id,
         actorEmail: req.authUser!.email,
-        useAi,
+        useAi: false,
         platform,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         accountId: typeof req.body?.accountId === 'string' ? req.body.accountId : null,
       });
+      invalidateWorkspaceCaches();
       res.status(result.duplicate ? 200 : 201).json(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create draft from article';
@@ -1394,11 +1465,6 @@ export async function createApp(): Promise<express.Express> {
   app.post('/api/articles/:id/distribute', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
     try {
       const articleId = String(req.params['id'] || '');
-      const useAi = Boolean(req.body?.useAi);
-      if (useAi && !canUserPerform(req.authUser!.role, 'use_ai')) {
-        res.status(403).json({ error: 'Not permitted to use AI generation.' });
-        return;
-      }
       const rawPlatforms = Array.isArray(req.body?.platforms)
         ? (req.body.platforms as unknown[]).filter(isValidSocialPlatform)
         : [];
@@ -1420,10 +1486,11 @@ export async function createApp(): Promise<express.Express> {
         accountIds: rawAccountIds,
         actorId: req.authUser!.id,
         actorEmail: req.authUser!.email,
-        useAi,
+        useAi: false,
         tone: typeof req.body?.tone === 'string' ? req.body.tone : undefined,
         accountIdsByPlatform,
       });
+      invalidateWorkspaceCaches();
       res.status(201).json(out);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to distribute article across platforms';
@@ -1443,21 +1510,22 @@ export async function createApp(): Promise<express.Express> {
       resourceId: articleId,
       ipAddress: getClientIp(req),
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
 
   // --------------------------------------------------------------------------
-  // AI Content Studio
+  // Deterministic Editorial Copy Studio
   // --------------------------------------------------------------------------
-  app.post('/api/ai/generate', requireAuth('use_ai'), async (req: AuthenticatedRequest, res) => {
-    const limit = checkRateLimit(`ai:${req.authUser!.id}`, 20, 60_000);
+  app.post('/api/ai/generate', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
+    const limit = checkRateLimit(`editorial:${req.authUser!.id}`, 30, 60_000);
     if (!limit.allowed) {
-      res.status(429).json({ error: `AI rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+      res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
       return;
     }
     const topic = String(req.body?.topic || '').trim();
     if (!topic) {
-      res.status(400).json({ error: 'Please provide a topic or brief for AI generation.' });
+      res.status(400).json({ error: 'Please provide a topic or editorial brief.' });
       return;
     }
     const platform: SocialPlatform = isValidSocialPlatform(req.body?.platform)
@@ -1478,15 +1546,15 @@ export async function createApp(): Promise<express.Express> {
         platform,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini AI generation failed';
+      const msg = err instanceof Error ? err.message : 'Editorial draft generation failed';
       res.status(500).json({ error: msg });
     }
   });
 
-  app.post('/api/ai/generate-multi', requireAuth('use_ai'), async (req: AuthenticatedRequest, res) => {
-    const limit = checkRateLimit(`ai:${req.authUser!.id}`, 15, 60_000);
+  app.post('/api/ai/generate-multi', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
+    const limit = checkRateLimit(`editorial:${req.authUser!.id}`, 20, 60_000);
     if (!limit.allowed) {
-      res.status(429).json({ error: `AI rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+      res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
       return;
     }
     const topic = String(req.body?.topic || '').trim();
@@ -1494,7 +1562,7 @@ export async function createApp(): Promise<express.Express> {
       ? (req.body.platforms as unknown[]).filter(isValidSocialPlatform)
       : [];
     if (!topic) {
-      res.status(400).json({ error: 'Provide a topic or brief for multi-platform AI generation.' });
+      res.status(400).json({ error: 'Provide a topic or brief for multi-platform draft generation.' });
       return;
     }
     if (platforms.length === 0) {
@@ -1519,15 +1587,15 @@ export async function createApp(): Promise<express.Express> {
       }
       res.json({ drafts });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Multi-platform AI generation failed';
+      const msg = err instanceof Error ? err.message : 'Multi-platform template generation failed';
       res.status(500).json({ error: msg });
     }
   });
 
-  app.post('/api/ai/transform', requireAuth('use_ai'), async (req: AuthenticatedRequest, res) => {
-    const limit = checkRateLimit(`ai:${req.authUser!.id}`, 25, 60_000);
+  app.post('/api/ai/transform', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
+    const limit = checkRateLimit(`editorial:${req.authUser!.id}`, 40, 60_000);
     if (!limit.allowed) {
-      res.status(429).json({ error: `AI rate limit reached. Retry in ${limit.retryAfterSec}s.` });
+      res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
       return;
     }
     const content = String(req.body?.content || '').trim();
@@ -1536,11 +1604,11 @@ export async function createApp(): Promise<express.Express> {
       ? req.body.platform
       : 'linkedin';
     if (!content) {
-      res.status(400).json({ error: 'Post content is required before transforming.' });
+      res.status(400).json({ error: 'Post content is required before formatting.' });
       return;
     }
     if (!['rewrite', 'shorten', 'improve', 'hashtags'].includes(mode)) {
-      res.status(400).json({ error: 'Unsupported AI transform mode.' });
+      res.status(400).json({ error: 'Unsupported formatting mode.' });
       return;
     }
     try {
@@ -1552,7 +1620,7 @@ export async function createApp(): Promise<express.Express> {
       });
       res.json({ content: result.content, hashtags: normalizeHashtags(result.hashtags) });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Gemini AI transformation failed';
+      const msg = err instanceof Error ? err.message : 'Editorial formatting failed';
       res.status(500).json({ error: msg });
     }
   });
@@ -1764,10 +1832,15 @@ export async function createApp(): Promise<express.Express> {
       typeof req.query['platform'] === 'string' && isValidSocialPlatform(req.query['platform'])
         ? req.query['platform']
         : undefined;
+    const includeArchived = req.query['includeArchived'] === '1' || req.query['includeArchived'] === 'true';
+    const { limit, offset } = parsePaginationParams(req.query, 100, 200);
     const db = await getDb();
 
     const conditions: string[] = [];
     const params: unknown[] = [];
+    if (!includeArchived) {
+      conditions.push('p.archived_at IS NULL');
+    }
     if (statusFilter) {
       conditions.push('p.status = ?');
       params.push(statusFilter);
@@ -1777,15 +1850,27 @@ export async function createApp(): Promise<express.Express> {
       params.push(platformFilter);
     }
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const totalRow = await db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM posts p ${whereClause}`,
+      params,
+    );
+    const total = Number(totalRow?.cnt ?? 0);
     const rows = await db.query<Record<string, unknown>>(
       `SELECT p.*, sa.display_name as account_name
        FROM posts p
        LEFT JOIN social_accounts sa ON sa.id = p.account_id
        ${whereClause}
-       ORDER BY p.updated_at DESC`,
-      params,
+       ORDER BY p.updated_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
     );
-    res.json({ posts: rows.map(mapPostRow) });
+    res.json({
+      posts: rows.map(mapPostRow),
+      total,
+      limit,
+      offset,
+      hasMore: offset + rows.length < total,
+    });
   });
 
   app.post('/api/posts', requireAuth('create_post'), async (req: AuthenticatedRequest, res) => {
@@ -1938,6 +2023,7 @@ export async function createApp(): Promise<express.Express> {
       ipAddress: getClientIp(req),
     });
 
+    invalidateWorkspaceCaches();
     const created = await db.get<Record<string, unknown>>(
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
@@ -2095,6 +2181,7 @@ export async function createApp(): Promise<express.Express> {
       ipAddress: getClientIp(req),
     });
 
+    invalidateWorkspaceCaches();
     const updated = await db.get<Record<string, unknown>>(
       `SELECT p.*, sa.display_name as account_name FROM posts p LEFT JOIN social_accounts sa ON sa.id = p.account_id WHERE p.id = ?`,
       [postId],
@@ -2421,6 +2508,7 @@ export async function createApp(): Promise<express.Express> {
       resourceId: postId,
       ipAddress: getClientIp(req),
     });
+    invalidateWorkspaceCaches();
     res.json({ ok: true });
   });
 
@@ -2432,15 +2520,19 @@ export async function createApp(): Promise<express.Express> {
       typeof req.query['platform'] === 'string' && isValidSocialPlatform(req.query['platform'])
         ? req.query['platform']
         : undefined;
+    const { limit, offset } = parsePaginationParams(req.query, 100, 200);
     const db = await getDb();
-    const rows = platformFilter
-      ? await db.query<Record<string, unknown>>(
-          'SELECT * FROM publishing_history WHERE platform = ? ORDER BY published_at DESC LIMIT 200',
-          [platformFilter],
-        )
-      : await db.query<Record<string, unknown>>(
-          'SELECT * FROM publishing_history ORDER BY published_at DESC LIMIT 200',
-        );
+    const whereClause = platformFilter ? 'WHERE platform = ?' : '';
+    const whereParams = platformFilter ? [platformFilter] : [];
+    const totalRow = await db.get<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM publishing_history ${whereClause}`,
+      whereParams,
+    );
+    const total = Number(totalRow?.cnt ?? 0);
+    const rows = await db.query<Record<string, unknown>>(
+      `SELECT * FROM publishing_history ${whereClause} ORDER BY published_at DESC LIMIT ? OFFSET ?`,
+      [...whereParams, limit, offset],
+    );
     res.json({
       history: rows.map((r) => ({
         id: String(r['id']),
@@ -2459,13 +2551,21 @@ export async function createApp(): Promise<express.Express> {
         publishedAt: String(r['published_at'] || ''),
         createdAt: String(r['created_at'] || ''),
       })),
+      total,
+      limit,
+      offset,
+      hasMore: offset + rows.length < total,
     });
   });
 
-  app.get('/api/audit-logs', requireAuth('view_audit_logs'), async (_req, res) => {
+  app.get('/api/audit-logs', requireAuth('view_audit_logs'), async (req, res) => {
+    const { limit, offset } = parsePaginationParams(req.query, 100, 200);
     const db = await getDb();
+    const totalRow = await db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM audit_logs');
+    const total = Number(totalRow?.cnt ?? 0);
     const rows = await db.query<Record<string, unknown>>(
-      'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 200',
+      'SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ? OFFSET ?',
+      [limit, offset],
     );
     res.json({
       logs: rows.map((r) => ({
@@ -2479,6 +2579,10 @@ export async function createApp(): Promise<express.Express> {
         ipAddress: String(r['ip_address'] || ''),
         createdAt: String(r['created_at'] || ''),
       })),
+      total,
+      limit,
+      offset,
+      hasMore: offset + rows.length < total,
     });
   });
 
@@ -2531,6 +2635,7 @@ export async function createApp(): Promise<express.Express> {
       ipAddress: getClientIp(req),
     });
 
+    invalidateWorkspaceCaches();
     const settings = await loadAppSettings();
     res.json({ settings });
   });
@@ -2668,29 +2773,6 @@ export async function createApp(): Promise<express.Express> {
   );
 
   app.post(
-    '/api/admin/test/gemini',
-    requireAuth('manage_settings'),
-    async (req: AuthenticatedRequest, res) => {
-      const limit = checkRateLimit(`test-gem:${req.authUser!.id}`, 15, 60_000);
-      if (!limit.allowed) {
-        res.status(429).json({ error: `Rate limit reached. Retry in ${limit.retryAfterSec}s.` });
-        return;
-      }
-      const overrideApiKey =
-        typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()
-          ? req.body.apiKey.trim()
-          : undefined;
-      const diagnostic = await testGeminiConnection(
-        { id: req.authUser!.id, email: req.authUser!.email },
-        overrideApiKey,
-        getClientIp(req),
-      );
-      const payload = await getAdminSettingsPayload();
-      res.json({ diagnostic, ...payload });
-    },
-  );
-
-  app.post(
     '/api/admin/test/newsplus',
     requireAuth('manage_settings'),
     async (req: AuthenticatedRequest, res) => {
@@ -2734,6 +2816,155 @@ export async function createApp(): Promise<express.Express> {
       );
       const payload = await getAdminSettingsPayload();
       res.json({ diagnostic, ...payload });
+    },
+  );
+
+  // --------------------------------------------------------------------------
+  // Admin System Health & Automated Housekeeping
+  // --------------------------------------------------------------------------
+  app.get('/api/admin/system-health', requireAuth('manage_settings'), async (_req, res) => {
+    try {
+      const report = await getSystemHealthReport();
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load system health report.',
+      });
+    }
+  });
+
+  app.put(
+    '/api/admin/housekeeping/config',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const body = req.body ?? {};
+        const config = await updateHousekeepingConfig(
+          {
+            enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+            paused: typeof body.paused === 'boolean' ? body.paused : undefined,
+            runHourKigali: body.runHourKigali !== undefined ? Number(body.runHourKigali) : undefined,
+            runMinuteKigali:
+              body.runMinuteKigali !== undefined ? Number(body.runMinuteKigali) : undefined,
+            draftRetentionDays:
+              body.draftRetentionDays !== undefined ? Number(body.draftRetentionDays) : undefined,
+            failedRetentionDays:
+              body.failedRetentionDays !== undefined ? Number(body.failedRetentionDays) : undefined,
+            articleRetentionDays:
+              body.articleRetentionDays !== undefined
+                ? Number(body.articleRetentionDays)
+                : undefined,
+            targetActiveDrafts:
+              body.targetActiveDrafts !== undefined ? Number(body.targetActiveDrafts) : undefined,
+            cleanUnusedUploads:
+              typeof body.cleanUnusedUploads === 'boolean' ? body.cleanUnusedUploads : undefined,
+            vacuumEnabled:
+              typeof body.vacuumEnabled === 'boolean' ? body.vacuumEnabled : undefined,
+          },
+          { id: req.authUser!.id, email: req.authUser!.email },
+          getClientIp(req),
+        );
+        const health = await getSystemHealthReport();
+        res.json({ config, health });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to update housekeeping configuration.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/housekeeping/pause',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const config = await pauseHousekeeping(
+        { id: req.authUser!.id, email: req.authUser!.email },
+        getClientIp(req),
+      );
+      const health = await getSystemHealthReport();
+      res.json({ config, health });
+    },
+  );
+
+  app.post(
+    '/api/admin/housekeeping/resume',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const config = await resumeHousekeeping(
+        { id: req.authUser!.id, email: req.authUser!.email },
+        getClientIp(req),
+      );
+      const health = await getSystemHealthReport();
+      res.json({ config, health });
+    },
+  );
+
+  app.post(
+    '/api/admin/housekeeping/run',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      if (req.body?.confirm !== true) {
+        res.status(400).json({
+          error: 'Explicit administrator confirmation (confirm: true) is required to run housekeeping.',
+        });
+        return;
+      }
+      const limit = checkRateLimit(`hk-run:${req.authUser!.id}`, 6, 60_000);
+      if (!limit.allowed) {
+        res.status(429).json({
+          error: `Please wait ${limit.retryAfterSec}s before triggering housekeeping again.`,
+        });
+        return;
+      }
+      try {
+        const outcome = await runHousekeepingNow({
+          triggerType: 'manual',
+          actor: { id: req.authUser!.id, email: req.authUser!.email },
+          ipAddress: getClientIp(req),
+        });
+        const health = await getSystemHealthReport();
+        res.json({ outcome, health });
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Manual housekeeping run failed.',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/housekeeping/archived',
+    requireAuth('manage_settings'),
+    async (req, res) => {
+      const { limit, offset } = parsePaginationParams(req.query, 25, 100);
+      const search = typeof req.query['search'] === 'string' ? req.query['search'] : '';
+      const result = await listArchivedPosts({ limit, offset, search });
+      res.json(result);
+    },
+  );
+
+  app.post(
+    '/api/admin/housekeeping/archived/:id/restore',
+    requireAuth('manage_settings'),
+    async (req: AuthenticatedRequest, res) => {
+      const postId = String(req.params['id'] || '');
+      try {
+        const result = await restoreArchivedPost(
+          postId,
+          { id: req.authUser!.id, email: req.authUser!.email },
+          getClientIp(req),
+        );
+        const health = await getSystemHealthReport();
+        res.json({ ...result, health });
+      } catch (err) {
+        if (err instanceof RestoreConflictError) {
+          res.status(409).json({ error: err.message });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Failed to restore archived post.';
+        res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+      }
     },
   );
 

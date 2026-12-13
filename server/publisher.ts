@@ -11,6 +11,7 @@ import type {
   SocialPlatform,
 } from '../shared/types.ts';
 import { getDb } from './db.ts';
+import { CACHE_KEYS, appCache } from './cache.ts';
 import { buildSignedMediaUrl } from './oauthHelpers.ts';
 import { getPlatformAdapter } from './platforms/registry.ts';
 import { PlatformApiError, type MediaAssetPayload } from './platforms/types.ts';
@@ -109,25 +110,47 @@ export function validateMediaMagicBytes(
   }
 }
 
+export function detectImageMimeFromMagicBytes(
+  buffer: Buffer,
+): 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp' | null {
+  if (!buffer || buffer.byteLength < 4) return null;
+  if (validateMediaMagicBytes(buffer, '.jpg')) return 'image/jpeg';
+  if (validateMediaMagicBytes(buffer, '.png')) return 'image/png';
+  if (validateMediaMagicBytes(buffer, '.gif')) return 'image/gif';
+  if (validateMediaMagicBytes(buffer, '.webp')) return 'image/webp';
+  return null;
+}
+
 export async function cleanupUnusedUploads(options: { minAgeMs?: number } = {}): Promise<{
   scanned: number;
   deleted: string[];
+  reclaimedBytes: number;
 }> {
   const minAgeMs = Math.max(options.minAgeMs ?? 24 * 60 * 60 * 1000, 0);
   const uploadsDir = getUploadsDir();
   const entries = fs.readdirSync(uploadsDir, { withFileTypes: true });
   const files = entries.filter((e) => e.isFile()).map((e) => e.name);
-  if (files.length === 0) return { scanned: 0, deleted: [] };
+  if (files.length === 0) return { scanned: 0, deleted: [], reclaimedBytes: 0 };
 
   const db = await getDb();
-  const rows = await db.query<{ media_urls_json: string; media_items_json: string | null }>(
-    `SELECT media_urls_json, media_items_json FROM posts WHERE status <> 'cancelled'`,
+  const rows = await db.query<{
+    media_urls_json: string;
+    media_items_json: string | null;
+    article_image_url: string | null;
+  }>(
+    `SELECT media_urls_json, media_items_json, article_image_url
+     FROM posts
+     WHERE status <> 'cancelled' OR archived_at IS NOT NULL`,
+  );
+
+  const articleRows = await db.query<{ image_url: string | null }>(
+    `SELECT image_url FROM news_articles WHERE image_url LIKE '/api/uploads/%'`,
   );
 
   const referenced = new Set<string>();
   const recordUrl = (u: string) => {
     if (typeof u === 'string' && u.startsWith('/api/uploads/')) {
-      const base = u.slice('/api/uploads/'.length);
+      const base = u.slice('/api/uploads/'.length).split('?')[0];
       if (/^[a-zA-Z0-9._-]+$/.test(base)) referenced.add(base);
     }
   };
@@ -144,10 +167,17 @@ export async function cleanupUnusedUploads(options: { minAgeMs?: number } = {}):
     } catch {
       // Ignore malformed JSON row
     }
+    if (row.article_image_url) {
+      recordUrl(row.article_image_url);
+    }
+  }
+  for (const art of articleRows) {
+    if (art.image_url) recordUrl(art.image_url);
   }
 
   const cutoffMs = Date.now() - minAgeMs;
   const deleted: string[] = [];
+  let reclaimedBytes = 0;
   for (const file of files) {
     if (referenced.has(file)) continue;
     const resolved = path.resolve(uploadsDir, file);
@@ -157,12 +187,13 @@ export async function cleanupUnusedUploads(options: { minAgeMs?: number } = {}):
       if (stat.mtimeMs <= cutoffMs) {
         fs.unlinkSync(resolved);
         deleted.push(file);
+        reclaimedBytes += stat.size;
       }
     } catch {
       // Ignore concurrent deletion
     }
   }
-  return { scanned: files.length, deleted };
+  return { scanned: files.length, deleted, reclaimedBytes };
 }
 
 export async function loadAppSettings(): Promise<AppSettingsMap> {
@@ -222,21 +253,68 @@ export function loadLocalUploadBuffer(
   return { buffer, mimeType, fileName: filename, kind };
 }
 
-async function fetchExternalMediaBuffer(
+export async function fetchExternalMediaBuffer(
   url: string,
   maxBytes = 100 * 1024 * 1024,
+  options: { imageOnly?: boolean; linkedInCompatibleImageOnly?: boolean } = {},
 ): Promise<{ buffer: Buffer; mimeType: string } | null> {
   try {
     validateExternalHttpUrl(url);
-    const resp = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    const acceptHeader = options.imageOnly || options.linkedInCompatibleImageOnly
+      ? 'image/jpeg,image/png,image/gif,*/*;q=0.5'
+      : 'image/jpeg,image/png,image/gif,video/mp4,video/quicktime,*/*;q=0.5';
+    const resp = await fetch(url, {
+      signal: AbortSignal.timeout(30_000),
+      headers: {
+        Accept: acceptHeader,
+        'User-Agent': 'NewsPlusSocialPublisher/2.0 (+https://publisher.newsplus.ink)',
+      },
+    });
     if (!resp.ok) return null;
     const contentLength = Number(resp.headers.get('content-length') || '0');
     if (contentLength > maxBytes) return null;
     const arrayBuf = await resp.arrayBuffer();
     if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > maxBytes) return null;
-    const contentType = resp.headers.get('content-type') || 'application/octet-stream';
-    const mimeType = contentType.split(';')[0].trim();
-    return { buffer: Buffer.from(arrayBuf), mimeType };
+    const buffer = Buffer.from(arrayBuf);
+    const rawContentType = (resp.headers.get('content-type') || 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+
+    const detectedImageMime = detectImageMimeFromMagicBytes(buffer);
+    if (options.linkedInCompatibleImageOnly) {
+      if (
+        detectedImageMime === 'image/jpeg' ||
+        detectedImageMime === 'image/png' ||
+        detectedImageMime === 'image/gif'
+      ) {
+        return { buffer, mimeType: detectedImageMime };
+      }
+      return null;
+    }
+
+    if (options.imageOnly) {
+      if (detectedImageMime) {
+        return { buffer, mimeType: detectedImageMime };
+      }
+      return null;
+    }
+
+    if (detectedImageMime) {
+      return { buffer, mimeType: detectedImageMime };
+    }
+
+    if (
+      rawContentType.startsWith('text/') ||
+      rawContentType === 'application/json' ||
+      rawContentType === 'application/xml' ||
+      rawContentType === 'application/xhtml+xml'
+    ) {
+      return null;
+    }
+
+    const mimeType = rawContentType === 'image/jpg' ? 'image/jpeg' : rawContentType;
+    return { buffer, mimeType };
   } catch {
     return null;
   }
@@ -662,10 +740,32 @@ export async function executePublishPost(
     }
 
     let articleThumbnail: { buffer: Buffer; mimeType: string } | undefined;
-    if (mediaPayloads.length === 0 && post.article_url && post.article_image_url) {
-      const fetchedThumb = await fetchExternalMediaBuffer(post.article_image_url, 8 * 1024 * 1024);
-      if (fetchedThumb && fetchedThumb.mimeType.startsWith('image/')) {
-        articleThumbnail = fetchedThumb;
+    if (mediaPayloads.length === 0 && post.article_url) {
+      let resolvedArticleImageUrl = post.article_image_url || '';
+      if (!resolvedArticleImageUrl && post.article_id) {
+        const linkedArticle = await db.get<{ image_url: string }>(
+          `SELECT image_url FROM news_articles WHERE id = ?`,
+          [post.article_id],
+        );
+        if (linkedArticle?.image_url) {
+          resolvedArticleImageUrl = linkedArticle.image_url;
+        }
+      }
+      if (resolvedArticleImageUrl) {
+        if (resolvedArticleImageUrl.startsWith('/api/uploads/')) {
+          const localThumb = loadLocalUploadBuffer(resolvedArticleImageUrl);
+          if (localThumb && localThumb.kind === 'image') {
+            articleThumbnail = { buffer: localThumb.buffer, mimeType: localThumb.mimeType };
+          }
+        } else {
+          const fetchedThumb = await fetchExternalMediaBuffer(resolvedArticleImageUrl, 8 * 1024 * 1024, {
+            imageOnly: true,
+            linkedInCompatibleImageOnly: platform === 'linkedin',
+          });
+          if (fetchedThumb && fetchedThumb.mimeType.startsWith('image/')) {
+            articleThumbnail = fetchedThumb;
+          }
+        }
       }
     }
 
@@ -760,6 +860,9 @@ export async function executePublishPost(
       resourceId: post.id,
       details: `Published to ${spec.label} (${account.display_name}) -> ${result.platformPostId}`,
     });
+
+    appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+    appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 
     return {
       ok: true,
@@ -1001,4 +1104,6 @@ async function markPublishFailure(
     resourceId: post.id,
     details: errorMessage,
   });
+  appCache.del(CACHE_KEYS.DASHBOARD_SUMMARY);
+  appCache.invalidatePrefix(CACHE_KEYS.AUTO_PUBLISH_STATUS);
 }
